@@ -3,6 +3,7 @@
 //! Built only for tests: the module sits behind `#[cfg(test)]` in
 //! `lib.rs`. A test's files are made in a fresh directory that is
 //! removed when the value drops, so no test sees another test's files.
+#![warn(clippy::indexing_slicing, clippy::arithmetic_side_effects)]
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};

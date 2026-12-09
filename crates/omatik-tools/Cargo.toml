@@ -17,6 +17,5 @@ thiserror = { workspace = true }
 tokio = { version = "1.54.1", default-features = false, features = [
     "rt",
     "process",
-    "io-util",
     "time",
 ] }
