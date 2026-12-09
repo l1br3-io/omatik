@@ -97,7 +97,14 @@ one that cannot take one of them stops none of the others. The store is
 handed them only when it already holds an event of the run, so a stored
 run always starts with `run.started`. A secret on the list is replaced by
 `***` before any sink sees an event, and before the model is given a
-tool's output.
+tool's output. Everything that enters the conversation is masked too: a
+denial's reason, the model's own text, and the JSON of its calls'
+arguments are replaced before they are stored in the conversation and
+handed back, so nothing a secret is in goes back to the model or leaves
+with the conversation, and the tool still runs with the arguments as the
+model wrote them. One limit stays: a secret the model writes, split over
+two `message.delta` pieces, is in no piece whole, so it is replaced only
+in the completed text.
 
 ## Reading a run back
 

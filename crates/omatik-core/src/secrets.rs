@@ -167,8 +167,13 @@ impl Secrets {
         }
     }
 
-    /// The arguments with every listed value masked, in place.
-    fn mask_arguments(&self, arguments: &mut serde_json::Map<String, serde_json::Value>) {
+    /// The arguments with every listed value masked, in place. The run
+    /// uses it on the copy of a call's arguments that enters the
+    /// conversation; the tool runs with the arguments as they came.
+    pub(crate) fn mask_arguments(
+        &self,
+        arguments: &mut serde_json::Map<String, serde_json::Value>,
+    ) {
         let mut value = serde_json::Value::Object(std::mem::take(arguments));
         self.mask_json(&mut value);
         if let serde_json::Value::Object(masked) = value {

@@ -2184,6 +2184,245 @@ fn allowed_run() -> (FakeStore, RunInput, crate::fakes::FakeTools) {
     (store, request, tools)
 }
 
+/// A denial's reason is masked before it becomes the outcome: the next
+/// ask and the conversation the run hands back hold `***`, not the
+/// secret.
+#[test]
+fn a_denials_reason_is_masked_in_what_the_model_gets() {
+    let store = FakeStore::new();
+    let provider = ScriptedProvider::new(vec![
+        ScriptedTurn::Items(vec![
+            a_tool_call("call_1", "read_file", "notes.txt"),
+            TurnItem::Usage {
+                input: 600,
+                output: 8,
+                total: 608,
+                cost_micros: None,
+            },
+        ]),
+        ScriptedTurn::Items(vec![
+            TurnItem::Text {
+                text: "Seen.".to_owned(),
+            },
+            TurnItem::Usage {
+                input: 300,
+                output: 5,
+                total: 305,
+                cost_micros: None,
+            },
+        ]),
+    ]);
+    let provider_handle = provider.clone();
+    let mut request = request_with(
+        Vec::new(),
+        &store,
+        Vec::new(),
+        None,
+        FakeTools::new(vec![read_file_spec()]),
+        Some(Box::new(FakePolicy::new().with_rule(
+            "read_file",
+            Decision::Deny {
+                reason: "the rule says supersecretkey42 stays".to_owned(),
+            },
+        ))),
+        None,
+    );
+    request.secrets = Secrets::new(["supersecretkey42"]);
+    request.adapters.provider = Box::new(provider);
+    let output = block_on(run(request));
+
+    let denied = Message {
+        role: MessageRole::Tool,
+        parts: vec![Part::ToolResult {
+            call: "call_1".to_owned(),
+            output: "the rule says *** stays".to_owned(),
+            error: None,
+        }],
+    };
+    let asked = provider_handle.asked_with();
+    assert_eq!(
+        asked
+            .last()
+            .expect("the second ask")
+            .get(2)
+            .expect("the tool message"),
+        &denied,
+        "the next ask holds the masked denial"
+    );
+    assert_eq!(
+        output.conversation.get(2).expect("the tool message"),
+        &denied,
+        "the handed-back conversation holds the masked denial"
+    );
+}
+
+/// The model's own text is masked before it enters the conversation: the
+/// next ask and the conversation the run hands back hold `***`.
+#[test]
+fn the_models_text_is_masked_in_the_conversation() {
+    let store = FakeStore::new();
+    let provider = ScriptedProvider::new(vec![
+        ScriptedTurn::Items(vec![
+            TurnItem::Text {
+                text: "the log holds supersecretkey42".to_owned(),
+            },
+            a_tool_call("call_1", "shell", "ls"),
+            TurnItem::Usage {
+                input: 600,
+                output: 8,
+                total: 608,
+                cost_micros: None,
+            },
+        ]),
+        ScriptedTurn::Items(vec![
+            TurnItem::Text {
+                text: "Done.".to_owned(),
+            },
+            TurnItem::Usage {
+                input: 300,
+                output: 5,
+                total: 305,
+                cost_micros: None,
+            },
+        ]),
+    ]);
+    let provider_handle = provider.clone();
+    let mut request = request_with(
+        Vec::new(),
+        &store,
+        Vec::new(),
+        None,
+        FakeTools::new(vec![shell_spec()]),
+        Some(Box::new(FakePolicy::new().with_rule(
+            "shell",
+            Decision::Allow {
+                allowed_by: AllowedBy::Rule,
+            },
+        ))),
+        None,
+    );
+    request.secrets = Secrets::new(["supersecretkey42"]);
+    request.adapters.provider = Box::new(provider);
+    let output = block_on(run(request));
+
+    let turn = Message {
+        role: MessageRole::Assistant,
+        parts: vec![
+            Part::Text {
+                text: "the log holds ***".to_owned(),
+            },
+            Part::ToolCall {
+                call: "call_1".to_owned(),
+                tool: "shell".to_owned(),
+                arguments: [("command".to_owned(), serde_json::json!("ls"))]
+                    .into_iter()
+                    .collect(),
+            },
+        ],
+    };
+    let asked = provider_handle.asked_with();
+    assert_eq!(
+        asked
+            .last()
+            .expect("the second ask")
+            .get(1)
+            .expect("the assistant message"),
+        &turn,
+        "the next ask holds the masked text"
+    );
+    assert_eq!(
+        output.conversation.get(1).expect("the assistant message"),
+        &turn,
+        "the handed-back conversation holds the masked text"
+    );
+}
+
+/// The JSON of a call's arguments is masked on the copy that is stored
+/// and handed back: the next ask and the conversation hold `***`, and the
+/// tool ran with the arguments as the model wrote them.
+#[test]
+fn a_calls_arguments_are_masked_in_the_conversation_but_not_for_the_tool() {
+    let store = FakeStore::new();
+    let provider = ScriptedProvider::new(vec![
+        ScriptedTurn::Items(vec![
+            a_tool_call("call_1", "shell", "echo supersecretkey42"),
+            TurnItem::Usage {
+                input: 600,
+                output: 8,
+                total: 608,
+                cost_micros: None,
+            },
+        ]),
+        ScriptedTurn::Items(vec![
+            TurnItem::Text {
+                text: "Done.".to_owned(),
+            },
+            TurnItem::Usage {
+                input: 300,
+                output: 5,
+                total: 305,
+                cost_micros: None,
+            },
+        ]),
+    ]);
+    let provider_handle = provider.clone();
+    let tools = FakeTools::new(vec![shell_spec()]);
+    let mut request = request_with(
+        Vec::new(),
+        &store,
+        Vec::new(),
+        None,
+        tools.clone(),
+        Some(Box::new(FakePolicy::new().with_rule(
+            "shell",
+            Decision::Allow {
+                allowed_by: AllowedBy::Rule,
+            },
+        ))),
+        None,
+    );
+    request.secrets = Secrets::new(["supersecretkey42"]);
+    request.adapters.provider = Box::new(provider);
+    let output = block_on(run(request));
+
+    // The tool ran with the raw arguments.
+    let ran_calls = tools.ran();
+    let ran = ran_calls.first().expect("one call ran");
+    assert_eq!(
+        ran.arguments
+            .get("command")
+            .and_then(serde_json::Value::as_str),
+        Some("echo supersecretkey42"),
+        "the tool ran with the arguments as the model wrote them"
+    );
+
+    let mut arguments = serde_json::Map::new();
+    arguments.insert("command".to_owned(), serde_json::json!("echo ***"));
+    let turn = Message {
+        role: MessageRole::Assistant,
+        parts: vec![Part::ToolCall {
+            call: "call_1".to_owned(),
+            tool: "shell".to_owned(),
+            arguments,
+        }],
+    };
+    let asked = provider_handle.asked_with();
+    assert_eq!(
+        asked
+            .last()
+            .expect("the second ask")
+            .get(1)
+            .expect("the assistant message"),
+        &turn,
+        "the next ask holds the masked arguments"
+    );
+    assert_eq!(
+        output.conversation.get(1).expect("the assistant message"),
+        &turn,
+        "the handed-back conversation holds the masked arguments"
+    );
+}
+
 /// Case 16: reading the events of case 2 back gives the conversation that
 /// run ended with.
 #[test]

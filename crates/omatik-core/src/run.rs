@@ -392,6 +392,9 @@ impl Run {
         let had_calls = !calls.is_empty();
         if calls.is_empty() {
             self.emit_usage(usage).await?;
+            // The text is masked on the copy that enters the conversation;
+            // the events were masked by `emit()`.
+            let text = self.secrets.mask(&text);
             let mut parts = Vec::new();
             if !text.is_empty() {
                 parts.push(Part::Text { text });
@@ -416,16 +419,23 @@ impl Run {
             }
             self.emit_usage(usage).await?;
             // Step 7: add the turn to the conversation: the model's text,
-            // its calls, and what came of them.
+            // its calls, and what came of them. The text and the JSON of
+            // the arguments are masked on the copy that is stored, so
+            // nothing a secret is in goes back to the model or leaves
+            // with the conversation; the tool ran with the arguments as
+            // the model wrote them.
+            let text = self.secrets.mask(&text);
             let mut parts = Vec::new();
             if !text.is_empty() {
                 parts.push(Part::Text { text });
             }
             for (request, _) in &results {
+                let mut arguments = request.arguments.clone();
+                self.secrets.mask_arguments(&mut arguments);
                 parts.push(Part::ToolCall {
                     call: request.call.clone(),
                     tool: request.tool.clone(),
-                    arguments: request.arguments.clone(),
+                    arguments,
                 });
             }
             self.conversation.push(Message {
@@ -614,7 +624,9 @@ impl Run {
     }
 
     /// The call was not run: `tool.denied`, and the model gets a result
-    /// that says it was denied and why. The run goes on.
+    /// that says it was denied and why. The reason is masked before it
+    /// becomes the outcome, so nothing a secret is in reaches the model;
+    /// the event is masked by `emit()` like every other. The run goes on.
     async fn deny(
         &mut self,
         request: &CallRequest,
@@ -622,6 +634,7 @@ impl Run {
         reason: String,
     ) -> Result<ToolOutcome, AdapterError> {
         self.totals.denied += 1;
+        let reason = self.secrets.mask(&reason);
         self.emit(Kind::ToolDenied(ToolDenied {
             call: request.call.clone(),
             tool: request.tool.clone(),
