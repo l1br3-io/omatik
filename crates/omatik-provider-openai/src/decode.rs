@@ -62,7 +62,10 @@ impl Decoder {
         })?;
         // A payload that is one JSON object carrying an error and no
         // choices is the endpoint failing inside its stream of 200. The
-        // pieces before it stand; the turn ends with the error.
+        // pieces before it stand; the turn ends with the error. A chunk
+        // that carries an error and choices too is read as a normal
+        // chunk and its error is dropped: OpenAI does not send that
+        // shape.
         if value.get("error").is_some() && value.get("choices").is_none() {
             let reported = value
                 .get("error")
@@ -426,6 +429,24 @@ mod tests {
         assert!(
             message.contains("the model is loading"),
             "names the server's message: {message}"
+        );
+    }
+
+    /// A chunk that carries an error and choices too is read as a normal
+    /// chunk: OpenAI does not send that shape, and the error field of a
+    /// normal chunk is dropped with the rest of what this crate does not
+    /// read.
+    #[test]
+    fn a_chunk_with_an_error_and_choices_is_read_as_a_normal_chunk() {
+        let items = decode_all(&[
+            r#"{"error":{"message":"not an error for this crate"},"choices":[{"delta":{"content":"hi"}}]}"#,
+        ])
+        .expect("a chunk with an error and choices is a normal chunk");
+        assert_eq!(
+            items,
+            vec![TurnItem::Text {
+                text: "hi".to_owned()
+            }]
         );
     }
 
