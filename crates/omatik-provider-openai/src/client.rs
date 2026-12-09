@@ -987,6 +987,29 @@ mod tests {
         );
     }
 
+    /// A 429 is retried like a 5xx: the next attempt's 200 is the
+    /// answer, one request was made again, and one wait went by.
+    #[tokio::test]
+    async fn a_429_is_retried_and_the_next_attempts_200_is_the_answer() {
+        let server = FakeModelServer::start(Duration::from_secs(30)).expect("the server starts");
+        server.script(a_refusal(429));
+        server.script(a_success());
+        let (provider, recorded) = a_provider_that_records_waits(&server);
+
+        let mut turn = provider
+            .turn(&[a_user_message()], &[], Cancel::new())
+            .await
+            .expect("the second attempt gives a turn");
+        assert!(!all_pieces(&mut turn).await.is_empty(), "the turn streams");
+        assert_eq!(server.requests().len(), 2, "one retry was made");
+        let waits = recorded.lock().expect("the waits lock holds").clone();
+        assert_eq!(
+            waits.iter().sum::<Duration>(),
+            Duration::from_secs(1),
+            "one wait of one second went by: {waits:?}"
+        );
+    }
+
     #[tokio::test]
     async fn three_500s_give_status_with_the_code_and_the_first_line() {
         let server = FakeModelServer::start(Duration::from_secs(30)).expect("the server starts");
