@@ -165,8 +165,8 @@ impl Policy {
     /// The run's working directory, for the `path` patterns: a call's
     /// `path` argument is judged joined onto it, with `.` and `..`
     /// resolved. The default is `.`, the directory the run starts in.
-    /// The directory is used as given, so a `path` rule sees absolute
-    /// paths only when the host hands an absolute directory.
+    /// A relative `path` argument is judged as an absolute path only
+    /// when the host hands an absolute directory.
     pub fn with_working_directory(mut self, working_directory: impl Into<String>) -> Self {
         self.working_directory = working_directory.into();
         self
