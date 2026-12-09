@@ -281,7 +281,7 @@ impl LinePicker {
     /// line, without a line ending. Like `str::lines`, its carriage
     /// return is kept.
     fn finish(&mut self) {
-        if !self.carry.is_empty() {
+        if self.mode == Mode::Show && !self.carry.is_empty() {
             self.lines_done = self.lines_done.saturating_add(1);
             let line = std::mem::take(&mut self.carry);
             self.show_line(&line);
@@ -379,6 +379,15 @@ impl LinePicker {
             .saturating_sub(u64::try_from(self.shown).unwrap_or(u64::MAX));
         let mut answer = Answer::plain(self.output);
         let mut truncated = false;
+        if self.shown == 0 && left == 0 {
+            // The offset named a line the file does not have: say what
+            // the file has instead. No line was cut and none is left.
+            answer.output.push_str(&format!(
+                "[no line {offset}: the file has {} lines]\n",
+                self.lines_done
+            ));
+            return answer;
+        }
         if cut_line.is_some() && !answer.output.is_empty() && !answer.output.ends_with('\n') {
             // The cut head ends inside the line: the notice starts on a
             // line of its own.
@@ -755,6 +764,29 @@ mod tests {
                 .contains("[truncated: 2 more lines in the file; call again with offset 2]"),
             "the lines left are counted and the next offset is after the cut line: {}",
             answer.output.lines().next_back().unwrap_or_default()
+        );
+    }
+
+    /// An `offset` past the last line is answered with the count of
+    /// lines the file has and the word that there is no such line: no
+    /// error, and nothing truncated.
+    #[test]
+    fn an_offset_past_the_last_line_says_how_many_lines_the_file_has() {
+        let dir = TestDir::new();
+        dir.write("two.txt", "alpha\nbeta\n");
+        let answer = read(&dir, serde_json::json!({ "path": "two.txt", "offset": 99 }))
+            .expect("the answer is not an error");
+        assert_eq!(answer.error, None);
+        assert!(!answer.truncated);
+        assert!(
+            answer.output.contains("no line 99"),
+            "the answer says there is no such line: {}",
+            answer.output
+        );
+        assert!(
+            answer.output.contains("the file has 2 lines"),
+            "the answer says how many lines the file has: {}",
+            answer.output
         );
     }
 
