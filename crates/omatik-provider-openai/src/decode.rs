@@ -5,6 +5,10 @@
 //! time under an `index` and are joined here; the whole calls come out at
 //! the end of the stream, each with its arguments parsed as one JSON
 //! object. Usage comes when the server sends it, and is absent otherwise.
+//! When usage is asked for, OpenAI's stream carries `"usage": null` in
+//! every chunk but the last, and the last carries the figures with an
+//! empty choices array: a usage of null, and a usage object holding none
+//! of the three figures, are both the same as no usage.
 #![warn(clippy::indexing_slicing, clippy::arithmetic_side_effects)]
 
 use std::collections::BTreeMap;
@@ -82,10 +86,34 @@ impl Decoder {
             }
         }
         if let Some(usage) = value.get("usage") {
-            let usage = usage.as_object().ok_or_else(|| {
-                ProviderError::Decode("the usage is not one JSON object".to_owned())
-            })?;
-            items.push(usage_item(usage)?);
+            match usage.as_object() {
+                Some(usage) => {
+                    // An object holding none of the three figures is the
+                    // same as no usage; some of them and not all stays an
+                    // error in `usage_item`.
+                    let carries_a_figure =
+                        ["prompt_tokens", "completion_tokens", "total_tokens"]
+                            .iter()
+                            .any(|name| {
+                                usage
+                                    .get(*name)
+                                    .and_then(serde_json::Value::as_u64)
+                                    .is_some()
+                            });
+                    if carries_a_figure {
+                        items.push(usage_item(usage)?);
+                    }
+                }
+                None if usage.is_null() => {
+                    // OpenAI's stream carries `"usage": null` in every
+                    // chunk but the last: null is the same as no usage.
+                }
+                None => {
+                    return Err(ProviderError::Decode(
+                        "the usage is not one JSON object".to_owned(),
+                    ));
+                }
+            }
         }
         Ok(items)
     }
@@ -321,6 +349,51 @@ mod tests {
             vec![TurnItem::Text {
                 text: "hi".to_owned()
             }]
+        );
+    }
+
+    /// A `usage` of null, as OpenAI's stream carries in every chunk but
+    /// the last, is the same as no usage.
+    #[test]
+    fn a_usage_of_null_is_no_usage() {
+        let items = decode_all(&[
+            r#"{"choices":[{"delta":{"content":"hi"}}],"usage":null}"#,
+            r#"{"choices":[],"usage":null}"#,
+        ])
+        .expect("null usage carries no error");
+        assert_eq!(
+            items,
+            vec![TurnItem::Text {
+                text: "hi".to_owned()
+            }]
+        );
+    }
+
+    /// A usage object holding none of the three figures is the same as no
+    /// usage: no usage came.
+    #[test]
+    fn a_usage_object_with_no_figures_is_no_usage() {
+        let items = decode_all(&[
+            r#"{"choices":[{"delta":{"content":"hi"}}]}"#,
+            r#"{"choices":[],"usage":{}}"#,
+        ])
+        .expect("an empty usage object carries no error");
+        assert_eq!(
+            items,
+            vec![TurnItem::Text {
+                text: "hi".to_owned()
+            }]
+        );
+    }
+
+    /// A usage object with some of the figures and not all stays an error.
+    #[test]
+    fn a_usage_with_some_figures_and_not_all_stays_an_error() {
+        let error = decode_all(&[r#"{"choices":[],"usage":{"prompt_tokens":10}}"#])
+            .expect_err("a partial usage is an error");
+        assert!(
+            matches!(error, ProviderError::Decode(_)),
+            "read as {error:?}"
         );
     }
 

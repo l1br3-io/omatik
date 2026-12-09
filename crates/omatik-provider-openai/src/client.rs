@@ -1001,6 +1001,71 @@ mod tests {
         assert_eq!(server.clients_gone(), 1, "the server saw its client go");
     }
 
+    /// OpenAI's stream, when usage is asked for: every chunk but the last
+    /// carries `"usage":null`, and the last carries the figures with an
+    /// empty choices array.
+    #[tokio::test]
+    async fn a_stream_with_null_usage_until_the_last_chunk_streams_whole() {
+        let server = FakeModelServer::start(Duration::from_secs(5)).expect("the server starts");
+        let chunk = |json: &str| {
+            Piece {
+                delay: Duration::ZERO,
+                bytes: format!("data: {json}\n\n").into_bytes(),
+            }
+        };
+        server.script(ScriptedResponse {
+            before: Duration::ZERO,
+            abort: false,
+            status: 200,
+            headers: vec![("content-type".to_owned(), "text/event-stream".to_owned())],
+            body: vec![
+                chunk(r#"{"choices":[{"delta":{"role":"assistant"}}],"usage":null}"#),
+                chunk(r#"{"choices":[{"delta":{"content":"He"}}],"usage":null}"#),
+                chunk(r#"{"choices":[{"delta":{"content":"llo"}}],"usage":null}"#),
+                chunk(r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"shell","arguments":"{\"co"}}]}}],"usage":null}"#),
+                chunk(r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"mmand\":\"ls\"}"}}]}}],"usage":null}"#),
+                chunk(r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":null}"#),
+                chunk(r#"{"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}"#),
+                chunk("[DONE]"),
+            ],
+        });
+        let provider = a_provider(&server, None);
+
+        let mut turn = provider
+            .turn(&[a_user_message()], &[], Cancel::new())
+            .await
+            .expect("the turn starts");
+        let items = all_pieces(&mut turn).await;
+        assert_eq!(
+            items,
+            vec![
+                TurnItem::Text {
+                    text: "He".to_owned()
+                },
+                TurnItem::Text {
+                    text: "llo".to_owned()
+                },
+                TurnItem::Usage {
+                    input: 10,
+                    output: 5,
+                    total: 15,
+                    cost_micros: None,
+                },
+                TurnItem::ToolCall(omatik_core::prelude::CallRequest {
+                    call: "call_1".to_owned(),
+                    tool: "shell".to_owned(),
+                    arguments: [("command".to_owned(), serde_json::json!("ls"))]
+                        .into_iter()
+                        .collect(),
+                }),
+            ]
+        );
+        assert!(
+            turn.next().await.is_none(),
+            "nothing comes after the usage"
+        );
+    }
+
     /// A turn cancelled before it starts makes no request, and no retry.
     #[tokio::test]
     async fn a_cancelled_turn_sends_no_retry() {
