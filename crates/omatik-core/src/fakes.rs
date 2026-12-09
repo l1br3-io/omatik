@@ -380,11 +380,17 @@ impl Ask for FakeAsk {
     }
 }
 
+/// What a hooks fake was asked: the moment, and the call of the two tool
+/// moments.
+type HooksAsked = Vec<(Moment, Option<CallRequest>)>;
+
 /// A hooks fake that records what it was asked, and answers from a table
-/// of scripted outcomes.
+/// of scripted outcomes. A clone shares the state, so a test can read what
+/// the hooks were asked after they were handed over.
+#[derive(Debug, Clone)]
 pub struct FakeHooks {
     outcomes: HashMap<Moment, Vec<HookOutcome>>,
-    asked: Mutex<Vec<(Moment, Option<CallRequest>)>>,
+    asked: Arc<Mutex<HooksAsked>>,
 }
 
 impl FakeHooks {
@@ -392,7 +398,7 @@ impl FakeHooks {
     pub fn new() -> Self {
         Self {
             outcomes: HashMap::new(),
-            asked: Mutex::new(Vec::new()),
+            asked: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -404,7 +410,7 @@ impl FakeHooks {
 
     /// Every moment the hooks were asked about, with the call of the two
     /// tool moments, in order.
-    pub fn asked(&self) -> Vec<(Moment, Option<CallRequest>)> {
+    pub fn asked(&self) -> HooksAsked {
         self.asked.lock().expect("no test holds the hooks").clone()
     }
 }
@@ -421,9 +427,8 @@ impl Hooks for FakeHooks {
             .lock()
             .expect("no test holds the hooks")
             .push((moment, call.cloned()));
-        Box::pin(std::future::ready(
-            self.outcomes.get(&moment).cloned().unwrap_or_default(),
-        ))
+        let scripted = self.outcomes.get(&moment).cloned().unwrap_or_default();
+        Box::pin(std::future::ready(scripted))
     }
 }
 

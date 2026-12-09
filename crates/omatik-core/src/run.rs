@@ -7,11 +7,12 @@
 
 use crate::adapter::{
     AdapterError, Ask, AskQuestion, CallRequest, Cancel, Clock, Context, Decision, EventSink,
-    Hooks, Instructions, Policy, Provider, Store, ToolOutcome, ToolSpec, Tools, TurnItem,
+    HookOutcome, Hooks, Instructions, Moment, Policy, Provider, Store, ToolOutcome, ToolSpec,
+    Tools, TurnItem,
 };
 use crate::conversation::{Message, Part, Role};
 use crate::event::{
-    AllowedBy, Answer, DeniedBy, ErrorEvent, Event, Kind, MessageCompleted, MessageDelta,
+    AllowedBy, Answer, DeniedBy, ErrorEvent, Event, HookRan, Kind, MessageCompleted, MessageDelta,
     PermissionAnswered, PermissionAsked, Prompt, Role as PromptRole, Rule, RunCompleted,
     RunStarted, RunStatus, ToolCall, ToolDenied, ToolResult, Usage,
 };
@@ -217,6 +218,7 @@ impl Run {
             resumed: None,
         }))
         .await?;
+        self.hooks(Moment::RunStarted, None).await?;
         if let Some(instructions) = &self.adapters.instructions
             && let Some(text) = instructions.system_text().await
         {
@@ -390,7 +392,7 @@ impl Run {
         let decision = decision.unwrap_or_else(|| built_in_default(read_only));
         match decision {
             Decision::Allow { allowed_by } => {
-                let outcome = self.run_allowed(&request, allowed_by).await?;
+                let outcome = self.checked_run(&request, allowed_by).await?;
                 Ok((request, outcome))
             }
             Decision::Ask { rule } => {
@@ -423,7 +425,7 @@ impl Run {
                         .await?;
                         match answer {
                             Answer::Allow => {
-                                let outcome = self.run_allowed(&request, AllowedBy::Ask).await?;
+                                let outcome = self.checked_run(&request, AllowedBy::Ask).await?;
                                 Ok((request, outcome))
                             }
                             Answer::Deny => {
@@ -457,6 +459,32 @@ impl Run {
         }
     }
 
+    /// The hooks of one moment, and one `hook.ran` event per hook that
+    /// ran. The order of several hooks at one moment is the adapter's; the
+    /// core only acts on what comes back.
+    async fn hooks(
+        &mut self,
+        moment: Moment,
+        call: Option<&CallRequest>,
+    ) -> Result<Vec<HookOutcome>, AdapterError> {
+        let Some(hooks) = &self.adapters.hooks else {
+            return Ok(Vec::new());
+        };
+        let outcomes = hooks.run(moment, call).await;
+        let event = moment.event_text();
+        for outcome in &outcomes {
+            self.emit(Kind::HookRan(HookRan {
+                hook: outcome.hook.clone(),
+                event: event.to_owned(),
+                blocked: outcome.blocked,
+                error: outcome.error.clone(),
+                duration_ms: outcome.duration_ms,
+            }))
+            .await?;
+        }
+        Ok(outcomes)
+    }
+
     /// The call was allowed: the hooks are asked at before_tool (they
     /// arrive with the hooks task), the tool runs inside its time limit,
     /// and `tool.result` says what came of it.
@@ -477,7 +505,29 @@ impl Run {
             allowed_by,
         }))
         .await?;
+        self.hooks(Moment::AfterTool, Some(request)).await?;
         Ok(outcome)
+    }
+
+    /// The call passed the permission check: the hooks are asked at
+    /// before_tool, and a block ends the matter before the tool runs.
+    /// Hooks are never asked about a call the policy denied.
+    async fn checked_run(
+        &mut self,
+        request: &CallRequest,
+        allowed_by: AllowedBy,
+    ) -> Result<ToolOutcome, AdapterError> {
+        let outcomes = self.hooks(Moment::BeforeTool, Some(request)).await?;
+        if outcomes.iter().any(|outcome| outcome.blocked) {
+            return self
+                .deny(
+                    request,
+                    DeniedBy::Hook,
+                    "a hook blocked the call".to_owned(),
+                )
+                .await;
+        }
+        self.run_allowed(request, allowed_by).await
     }
 
     /// The call was not run: `tool.denied`, and the model gets a result
@@ -521,8 +571,10 @@ impl Run {
         Ok(())
     }
 
-    /// Step 8: the run ran to its end.
+    /// Step 8: the run ran to its end. The hooks are asked at
+    /// run_finished before the last event.
     async fn finish(&mut self) -> Result<(), AdapterError> {
+        self.hooks(Moment::RunFinished, None).await?;
         self.status = RunStatus::Completed;
         let totals = self.totals.clone();
         self.emit(Kind::RunCompleted(RunCompleted {

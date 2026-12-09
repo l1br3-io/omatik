@@ -2,14 +2,14 @@
 //! named `case_<number>_<name>`, as the chunk numbers them.
 
 use crate::adapter::{
-    CallRequest, Cancel, Decision, EventSink, Instructions, Policy, ToolOutcome, ToolSpec, TurnItem,
+    CallRequest, Cancel, Decision, EventSink, HookOutcome, Instructions, Moment, Policy,
+    ToolOutcome, ToolSpec, TurnItem,
 };
 use crate::conversation::{Message, Part, Role as MessageRole};
-use crate::event::AllowedBy;
-use crate::event::{Kind, Role as PromptRole, Rule, RunStatus};
+use crate::event::{AllowedBy, DeniedBy, Kind, Role as PromptRole, Rule, RunStatus};
 use crate::fakes::{
-    FakeAsk, FakeClock, FakeInstructions, FakePolicy, FakeStore, FakeTools, Journal, RecordingSink,
-    ScriptedProvider, ScriptedTurn, block_on,
+    FakeAsk, FakeClock, FakeHooks, FakeInstructions, FakePolicy, FakeStore, FakeTools, Journal,
+    RecordingSink, ScriptedProvider, ScriptedTurn, block_on,
 };
 use crate::run::{Adapters, RunId, RunInput, run};
 
@@ -662,4 +662,177 @@ fn an_ask_that_fails_gives_the_same_events_as_no_ask() {
         .map(|event| event.to_line().expect("a stored event writes back"))
         .collect();
     assert_eq!(asked_lines, absent_lines);
+}
+
+/// A call turn and a plain answer, for the hook cases.
+fn hook_setup(
+    store: &FakeStore,
+    hooks: FakeHooks,
+    tools: FakeTools,
+    policy: Option<Box<dyn Policy>>,
+    answer: &str,
+) -> RunInput {
+    let mut request = request_with(
+        vec![
+            ScriptedTurn::Items(vec![
+                a_tool_call("call_1", "shell", "cargo test"),
+                TurnItem::Usage {
+                    input: 812,
+                    output: 10,
+                    total: 822,
+                    cost_micros: None,
+                },
+            ]),
+            ScriptedTurn::Items(vec![
+                TurnItem::Text {
+                    text: answer.to_owned(),
+                },
+                TurnItem::Usage {
+                    input: 492,
+                    output: 8,
+                    total: 500,
+                    cost_micros: None,
+                },
+            ]),
+        ],
+        store,
+        Vec::new(),
+        None,
+        tools,
+        policy,
+        None,
+    );
+    request.adapters.hooks = Some(Box::new(hooks));
+    request
+}
+
+/// Case 10, a hook blocks a call: the events equal the golden file, and
+/// the tool never runs.
+#[test]
+fn case_10_a_hook_blocks_a_call() {
+    let store = FakeStore::new();
+    let tools = FakeTools::new(vec![shell_spec()]);
+    let hooks = FakeHooks::new().with_outcomes(
+        Moment::BeforeTool,
+        vec![HookOutcome {
+            hook: "scripts/gate.sh".to_owned(),
+            blocked: true,
+            error: Some("the hook refused".to_owned()),
+            duration_ms: 120,
+        }],
+    );
+    let policy = FakePolicy::new().with_rule(
+        "shell",
+        Decision::Allow {
+            allowed_by: AllowedBy::Rule,
+        },
+    );
+    let request = hook_setup(
+        &store,
+        hooks,
+        tools.clone(),
+        Some(Box::new(policy)),
+        "Skipping it.",
+    );
+    let output = block_on(run(request));
+
+    assert_events_match(&store, include_str!("golden/hook-blocks.jsonl"));
+    assert!(tools.ran().is_empty(), "the tool never runs");
+    assert_eq!(output.totals.calls, 0);
+    assert_eq!(output.totals.denied, 1);
+}
+
+/// Case 11: with a deny from the policy, the hooks were asked at the two
+/// run moments, never at `before_tool`.
+#[test]
+fn case_11_hooks_are_not_asked_about_a_policy_deny() {
+    let store = FakeStore::new();
+    let hooks = FakeHooks::new();
+    let hooks_handle = hooks.clone();
+    let policy = FakePolicy::new().with_rule(
+        "shell",
+        Decision::Deny {
+            reason: "rule 3 denies shell".to_owned(),
+        },
+    );
+    let request = hook_setup(
+        &store,
+        hooks,
+        FakeTools::new(vec![shell_spec()]),
+        Some(Box::new(policy)),
+        "Understood.",
+    );
+    block_on(run(request));
+
+    let asked_moments: Vec<Moment> = hooks_handle
+        .asked()
+        .into_iter()
+        .map(|(moment, _)| moment)
+        .collect();
+    assert_eq!(asked_moments, [Moment::RunStarted, Moment::RunFinished]);
+    let denied = store.events().iter().find_map(|event| match event.kind() {
+        Kind::ToolDenied(denial) => Some(denial.by),
+        _ => None,
+    });
+    assert_eq!(denied, Some(DeniedBy::Policy));
+}
+
+/// A run with hooks and no block has a `hook.ran` at each of the four
+/// moments, at the places the spec names.
+#[test]
+fn hooks_at_the_four_moments() {
+    let store = FakeStore::new();
+    let hooks = FakeHooks::new()
+        .with_outcomes(
+            Moment::RunStarted,
+            vec![HookOutcome {
+                hook: "hooks/start.sh".to_owned(),
+                blocked: false,
+                error: None,
+                duration_ms: 3,
+            }],
+        )
+        .with_outcomes(
+            Moment::BeforeTool,
+            vec![HookOutcome {
+                hook: "hooks/gate.sh".to_owned(),
+                blocked: false,
+                error: None,
+                duration_ms: 120,
+            }],
+        )
+        .with_outcomes(
+            Moment::AfterTool,
+            vec![HookOutcome {
+                hook: "hooks/after.sh".to_owned(),
+                blocked: false,
+                error: None,
+                duration_ms: 4,
+            }],
+        )
+        .with_outcomes(
+            Moment::RunFinished,
+            vec![HookOutcome {
+                hook: "hooks/end.sh".to_owned(),
+                blocked: false,
+                error: None,
+                duration_ms: 2,
+            }],
+        );
+    let policy = FakePolicy::new().with_rule(
+        "shell",
+        Decision::Allow {
+            allowed_by: AllowedBy::Rule,
+        },
+    );
+    let request = hook_setup(
+        &store,
+        hooks,
+        FakeTools::new(vec![shell_spec()]),
+        Some(Box::new(policy)),
+        "Done.",
+    );
+    block_on(run(request));
+
+    assert_events_match(&store, include_str!("golden/hooks-four-moments.jsonl"));
 }
