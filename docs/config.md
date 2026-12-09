@@ -21,14 +21,27 @@ decision = "allow"
 ```
 
 - `tool` is the tool's exact name, or a name ending in `*`, which names
-  every tool whose name starts that way. A rule for a tool that is not
-  there right now (an MCP server that is not started, say) is accepted.
+  every tool whose name starts that way. `*` alone names every tool. A
+  `*` in the middle of a name is an ordinary character: `a*b` names the
+  tool `a*b`. A rule for a tool that is not there right now (an MCP
+  server that is not started, say) is accepted.
 - `decision` is `allow`, `ask` or `deny`.
 - `command` narrows a rule for `shell`: the pattern is matched against
-  the command text, with the spaces around it removed.
-- `path` narrows a rule for a tool that takes a path: the call's path is
-  judged where it really lands, joined onto the working directory with
-  `.` and `..` resolved.
+  the command text, with the spaces around it removed. In a `command`
+  pattern, `*` stops at a `/`: `rm *` names `rm -rf build`, and does
+  not name `rm -rf /` or `rm -rf ./build`. Where a slash can appear,
+  write `**`.
+- `path` narrows a rule for a tool that takes a path. The pattern is
+  matched against the call's path joined onto the run's working
+  directory, with `.` and `..` resolved, as text. omatik starts a run
+  in an absolute directory (the one it was started in, or the one
+  `--cwd` names), so the text a rule sees is an absolute path. A rule
+  for the project's own files starts with `**/` (`**/src/**`,
+  `**/.env*`) or names the directory; a rule that starts with a plain
+  name, like `src/**` or `.env*`, matches nothing in a real run. A
+  symbolic link is not followed — the link's own path is judged — and
+  the match is case-sensitive, so on a disk that ignores case (a Mac by
+  default) a `deny` is sidestepped by a change of case.
 - A rule with neither pattern matches every call of the tool.
 
 ## Patterns
@@ -39,7 +52,7 @@ A pattern is matched against the whole text, and it is case-sensitive.
 |---|---|
 | `*` | Any characters, except `/` |
 | `**` | Any characters, including `/` |
-| `?` | One character |
+| `?` | One character, `/` included |
 | Anything else | Itself. `[` has no special meaning |
 
 `src/**` matches `src/a/b.rs`; `src/*` matches `src/a.rs` and not
@@ -85,12 +98,15 @@ asks before the first write.
 ## A mistaken file stops the run
 
 A mistake in `omatik.toml` never becomes a rule that is quietly skipped.
-omatik refuses to start (exit code 2) and names the rule by its number,
-counting from 1. These are mistakes: a line that is not valid TOML; a
-`decision` that is none of the three words; a key a rule or the
+omatik refuses to start (exit code 2) and names the mistake: a mistake
+in a rule names the rule by its number, counting from 1. These are
+mistakes: a line that is not valid TOML; a `decision` that is none of
+the three words; a rule with no `decision`; a key a rule or the
 `[secrets]` table does not know; a rule with no `tool`; a `command`
 pattern on `read_file`, `write_file` or `edit_file`; and a `path` pattern
-on `shell` — each of those could never match, so each is a mistake.
+on `shell` — each of those could never match, so each is a mistake. A
+line that is not valid TOML, and a key the `[secrets]` table does not
+know, are named by their line and column, not by a rule's number.
 
 ## The secrets list
 
