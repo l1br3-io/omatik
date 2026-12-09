@@ -521,9 +521,12 @@ impl HttpTurn {
         };
         if n == 0 {
             // The stream ended: the turn ends with it, with or without the
-            // end mark. A 200 that ends without one data line carried no
-            // event stream; what came names itself.
+            // end mark. `finish` is what counts a last line that never got
+            // its newline, so "no data line" is judged after it. A 200
+            // that ends without one data line carried no event stream;
+            // what came names itself.
             self.reader = None;
+            let payloads = self.sse.finish()?;
             if self.sse.data_lines() == 0 {
                 self.done = true;
                 return Err(ProviderError::Decode(format!(
@@ -531,7 +534,6 @@ impl HttpTurn {
                     String::from_utf8_lossy(&self.first_line)
                 )));
             }
-            let payloads = self.sse.finish()?;
             self.queue_payloads(payloads)?;
             let items = self.decoder.finish()?;
             self.queue.extend(items);
@@ -817,6 +819,37 @@ mod tests {
             body: vec![Piece {
                 delay: Duration::ZERO,
                 bytes: a_text_chunk("only"),
+            }],
+        });
+        let provider = a_provider(&server, None);
+
+        let mut turn = provider
+            .turn(&[a_user_message()], &[], Cancel::new())
+            .await
+            .expect("the turn starts");
+        let items = all_pieces(&mut turn).await;
+        assert_eq!(
+            items,
+            vec![TurnItem::Text {
+                text: "only".to_owned()
+            }]
+        );
+    }
+
+    /// A 200 whose body is one `data:` line with a text delta and no
+    /// newline at its end: the parser's end counts that last line, so
+    /// the turn streams the text and ends well.
+    #[tokio::test]
+    async fn a_stream_whose_only_data_line_never_got_its_newline_still_streams() {
+        let server = FakeModelServer::start(Duration::from_secs(5)).expect("the server starts");
+        server.script(ScriptedResponse {
+            before: Duration::ZERO,
+            abort: false,
+            status: 200,
+            headers: vec![("content-type".to_owned(), "text/event-stream".to_owned())],
+            body: vec![Piece {
+                delay: Duration::ZERO,
+                bytes: br#"data: {"choices":[{"delta":{"content":"only"}}]}"#.to_vec(),
             }],
         });
         let provider = a_provider(&server, None);
