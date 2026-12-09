@@ -51,6 +51,6 @@ An `OMATIK_` name that is set always wins over its `OPENAI_` name.
 | `Connect` | Nothing answers at the address | Check that the server is running, and that the base url points at it — it usually ends in `/v1` |
 | `Status` | The endpoint answered with an error status, and the message says which | 401: the key was refused, check `OMATIK_API_KEY` or `OPENAI_API_KEY`. 404: the address is likely wrong, the base url usually ends in `/v1`. 429 or 5xx: the endpoint is busy or failing; omatik retries these twice before giving up |
 | `Decode` | The answer was not in the shape omatik reads, or one turn went over 16 MiB of JSON | Retry the prompt; if it repeats, the endpoint may not speak streaming chat completions as expected |
-| `Timeout` | A time limit was hit, and the message says which: 30 seconds to connect, or 120 seconds without any byte | Check that the server is up and answering; a slow model may need a longer limit in a later version |
+| `Timeout` | A time limit was hit, and the message says which: 30 seconds to connect, 120 seconds without any byte, or a request that could not be sent — a write that made no progress for as long as the read limit. That last one is a limit on standing still, not on the whole body: a large conversation on a slow link is not cut | Check that the server is up and answering; a slow model may need a longer limit in a later version |
 | `Io` | The connection broke | Retry; if it repeats, check the network between omatik and the endpoint |
 | `Cancelled` | The run was cancelled | Nothing to do |
