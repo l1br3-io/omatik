@@ -1238,6 +1238,29 @@ mod tests {
         }
     }
 
+    /// The command runs under `/bin/sh` and no other shell: `$0` is
+    /// exactly the path the tool hands to the system, so a change of
+    /// that path shows in the answer. What sits at the path is the
+    /// system's business - on a Mac `/bin/sh` is itself bash in its
+    /// POSIX mode - so this holds the invocation, which is what the
+    /// spec's never-rule names.
+    #[test]
+    fn the_command_runs_under_bin_sh_and_no_other_shell() {
+        let dir = TestDir::new();
+        let answer = run(dir.path(), serde_json::json!({ "command": "echo \"$0\"" }))
+            .expect("the command runs");
+        let first = answer.output.lines().next().unwrap_or_default();
+        assert_eq!(
+            first, "/bin/sh",
+            "the shell is /bin/sh, not another: {first}"
+        );
+        assert!(
+            !answer.output.contains("bash"),
+            "no other shell is named in the answer: {}",
+            answer.output
+        );
+    }
+
     /// The keeper holds a hundred megabytes down to its caps: about
     /// one head and one tail, under 64 KiB, whatever came in.
     #[test]
