@@ -12,6 +12,7 @@
 #![warn(missing_docs)]
 
 pub mod paths;
+pub mod read;
 
 mod write;
 
@@ -19,6 +20,9 @@ mod write;
 mod testdir;
 
 use std::path::PathBuf;
+
+use omatik_core::adapter::{AdapterError, BoxFut, Store};
+use omatik_core::event::Event;
 
 use crate::paths::ensure_dir;
 
@@ -60,6 +64,24 @@ pub enum StoreError {
         /// The text that is not a run id.
         run: String,
     },
+    /// A complete line of a stored run cannot be read.
+    #[error("{run}: line {line}: {reason}")]
+    BadLine {
+        /// The run whose line cannot be read.
+        run: String,
+        /// The line's number, counting from 1.
+        line: u64,
+        /// What is wrong with the line.
+        reason: String,
+    },
+    /// A complete line of a stored run is longer than a reader takes.
+    #[error("{run}: line {line} is longer than 16 MiB")]
+    LineTooLong {
+        /// The run whose line is too long.
+        run: String,
+        /// The line's number, counting from 1.
+        line: u64,
+    },
 }
 
 /// The plain-text store. One file per run under its directory:
@@ -91,4 +113,22 @@ pub mod prelude {
 
     pub use crate::paths::default_dir;
     pub use crate::{SessionStore, StoreError};
+}
+
+/// The store fills the core's `Store` slot: events are appended to the
+/// run's file, and the core reads a run back as its lines.
+impl Store for SessionStore {
+    fn save(&self, event: &Event) -> BoxFut<'static, Result<(), AdapterError>> {
+        let result = self
+            .append(event)
+            .map_err(|error| AdapterError::new(error.to_string()));
+        Box::pin(std::future::ready(result))
+    }
+
+    fn lines(&self, run: &str) -> BoxFut<'static, Result<Vec<String>, AdapterError>> {
+        let result = self
+            .read_lines(run)
+            .map_err(|error| AdapterError::new(error.to_string()));
+        Box::pin(std::future::ready(result))
+    }
 }
