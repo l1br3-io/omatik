@@ -1090,6 +1090,51 @@ mod tests {
     }
 
     #[test]
+    fn the_listing_is_oldest_first_by_when_the_runs_started() {
+        let dir = TestDir::new();
+        let store = SessionStore::open(dir.path()).unwrap();
+        // The files are written in the opposite order of their starts.
+        let run_late = "1".repeat(32);
+        let run_middle = "2".repeat(32);
+        let run_early = "3".repeat(32);
+        store
+            .append(&started(&run_late, 300, "/home/me/app"))
+            .unwrap();
+        store
+            .append(&started(&run_middle, 200, "/home/me/app"))
+            .unwrap();
+        store
+            .append(&started(&run_early, 100, "/home/me/app"))
+            .unwrap();
+        let ids: Vec<&str> = store
+            .list()
+            .unwrap()
+            .iter()
+            .map(|run| run.id.as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            vec![run_early.as_str(), run_middle.as_str(), run_late.as_str()]
+        );
+    }
+
+    #[test]
+    fn a_name_that_is_not_a_run_id_is_not_a_run_in_the_listing() {
+        let dir = TestDir::new();
+        let store = SessionStore::open(dir.path()).unwrap();
+        let run_good = "1".repeat(32);
+        store
+            .append(&started(&run_good, 100, "/home/me/app"))
+            .unwrap();
+        // An upper-case id, and a run id without the .jsonl suffix.
+        fs::write(session_file(&dir, &"A".repeat(32)), "").unwrap();
+        fs::write(dir.path().join("sessions").join("1".repeat(32)), "").unwrap();
+        let runs = store.list().unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs.first().unwrap().id, run_good);
+    }
+
+    #[test]
     fn the_core_store_trait_saves_and_gives_the_lines_back() {
         let dir = TestDir::new();
         let store = SessionStore::open(dir.path()).unwrap();
