@@ -786,6 +786,7 @@ fn case_11_hooks_are_not_asked_about_a_policy_deny() {
         _ => None,
     });
     assert_eq!(denied, Some(DeniedBy::Policy));
+    assert_events_match(&store, include_str!("golden/hook-not-asked.jsonl"));
 }
 
 /// A run with hooks and no block has a `hook.ran` at each of the four
@@ -1340,6 +1341,273 @@ fn a_failing_sink_stops_the_run_the_same_way() {
         other => panic!("the last event is {other:?}"),
     }
     assert_eq!(output.status, RunStatus::Failed);
+}
+
+/// Everything that only `emit()` masks is `***` in the store's line: the
+/// pieces of the model's text, its completed text, the arguments of its
+/// calls, a hook's name and a hook's error, a denial's reason, and the
+/// provider's failure text. No line holds the raw secret.
+#[test]
+fn what_only_emit_masks_is_masked_in_the_stored_line() {
+    let store = FakeStore::new();
+    let hooks = FakeHooks::new().with_outcomes(
+        Moment::BeforeTool,
+        vec![HookOutcome {
+            hook: "check supersecretkey42".to_owned(),
+            blocked: false,
+            error: Some("the hook said supersecretkey42".to_owned()),
+            duration_ms: 5,
+        }],
+    );
+    let tools = FakeTools::new(vec![shell_spec(), read_file_spec()]);
+    let policy = FakePolicy::new()
+        .with_rule(
+            "shell",
+            Decision::Allow {
+                allowed_by: AllowedBy::Rule,
+            },
+        )
+        .with_rule(
+            "read_file",
+            Decision::Deny {
+                reason: "the rule says supersecretkey42 is not allowed".to_owned(),
+            },
+        );
+    let mut request = request_with(
+        vec![
+            ScriptedTurn::Items(vec![
+                TurnItem::Text {
+                    text: "the log holds supersecretkey42".to_owned(),
+                },
+                a_tool_call("call_1", "shell", "echo supersecretkey42"),
+                a_tool_call("call_2", "read_file", "notes.txt"),
+                TurnItem::Usage {
+                    input: 700,
+                    output: 20,
+                    total: 720,
+                    cost_micros: None,
+                },
+            ]),
+            ScriptedTurn::Fails(AdapterError::new("the endpoint says supersecretkey42")),
+        ],
+        &store,
+        Vec::new(),
+        None,
+        tools,
+        Some(Box::new(policy)),
+        None,
+    );
+    request.secrets = Secrets::new(["supersecretkey42"]);
+    request.adapters.hooks = Some(Box::new(hooks));
+    block_on(run(request));
+
+    let mut saw_delta = false;
+    let mut saw_completed = false;
+    let mut saw_call = false;
+    let mut saw_hook = false;
+    let mut saw_denied = false;
+    let mut saw_error = false;
+    for event in store.events() {
+        match event.kind() {
+            Kind::MessageDelta(delta) => {
+                saw_delta = true;
+                assert_eq!(delta.text, "the log holds ***");
+            }
+            Kind::MessageCompleted(completed) => {
+                saw_completed = true;
+                assert_eq!(completed.text, "the log holds ***");
+            }
+            Kind::ToolCall(call) if call.call == "call_1" => {
+                saw_call = true;
+                assert_eq!(
+                    call.arguments
+                        .get("command")
+                        .and_then(serde_json::Value::as_str),
+                    Some("echo ***")
+                );
+            }
+            Kind::HookRan(hook) => {
+                saw_hook = true;
+                assert_eq!(hook.hook, "check ***");
+                assert_eq!(hook.error.as_deref(), Some("the hook said ***"));
+            }
+            Kind::ToolDenied(denied) => {
+                saw_denied = true;
+                assert_eq!(denied.reason, "the rule says *** is not allowed");
+            }
+            Kind::Error(error) => {
+                saw_error = true;
+                assert_eq!(error.message, "the endpoint says ***");
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        saw_delta && saw_completed && saw_call && saw_hook && saw_denied && saw_error,
+        "every kind of the run was seen"
+    );
+    for event in store.events() {
+        let line = event.to_line().expect("a stored event writes back");
+        assert!(
+            !line.contains("supersecretkey42"),
+            "no stored line holds the raw secret: {line}"
+        );
+    }
+}
+
+/// The prompt is `***` in what the provider is asked with and in the
+/// conversation the run hands back.
+#[test]
+fn the_prompt_is_masked_in_the_ask_and_in_the_conversation() {
+    let store = FakeStore::new();
+    let provider = ScriptedProvider::new(vec![plain_turn()]);
+    let provider_handle = provider.clone();
+    let mut request = request_with(
+        Vec::new(),
+        &store,
+        Vec::new(),
+        None,
+        FakeTools::new(vec![]),
+        None,
+        None,
+    );
+    request.prompt = "fix the supersecretkey42 thing".to_owned();
+    request.secrets = Secrets::new(["supersecretkey42"]);
+    request.adapters.provider = Box::new(provider);
+    let output = block_on(run(request));
+
+    let asked = provider_handle.asked_with();
+    assert_eq!(
+        asked
+            .first()
+            .expect("the first ask")
+            .first()
+            .expect("the user message"),
+        &Message {
+            role: MessageRole::User,
+            parts: vec![Part::Text {
+                text: "fix the *** thing".to_owned(),
+            }],
+        },
+        "the ask holds the masked prompt"
+    );
+    assert_eq!(
+        output.conversation.first().expect("the user message"),
+        &Message {
+            role: MessageRole::User,
+            parts: vec![Part::Text {
+                text: "fix the *** thing".to_owned(),
+            }],
+        },
+        "the handed-back conversation holds the masked prompt"
+    );
+}
+
+/// A tool's error is `***` in the result the provider is asked with on
+/// the next turn, and in the conversation the run hands back.
+#[test]
+fn a_tools_error_is_masked_in_the_next_ask() {
+    let store = FakeStore::new();
+    let provider = ScriptedProvider::new(vec![
+        ScriptedTurn::Items(vec![
+            a_tool_call("call_1", "shell", "cargo test"),
+            TurnItem::Usage {
+                input: 600,
+                output: 8,
+                total: 608,
+                cost_micros: None,
+            },
+        ]),
+        ScriptedTurn::Items(vec![
+            TurnItem::Text {
+                text: "Seen.".to_owned(),
+            },
+            TurnItem::Usage {
+                input: 300,
+                output: 5,
+                total: 305,
+                cost_micros: None,
+            },
+        ]),
+    ]);
+    let provider_handle = provider.clone();
+    let mut request = request_with(
+        Vec::new(),
+        &store,
+        Vec::new(),
+        None,
+        FakeTools::new(vec![shell_spec()]).with_outcome(ToolOutcome {
+            output: String::new(),
+            error: Some("the command leaked supersecretkey42".to_owned()),
+            duration_ms: 10,
+            truncated: false,
+        }),
+        Some(Box::new(FakePolicy::new().with_rule(
+            "shell",
+            Decision::Allow {
+                allowed_by: AllowedBy::Rule,
+            },
+        ))),
+        None,
+    );
+    request.secrets = Secrets::new(["supersecretkey42"]);
+    request.adapters.provider = Box::new(provider);
+    let output = block_on(run(request));
+
+    let asked = provider_handle.asked_with();
+    let second = asked.last().expect("the second ask");
+    let tool_message = second.get(2).expect("the tool message");
+    assert_eq!(
+        tool_message.parts.first().expect("one part"),
+        &Part::ToolResult {
+            call: "call_1".to_owned(),
+            output: String::new(),
+            error: Some("the command leaked ***".to_owned()),
+        },
+        "the next ask holds the masked error"
+    );
+    let handed_back = output.conversation.get(2).expect("the tool message");
+    assert_eq!(
+        handed_back.parts.first().expect("one part"),
+        &Part::ToolResult {
+            call: "call_1".to_owned(),
+            output: String::new(),
+            error: Some("the command leaked ***".to_owned()),
+        },
+    );
+}
+
+/// After an ask that allows, the hooks were asked at `before_tool` and
+/// `after_tool`, with the call.
+#[test]
+fn an_ask_that_allows_runs_the_hooks_at_the_two_tool_moments() {
+    let store = FakeStore::new();
+    let hooks = FakeHooks::new();
+    let hooks_handle = hooks.clone();
+    let mut request = ask_setup(&store, Some(Box::new(FakeAsk::allowing())));
+    request.adapters.hooks = Some(Box::new(hooks));
+    block_on(run(request));
+
+    let asked = hooks_handle.asked();
+    let moments: Vec<Moment> = asked.iter().map(|(moment, _)| *moment).collect();
+    assert_eq!(
+        moments,
+        [
+            Moment::RunStarted,
+            Moment::BeforeTool,
+            Moment::AfterTool,
+            Moment::RunFinished
+        ],
+        "the two tool moments ran after the ask that allowed"
+    );
+    for (moment, call) in &asked {
+        if *moment == Moment::BeforeTool || *moment == Moment::AfterTool {
+            assert_eq!(
+                call.as_ref().expect("the call is handed over").call,
+                "call_1"
+            );
+        }
+    }
 }
 
 /// Case 15, a secret in a tool's output: `***` in the event and in what
