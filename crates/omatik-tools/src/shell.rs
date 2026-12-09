@@ -141,6 +141,35 @@ async fn execute(
         });
     }
     let (read_fd, write_fd) = (fds[0], fds[1]);
+    // Both ends are marked close-on-exec as soon as they are made: from
+    // here to the end of the spawn, and for the read end the whole call
+    // long, another thread of the program that embeds this crate can
+    // start a child, and a child that inherited an end would keep the
+    // pipe open behind the call's back. The ends that go to the command
+    // still reach it: the standard library dups them into place in the
+    // child, and the dup loses the flag, as it should.
+    for fd in [read_fd, write_fd] {
+        // SAFETY: F_SETFD on the pipe's own descriptors, owned by no
+        // one else yet; only the close-on-exec bit changes.
+        if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
+            let cause = format!(
+                "close-on-exec on the pipe: {}",
+                std::io::Error::last_os_error()
+            );
+            // SAFETY: closing the pipe's two ends, owned by no one
+            // else; nothing dangling is left, and the read end's `File`
+            // below is not reached.
+            unsafe {
+                libc::close(read_fd);
+                libc::close(write_fd);
+            }
+            return Err(ToolError::Spawn {
+                tool: NAME,
+                command: command.to_owned(),
+                cause,
+            });
+        }
+    }
     // The read end is owned from here on: the `File` closes it on every
     // path, including a spawn that fails.
     // SAFETY: `read_fd` is the pipe's read end, open and owned by no
@@ -1037,6 +1066,56 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The descriptors of this process that are open and lack
+    /// close-on-exec, from 3 up to 1023. Descriptors 0 to 2 are the
+    /// harness's own stdio, handed over at the exec of the test
+    /// binary; everything the standard library opens carries the flag.
+    fn open_fds_without_cloexec() -> Vec<i32> {
+        let mut found = Vec::new();
+        for fd in 3..1024 {
+            // SAFETY: F_GETFD reads the flags of one descriptor number
+            // in bounds; it changes nothing.
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+            if flags >= 0 && (flags & libc::FD_CLOEXEC) == 0 {
+                found.push(fd);
+            }
+        }
+        found
+    }
+
+    /// While a shell call runs, no descriptor the call made stays open
+    /// without close-on-exec: another thread of the program that
+    /// embeds this crate can start a child in that window, and a
+    /// stranger holding the pipe's write end would keep the call
+    /// waiting for an end that never comes.
+    #[test]
+    fn a_running_call_leaves_no_descriptor_without_close_on_exec() {
+        let dir = TestDir::new();
+        let before = open_fds_without_cloexec();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let cwd = dir.path().to_path_buf();
+        std::thread::spawn(move || {
+            let answer = run(&cwd, serde_json::json!({ "command": "/bin/sleep 1" }));
+            let _ = sender.send(answer);
+        });
+        // The call runs for about a second; the check runs beside it
+        // and ends when the call has answered.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            for fd in open_fds_without_cloexec() {
+                assert!(
+                    before.contains(&fd),
+                    "descriptor {fd} is open without close-on-exec while a shell call runs"
+                );
+            }
+            if receiver.try_recv().is_ok() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("the call did not answer within five seconds");
     }
 
     /// The keeper holds a hundred megabytes down to its caps: about
