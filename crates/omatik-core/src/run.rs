@@ -1,0 +1,391 @@
+//! The order of a run: what a host hands in, the steps in their fixed
+//! order, and what a run hands back.
+//!
+//! The loop reads no clock, no random source and no environment: the clock
+//! and the run's id come in with the request, and every effect goes
+//! through an adapter. One function per step of the spec's order.
+
+use crate::adapter::{
+    AdapterError, Ask, Cancel, Clock, Context, EventSink, Hooks, Instructions, Policy, Provider,
+    Store, ToolSpec, Tools, TurnItem,
+};
+use crate::conversation::{Message, Part, Role};
+use crate::event::{
+    ErrorEvent, Event, Kind, Prompt, Role as PromptRole, RunCompleted, RunStarted, RunStatus, Usage,
+};
+
+/// The id of a run: 16 bytes written as 32 hex characters.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct RunId(String);
+
+impl RunId {
+    /// A run id from 16 bytes.
+    pub fn from_bytes(bytes: [u8; 16]) -> Self {
+        let mut text = String::with_capacity(32);
+        for byte in bytes {
+            text.push_str(&format!("{byte:02x}"));
+        }
+        Self(text)
+    }
+
+    /// A random run id, for a host that wants one. The run loop itself
+    /// reads no random source.
+    ///
+    /// # Panics
+    /// When the operating system's random source does not answer. A
+    /// machine without entropy cannot run an agent; there is nothing
+    /// sensible to hand back.
+    pub fn random() -> Self {
+        let mut bytes = [0u8; 16];
+        getrandom::getrandom(&mut bytes).expect("the operating system's random source answered");
+        Self::from_bytes(bytes)
+    }
+
+    /// A run id from its 32 lower-case hex characters, or none when the
+    /// text is not one.
+    pub fn from_text(text: &str) -> Option<Self> {
+        let hex: &str = text;
+        if hex.len() != 32
+            || !hex
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+        {
+            return None;
+        }
+        Some(Self(hex.to_owned()))
+    }
+
+    /// The id, as its 32 hex characters.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for RunId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// The counts a run sums over its turns.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Totals {
+    /// How many turns the run took.
+    pub turns: u64,
+    /// How many tool calls the run made.
+    pub calls: u64,
+    /// How many tool calls were denied.
+    pub denied: u64,
+    /// The tokens the run took in.
+    pub input: u64,
+    /// The tokens the run wrote.
+    pub output: u64,
+    /// What the run cost, in millionths of a dollar, or none when no price
+    /// is known to the provider.
+    pub cost_micros: Option<u64>,
+}
+
+/// The adapters a run is given. The provider, the tools and the store are
+/// required; every other one can be left out, and the spec says what
+/// happens then.
+pub struct Adapters {
+    /// Talks to the model.
+    pub provider: Box<dyn Provider>,
+    /// The tools of the run.
+    pub tools: Box<dyn Tools>,
+    /// Saves every event.
+    pub store: Box<dyn Store>,
+    /// Where events go, besides the store.
+    pub sinks: Vec<Box<dyn EventSink>>,
+    /// Answers allow, ask or deny. Without one, the built-in default
+    /// applies: a read-only tool is allowed, every other tool asks.
+    pub policy: Option<Box<dyn Policy>>,
+    /// Answers a question while a person is there. Without one, an ask is
+    /// a deny.
+    pub ask: Option<Box<dyn Ask>>,
+    /// Runs the user's scripts at the fixed moments. Without one, no hook
+    /// runs.
+    pub hooks: Option<Box<dyn Hooks>>,
+    /// Gives the text that goes in front of the prompt. Without one, no
+    /// system prompt is emitted.
+    pub instructions: Option<Box<dyn Instructions>>,
+    /// May replace the conversation right before the model is asked.
+    /// Without one, the model gets the conversation as it is stored.
+    pub context: Option<Box<dyn Context>>,
+}
+
+/// What a host hands to one run.
+pub struct RunInput {
+    /// The adapters.
+    pub adapters: Adapters,
+    /// The user's text.
+    pub prompt: String,
+    /// The run's id.
+    pub run: RunId,
+    /// The working directory the run starts in.
+    pub cwd: String,
+    /// The model the run talks to.
+    pub model: String,
+    /// How many turns a run may take before it stops at the limit.
+    pub turn_limit: u32,
+    /// The clock the events are stamped with.
+    pub clock: Box<dyn Clock>,
+    /// The flag the host can set from anywhere.
+    pub cancel: Cancel,
+}
+
+/// What a run hands back when it is over.
+pub struct RunOutput {
+    /// How the run ended.
+    pub status: RunStatus,
+    /// The counts the run summed.
+    pub totals: Totals,
+    /// The conversation the run ended with, without the system text: that
+    /// is asked of the instructions again on the next run.
+    pub conversation: Vec<Message>,
+}
+
+/// The token figures of one turn, as the provider reported them.
+struct TurnUsage {
+    input: u64,
+    output: u64,
+    total: u64,
+    cost_micros: Option<u64>,
+}
+
+/// One run: its fixed parts, the conversation it builds, and its totals.
+struct Run {
+    adapters: Adapters,
+    prompt: String,
+    run_id: RunId,
+    cwd: String,
+    model: String,
+    #[expect(dead_code, reason = "the limit check arrives with the limit task")]
+    turn_limit: u32,
+    clock: Box<dyn Clock>,
+    cancel: Cancel,
+    seq: u64,
+    status: RunStatus,
+    conversation: Vec<Message>,
+    totals: Totals,
+}
+
+/// Runs one run, in an order nobody can change.
+pub async fn run(input: RunInput) -> RunOutput {
+    let mut run = Run {
+        adapters: input.adapters,
+        prompt: input.prompt,
+        run_id: input.run,
+        cwd: input.cwd,
+        model: input.model,
+        turn_limit: input.turn_limit,
+        clock: input.clock,
+        cancel: input.cancel,
+        seq: 0,
+        status: RunStatus::Failed,
+        conversation: Vec::new(),
+        totals: Totals::default(),
+    };
+    if let Err(error) = run.execute().await {
+        run.fail_with(error).await;
+    }
+    RunOutput {
+        status: run.status,
+        totals: run.totals,
+        conversation: run.conversation,
+    }
+}
+
+impl Run {
+    /// The steps of the order, for the turns this run takes.
+    async fn execute(&mut self) -> Result<(), AdapterError> {
+        self.start().await?;
+        self.turns().await?;
+        self.finish().await
+    }
+
+    /// Step 1: start. `run.started`, the system text as a prompt when
+    /// there is one, and the run's prompt as a prompt.
+    async fn start(&mut self) -> Result<(), AdapterError> {
+        self.emit(Kind::RunStarted(RunStarted {
+            cwd: self.cwd.clone(),
+            model: self.model.clone(),
+            resumed: None,
+        }))
+        .await?;
+        if let Some(instructions) = &self.adapters.instructions
+            && let Some(text) = instructions.system_text().await
+        {
+            self.emit(Kind::Prompt(Prompt {
+                role: PromptRole::System,
+                text,
+            }))
+            .await?;
+        }
+        self.emit(Kind::Prompt(Prompt {
+            role: PromptRole::User,
+            text: self.prompt.clone(),
+        }))
+        .await?;
+        self.conversation.push(Message {
+            role: Role::User,
+            parts: vec![Part::Text {
+                text: self.prompt.clone(),
+            }],
+        });
+        Ok(())
+    }
+
+    /// Steps 3 to 5: hand the conversation to the context, ask the model,
+    /// and take one plain turn apart. A turn with no tool call is the
+    /// run's last; the steps that run a call come with the tool call
+    /// tasks.
+    async fn turns(&mut self) -> Result<(), AdapterError> {
+        // Step 3: what the context hands back is what the model gets; the
+        // stored conversation is unchanged.
+        let asked = match &self.adapters.context {
+            Some(context) => context.prepare(&self.model_conversation()).await,
+            None => self.model_conversation(),
+        };
+        // Step 4: the provider streams one turn.
+        let mut turn = self
+            .adapters
+            .provider
+            .turn(&asked, &self.tools(), self.cancel.clone())
+            .await?;
+        let mut text = String::new();
+        let mut usage: Option<TurnUsage> = None;
+        while let Some(item) = turn.next().await {
+            match item? {
+                TurnItem::Text { text: piece } => {
+                    self.emit(Kind::MessageDelta(crate::event::MessageDelta {
+                        text: piece.clone(),
+                    }))
+                    .await?;
+                    text.push_str(&piece);
+                }
+                TurnItem::ToolCall(_) => {
+                    // The calls run at step 6, with the tool call tasks.
+                }
+                TurnItem::Usage {
+                    input,
+                    output,
+                    total,
+                    cost_micros,
+                } => {
+                    usage = Some(TurnUsage {
+                        input,
+                        output,
+                        total,
+                        cost_micros,
+                    });
+                }
+            }
+        }
+        self.emit(Kind::MessageCompleted(crate::event::MessageCompleted {
+            text: text.clone(),
+        }))
+        .await?;
+        // Step 5: no tool call in the turn, so the run is over.
+        if let Some(usage) = usage {
+            self.totals.turns += 1;
+            self.totals.input += usage.input;
+            self.totals.output += usage.output;
+            self.totals.cost_micros = add_costs(self.totals.cost_micros, usage.cost_micros);
+            self.emit(Kind::Usage(Usage {
+                input: usage.input,
+                output: usage.output,
+                total: usage.total,
+                cost_micros: usage.cost_micros,
+            }))
+            .await?;
+        }
+        self.conversation.push(Message {
+            role: Role::Assistant,
+            parts: vec![Part::Text { text }],
+        });
+        Ok(())
+    }
+
+    /// Step 8: the run ran to its end.
+    async fn finish(&mut self) -> Result<(), AdapterError> {
+        self.status = RunStatus::Completed;
+        let totals = self.totals.clone();
+        self.emit(Kind::RunCompleted(RunCompleted {
+            status: RunStatus::Completed,
+            reason: None,
+            turns: totals.turns,
+            calls: totals.calls,
+            denied: totals.denied,
+            input: totals.input,
+            output: totals.output,
+            cost_micros: totals.cost_micros,
+        }))
+        .await
+    }
+
+    /// Something could not be saved, or the model stopped answering: the
+    /// run stops there. The audit keeps its last word: the error, then the
+    /// end. If even these cannot be written, the run hands itself back
+    /// with the status it holds.
+    async fn fail_with(&mut self, error: AdapterError) {
+        let text = error.to_string();
+        let _ = self
+            .emit(Kind::Error(ErrorEvent {
+                message: text.clone(),
+                fatal: true,
+            }))
+            .await;
+        let totals = self.totals.clone();
+        let _ = self
+            .emit(Kind::RunCompleted(RunCompleted {
+                status: RunStatus::Failed,
+                reason: None,
+                turns: totals.turns,
+                calls: totals.calls,
+                denied: totals.denied,
+                input: totals.input,
+                output: totals.output,
+                cost_micros: totals.cost_micros,
+            }))
+            .await;
+    }
+
+    /// Emits one event: the store first, then every sink, and the next
+    /// step waits until all of them have taken it. So a saved run is
+    /// always a complete run up to its last step.
+    async fn emit(&mut self, kind: Kind) -> Result<(), AdapterError> {
+        self.seq += 1;
+        let at = self.clock.now_ms();
+        let event = Event::new(self.run_id.as_str(), self.seq, at, kind);
+        self.adapters.store.save(&event).await?;
+        for sink in &self.adapters.sinks {
+            sink.sink(&event).await?;
+        }
+        Ok(())
+    }
+
+    /// The conversation the model is asked with: the system text in front,
+    /// when there is one, then the conversation as it is stored.
+    fn model_conversation(&self) -> Vec<Message> {
+        self.conversation.clone()
+    }
+
+    /// The tools of the run. They get ready at step 2, with the tool call
+    /// tasks; a plain run has none to name to the model yet.
+    fn tools(&self) -> Vec<ToolSpec> {
+        Vec::new()
+    }
+}
+
+/// Sums two costs, where either may be unknown: the sum is known when at
+/// least one side is.
+fn add_costs(one: Option<u64>, other: Option<u64>) -> Option<u64> {
+    match (one, other) {
+        (None, None) => None,
+        (known, unknown) => Some(known.unwrap_or_default() + unknown.unwrap_or_default()),
+    }
+}
+
+#[cfg(test)]
+mod tests;

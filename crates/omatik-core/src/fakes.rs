@@ -1,6 +1,11 @@
 //! The test doubles: fakes for every adapter, a clock a test sets, and the
 //! poll loop that runs a future to its end without a runtime. Built only
 //! for tests: nothing here is compiled into the crate.
+//!
+//! The dials of the doubles (fail modes, records, waiting gates) are built
+//! here and first used by the run tasks that need them; the expectation
+//! below expires, one line at a time, as they come into use.
+#![expect(dead_code, reason = "each dial is used by the run task that needs it")]
 
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
@@ -183,10 +188,10 @@ impl Turn for FakeTurn {
         let wait = self.wait.clone();
         let items = &mut self.items;
         Box::pin(poll_fn(move |_| {
-            if let Some(cancel) = &wait {
-                if !cancel.is_cancelled() {
-                    return Poll::Pending;
-                }
+            if let Some(cancel) = &wait
+                && !cancel.is_cancelled()
+            {
+                return Poll::Pending;
             }
             Poll::Ready(items.next().map(Ok))
         }))
@@ -440,10 +445,12 @@ impl Instructions for FakeInstructions {
 }
 
 /// A store that keeps events in memory, and can fail from a chosen save
-/// on.
+/// on. A clone shares the state, so a test can read what a run saved after
+/// the store was handed over.
+#[derive(Debug, Clone, Default)]
 pub struct FakeStore {
-    events: Mutex<Vec<Event>>,
-    saves: AtomicU64,
+    events: Arc<Mutex<Vec<Event>>>,
+    saves: Arc<AtomicU64>,
     fail_from: Option<u64>,
     journal: Option<Journal>,
 }
@@ -452,8 +459,8 @@ impl FakeStore {
     /// A store that saves everything.
     pub fn new() -> Self {
         Self {
-            events: Mutex::new(Vec::new()),
-            saves: AtomicU64::new(0),
+            events: Arc::new(Mutex::new(Vec::new())),
+            saves: Arc::new(AtomicU64::new(0)),
             fail_from: None,
             journal: None,
         }
@@ -479,12 +486,6 @@ impl FakeStore {
     /// Every event that was saved, in the order they were saved.
     pub fn events(&self) -> Vec<Event> {
         self.events.lock().expect("no test holds the store").clone()
-    }
-}
-
-impl Default for FakeStore {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -520,11 +521,13 @@ impl Store for FakeStore {
 }
 
 /// A sink that records every event it took, and can wait, or fail from a
-/// chosen event on.
+/// chosen event on. A clone shares the state, so a test can read what a
+/// run sank after the sink was handed over.
+#[derive(Debug, Clone)]
 pub struct RecordingSink {
-    name: String,
+    name: Arc<str>,
     events: Arc<Mutex<Vec<Event>>>,
-    takes: AtomicU64,
+    takes: Arc<AtomicU64>,
     fail_from: Option<u64>,
     gate: Option<Arc<AtomicBool>>,
     journal: Option<Journal>,
@@ -534,9 +537,9 @@ impl RecordingSink {
     /// A sink under this name that takes everything at once.
     pub fn new(name: impl Into<String>) -> Self {
         Self {
-            name: name.into(),
+            name: name.into().into(),
             events: Arc::new(Mutex::new(Vec::new())),
-            takes: AtomicU64::new(0),
+            takes: Arc::new(AtomicU64::new(0)),
             fail_from: None,
             gate: None,
             journal: None,
@@ -581,16 +584,16 @@ impl EventSink for RecordingSink {
                 self.name
             )))));
         }
-        let name = self.name.clone();
+        let name = self.name.to_owned();
         let events = Arc::clone(&self.events);
         let journal = self.journal.clone();
         let gate = self.gate.clone();
         let mut owned = Some(event.clone());
         Box::pin(poll_fn(move |_| {
-            if let Some(gate) = &gate {
-                if !gate.load(Ordering::Relaxed) {
-                    return Poll::Pending;
-                }
+            if let Some(gate) = &gate
+                && !gate.load(Ordering::Relaxed)
+            {
+                return Poll::Pending;
             }
             let Some(owned) = owned.take() else {
                 // Polled again after it finished: nothing is left to take.
