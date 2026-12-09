@@ -34,3 +34,9 @@ fmt path='':
 # Every file formatted?
 fmt-check:
     @cargo fmt --check --all
+
+# cargo clippy on the default build and again with --all-features. One
+# warning fails the run and is named.
+clippy:
+    @cargo clippy -q --all-targets --workspace --locked -- -D warnings
+    @cargo clippy -q --all-targets --workspace --locked --all-features -- -D warnings
