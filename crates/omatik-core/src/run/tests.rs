@@ -6,7 +6,7 @@ use crate::adapter::{
     Policy, ToolOutcome, ToolSpec, TurnItem,
 };
 use crate::conversation::{Message, Part, Role as MessageRole};
-use crate::event::{AllowedBy, DeniedBy, Kind, Role as PromptRole, Rule, RunStatus};
+use crate::event::{AllowedBy, DeniedBy, Event, Kind, Role as PromptRole, Rule, RunStatus};
 use crate::fakes::{
     FakeAsk, FakeClock, FakeHooks, FakeInstructions, FakePolicy, FakeStore, FakeTools, Journal,
     RecordingSink, ScriptedProvider, ScriptedTurn, block_on,
@@ -97,6 +97,7 @@ fn request_with(
         },
         secrets: Secrets::new(Vec::<String>::new()),
         conversation: Vec::new(),
+        resumed: None,
         prompt: "Fix the failing test".to_owned(),
         run: RunId::from_text(RUN_ID).expect("32 hex characters"),
         cwd: "/home/me/app".to_owned(),
@@ -1432,4 +1433,141 @@ fn case_17_no_later_event_while_a_sink_is_not_ready() {
         }
     }
     assert_eq!(journal.entries(), expected, "the order of arrivals");
+}
+
+/// The conversation of the allowed-call run, as its events hold it.
+fn allowed_run() -> (FakeStore, RunInput, crate::fakes::FakeTools) {
+    let store = FakeStore::new();
+    let tools = FakeTools::new(vec![shell_spec()]).with_outcome(ToolOutcome {
+        output: "test result: ok. 5 passed".to_owned(),
+        error: None,
+        duration_ms: 2190,
+        truncated: false,
+    });
+    let policy = FakePolicy::new().with_rule(
+        "shell",
+        Decision::Allow {
+            allowed_by: AllowedBy::Rule,
+        },
+    );
+    let request = request_with(
+        vec![
+            ScriptedTurn::Items(vec![
+                a_tool_call("call_1", "shell", "cargo test"),
+                TurnItem::Usage {
+                    input: 812,
+                    output: 10,
+                    total: 822,
+                    cost_micros: None,
+                },
+            ]),
+            ScriptedTurn::Items(vec![
+                TurnItem::Text {
+                    text: "Done.".to_owned(),
+                },
+                TurnItem::Usage {
+                    input: 492,
+                    output: 8,
+                    total: 500,
+                    cost_micros: None,
+                },
+            ]),
+        ],
+        &store,
+        Vec::new(),
+        None,
+        tools.clone(),
+        Some(Box::new(policy)),
+        None,
+    );
+    (store, request, tools)
+}
+
+/// Case 16: reading the events of case 2 back gives the conversation that
+/// run ended with.
+#[test]
+fn case_16_reading_the_events_of_case_2_back() {
+    let (store, request, _) = allowed_run();
+    let output = block_on(run(request));
+
+    let events = store.events();
+    let read_back =
+        crate::conversation::from_events(&events).expect("the events hold a conversation");
+    assert_eq!(read_back, output.conversation);
+}
+
+/// Case 19: a resumed run's `run.started` names the earlier run, its first
+/// turn is asked with the conversation read back from that run, and the
+/// events equal the golden file.
+#[test]
+fn case_19_a_resumed_run_names_the_run_it_continues() {
+    let store = FakeStore::new();
+    let provider = ScriptedProvider::new(vec![ScriptedTurn::Items(vec![
+        TurnItem::Text {
+            text: "Continuing.".to_owned(),
+        },
+        TurnItem::Usage {
+            input: 330,
+            output: 6,
+            total: 336,
+            cost_micros: None,
+        },
+    ])]);
+    let provider_handle = provider.clone();
+    let mut request = plain_request(ScriptedTurn::Items(vec![]), &store, Vec::new(), None);
+    request.adapters.provider = Box::new(provider);
+    // The conversation read back from the earlier run, its events read.
+    let earlier: Vec<Event> = include_str!("golden/allowed.jsonl")
+        .lines()
+        .map(|line| Event::read(line).expect("the line reads"))
+        .collect();
+    request.conversation =
+        crate::conversation::from_events(&earlier).expect("the events hold a conversation");
+    request.resumed = Some(RunId::from_text("0e0c9a8b7d6e5f4a3b2c1d0e9f8a7b6c").expect("32 hex"));
+    let output = block_on(run(request));
+
+    assert_events_match(&store, include_str!("golden/resumed.jsonl"));
+    let asked = provider_handle.asked_with();
+    let first = asked.first().expect("the first ask");
+    assert_eq!(
+        first.last().expect("the run's own prompt"),
+        &Message {
+            role: MessageRole::User,
+            parts: vec![Part::Text {
+                text: "Fix the failing test".to_owned(),
+            }],
+        },
+        "the run's own prompt comes last"
+    );
+    assert_eq!(
+        first.len(),
+        5,
+        "the earlier conversation, then the run's own prompt"
+    );
+    assert_eq!(output.conversation.len(), 6);
+}
+
+/// A denied call reads back as the denial the model was given.
+#[test]
+fn a_denied_call_reads_back_as_the_denial() {
+    let store = FakeStore::new();
+    let request = ask_setup(&store, Some(Box::new(FakeAsk::denying())));
+    let output = block_on(run(request));
+
+    let events = store.events();
+    let read_back =
+        crate::conversation::from_events(&events).expect("the events hold a conversation");
+    assert_eq!(read_back, output.conversation);
+    let denial = read_back.get(2).expect("the tool message");
+    assert_eq!(
+        denial,
+        &Message {
+            role: MessageRole::Tool,
+            parts: vec![Part::ToolResult {
+                call: "call_1".to_owned(),
+                output: "the person denied the call".to_owned(),
+                error: None,
+            }],
+        }
+    );
 }

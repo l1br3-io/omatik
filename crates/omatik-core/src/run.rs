@@ -124,6 +124,9 @@ pub struct RunInput {
     /// The conversation the run starts from, empty for a fresh run: a
     /// run that continues one hands in what was read back from the store.
     pub conversation: Vec<Message>,
+    /// The run this one continues, when there is one: `run.started` names
+    /// it.
+    pub resumed: Option<RunId>,
     /// The user's text.
     pub prompt: String,
     /// The run's id.
@@ -180,6 +183,7 @@ struct Run {
     model: String,
     turn_limit: u32,
     secrets: Secrets,
+    resumed: Option<RunId>,
     clock: Box<dyn Clock>,
     cancel: Cancel,
     seq: u64,
@@ -199,6 +203,7 @@ pub async fn run(input: RunInput) -> RunOutput {
         model: input.model,
         turn_limit: input.turn_limit,
         secrets: input.secrets,
+        resumed: input.resumed,
         clock: input.clock,
         cancel: input.cancel,
         seq: 0,
@@ -263,7 +268,7 @@ impl Run {
         self.emit(Kind::RunStarted(RunStarted {
             cwd: self.cwd.clone(),
             model: self.model.clone(),
-            resumed: None,
+            resumed: self.resumed.as_ref().map(|run| run.as_str().to_owned()),
         }))
         .await?;
         self.hooks(Moment::RunStarted, None).await?;

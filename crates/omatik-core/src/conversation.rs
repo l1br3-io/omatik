@@ -8,6 +8,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::event::{Event, Kind};
+
 /// Whose text a message holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -248,6 +250,95 @@ pub struct Message {
     pub role: Role,
     /// The message's parts, in order.
     pub parts: Vec<Part>,
+}
+
+/// Everything that can go wrong while reading a conversation back out of
+/// a run's events.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum ConversationError {
+    /// A tool call came before any message of the model: the events do not
+    /// hold a conversation, or this build cannot read the shape they hold.
+    #[error("a tool call came before any message of the model")]
+    CallWithoutMessage,
+}
+
+/// Reads a run's events back into the conversation they hold: prompts,
+/// completed messages, tool calls, and their results or denials. A denial
+/// reads back as the denial the model was given. The pieces of text
+/// (`message.delta`) are not needed for it; the completed text is.
+///
+/// # Errors
+/// When the events do not hold a conversation this build can read.
+pub fn from_events(events: &[Event]) -> Result<Vec<Message>, ConversationError> {
+    let mut conversation: Vec<Message> = Vec::new();
+    for event in events {
+        match event.kind() {
+            Kind::Prompt(fields) => match fields.role {
+                crate::event::Role::User => {
+                    conversation.push(Message {
+                        role: Role::User,
+                        parts: vec![Part::Text {
+                            text: fields.text.clone(),
+                        }],
+                    });
+                }
+                // The system text is asked of the instructions again on
+                // every run; it is not part of the stored conversation.
+                crate::event::Role::System => {}
+            },
+            Kind::MessageCompleted(fields) => {
+                let mut parts = Vec::new();
+                if !fields.text.is_empty() {
+                    parts.push(Part::Text {
+                        text: fields.text.clone(),
+                    });
+                }
+                conversation.push(Message {
+                    role: Role::Assistant,
+                    parts,
+                });
+            }
+            Kind::ToolCall(fields) => {
+                let Some(message) = conversation.last_mut() else {
+                    return Err(ConversationError::CallWithoutMessage);
+                };
+                if message.role != Role::Assistant {
+                    return Err(ConversationError::CallWithoutMessage);
+                }
+                message.parts.push(Part::ToolCall {
+                    call: fields.call.clone(),
+                    tool: fields.tool.clone(),
+                    arguments: fields.arguments.clone(),
+                });
+            }
+            Kind::ToolResult(fields) => {
+                conversation.push(Message {
+                    role: Role::Tool,
+                    parts: vec![Part::ToolResult {
+                        call: fields.call.clone(),
+                        output: fields.output.clone(),
+                        error: fields.error.clone(),
+                    }],
+                });
+            }
+            Kind::ToolDenied(fields) => {
+                conversation.push(Message {
+                    role: Role::Tool,
+                    parts: vec![Part::ToolResult {
+                        call: fields.call.clone(),
+                        output: fields.reason.clone(),
+                        error: None,
+                    }],
+                });
+            }
+            // The other kinds carry no conversation: the question of a
+            // permission, the token figures, the hooks, the errors, the
+            // run's own ends, and the kinds this build does not know.
+            _ => {}
+        }
+    }
+    Ok(conversation)
 }
 
 #[cfg(test)]
