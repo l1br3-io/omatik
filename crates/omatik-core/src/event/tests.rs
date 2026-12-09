@@ -1,0 +1,201 @@
+//! The tests of the event module. They read the lines they check from the
+//! written text, never from the types.
+
+use super::*;
+
+fn first_line() -> &'static str {
+    EXAMPLE_RUN.lines().next().unwrap()
+}
+
+fn line(number: usize) -> &'static str {
+    EXAMPLE_RUN.lines().nth(number - 1).unwrap()
+}
+
+fn run_id() -> String {
+    "3f9c1b7d2e5a4c6f8a0b1c2d3e4f5a6b".to_owned()
+}
+
+/// The field names of the line the event writes, in the order written.
+fn written_keys(event: &Event) -> Vec<String> {
+    let parsed: serde_json::Value = serde_json::from_str(&event.to_line().unwrap()).unwrap();
+    parsed.as_object().unwrap().keys().cloned().collect()
+}
+
+fn run_started() -> Event {
+    Event::new(
+        run_id(),
+        1,
+        1_765_300_000_123,
+        Kind::RunStarted(RunStarted {
+            cwd: "/home/me/app".to_owned(),
+            model: "qwen3:8b".to_owned(),
+            resumed: None,
+        }),
+    )
+}
+
+#[test]
+fn writes_the_first_line_of_the_example_byte_for_byte() {
+    assert_eq!(run_started().to_line().unwrap(), first_line());
+}
+
+#[test]
+fn a_written_line_reads_back_to_the_same_bytes() {
+    let event = Event::read(first_line()).unwrap();
+    assert_eq!(event.to_line().unwrap(), first_line());
+}
+
+#[test]
+fn the_common_fields_come_first_in_order() {
+    let parsed: serde_json::Value = serde_json::from_str(first_line()).unwrap();
+    let keys: Vec<&str> = parsed
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    let first_five: Vec<&str> = keys.iter().take(5).copied().collect();
+    assert_eq!(first_five, ["v", "run", "seq", "at", "kind"]);
+}
+
+#[test]
+fn the_example_run_constant_is_the_golden_file() {
+    assert_eq!(EXAMPLE_RUN, include_str!("golden/example.jsonl"));
+    assert_eq!(EXAMPLE_RUN.lines().count(), 10);
+    assert!(EXAMPLE_RUN.starts_with("{\"v\":1"));
+}
+
+#[test]
+fn prompt_writes_exactly_the_fields_of_the_table() {
+    let event = Event::new(
+        run_id(),
+        2,
+        1_765_300_000_124,
+        Kind::Prompt(Prompt {
+            role: Role::User,
+            text: "Fix the failing test".to_owned(),
+        }),
+    );
+    assert_eq!(
+        written_keys(&event),
+        ["v", "run", "seq", "at", "kind", "role", "text"]
+    );
+}
+
+#[test]
+fn message_delta_writes_exactly_the_fields_of_the_table() {
+    let event = Event::new(
+        run_id(),
+        3,
+        1_765_300_000_900,
+        Kind::MessageDelta(MessageDelta {
+            text: "All ".to_owned(),
+        }),
+    );
+    assert_eq!(
+        written_keys(&event),
+        ["v", "run", "seq", "at", "kind", "text"]
+    );
+}
+
+#[test]
+fn message_completed_writes_exactly_the_fields_of_the_table() {
+    let event = Event::new(
+        run_id(),
+        3,
+        1_765_300_000_900,
+        Kind::MessageCompleted(MessageCompleted {
+            text: String::new(),
+        }),
+    );
+    assert_eq!(
+        written_keys(&event),
+        ["v", "run", "seq", "at", "kind", "text"]
+    );
+}
+
+#[test]
+fn prompt_writes_line_2_of_the_example_byte_for_byte() {
+    let event = Event::new(
+        run_id(),
+        2,
+        1_765_300_000_124,
+        Kind::Prompt(Prompt {
+            role: Role::User,
+            text: "Fix the failing test".to_owned(),
+        }),
+    );
+    assert_eq!(event.to_line().unwrap(), line(2));
+}
+
+#[test]
+fn message_completed_writes_line_3_of_the_example_byte_for_byte() {
+    let event = Event::new(
+        run_id(),
+        3,
+        1_765_300_000_900,
+        Kind::MessageCompleted(MessageCompleted {
+            text: String::new(),
+        }),
+    );
+    assert_eq!(event.to_line().unwrap(), line(3));
+}
+
+#[test]
+fn message_completed_writes_line_9_of_the_example_byte_for_byte() {
+    let event = Event::new(
+        run_id(),
+        9,
+        1_765_300_007_100,
+        Kind::MessageCompleted(MessageCompleted {
+            text: "All five tests pass now.".to_owned(),
+        }),
+    );
+    assert_eq!(event.to_line().unwrap(), line(9));
+}
+
+#[test]
+fn each_new_kind_is_equal_after_a_round_trip() {
+    let prompt = Event::new(
+        run_id(),
+        2,
+        1_765_300_000_124,
+        Kind::Prompt(Prompt {
+            role: Role::System,
+            text: "You fix tests.".to_owned(),
+        }),
+    );
+    assert_eq!(Event::read(&prompt.to_line().unwrap()).unwrap(), prompt);
+
+    let delta = Event::new(
+        run_id(),
+        3,
+        1_765_300_000_900,
+        Kind::MessageDelta(MessageDelta {
+            text: "All ".to_owned(),
+        }),
+    );
+    assert_eq!(Event::read(&delta.to_line().unwrap()).unwrap(), delta);
+
+    let completed = Event::new(
+        run_id(),
+        9,
+        1_765_300_007_100,
+        Kind::MessageCompleted(MessageCompleted {
+            text: "All five tests pass now.".to_owned(),
+        }),
+    );
+    assert_eq!(
+        Event::read(&completed.to_line().unwrap()).unwrap(),
+        completed
+    );
+}
+
+#[test]
+fn a_role_other_than_system_or_user_is_a_reading_error() {
+    let run = run_id();
+    let line = format!(
+        "{{\"v\":1,\"run\":\"{run}\",\"seq\":1,\"at\":5,\"kind\":\"prompt\",\"role\":\"assistant\",\"text\":\"hi\"}}"
+    );
+    assert!(matches!(Event::read(&line), Err(EventError::Json(_))));
+}

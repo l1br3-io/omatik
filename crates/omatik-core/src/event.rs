@@ -5,7 +5,7 @@
 //! this build has never seen survives a round trip unchanged, byte for byte.
 #![warn(clippy::indexing_slicing, clippy::arithmetic_side_effects)]
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// The format version this build writes. A line whose `v` is not 1 is read
@@ -45,6 +45,12 @@ pub struct Event {
 pub enum Kind {
     /// The run began: the first event of every run.
     RunStarted(RunStarted),
+    /// Text is handed to the model before a turn.
+    Prompt(Prompt),
+    /// A piece of the model's text arrived.
+    MessageDelta(MessageDelta),
+    /// The model's text for one turn is whole.
+    MessageCompleted(MessageCompleted),
     /// A kind from a newer omatik, or a line whose `v` is not 1. `raw` is
     /// the whole object, as it came; the typed fields of [`Event`] hold
     /// nothing for it.
@@ -70,6 +76,51 @@ pub struct RunStarted {
 /// The fields a `run.started` line holds, after the common ones. The golden
 /// tests hold this list to what the written line has.
 const RUN_STARTED_FIELDS: &[&str] = &["cwd", "model", "resumed"];
+
+/// Whose text a `prompt` line hands to the model. Only these two arrive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    /// Text the run was given before its first turn, when there is one.
+    System,
+    /// The user's text.
+    User,
+}
+
+/// The fields of a `prompt` line, after the common ones.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Prompt {
+    /// Whose text this is: only `system` or `user`.
+    pub role: Role,
+    /// The whole text handed to the model.
+    pub text: String,
+}
+
+/// The fields a `prompt` line holds, after the common ones. The golden tests
+/// hold this list to what the written line has.
+const PROMPT_FIELDS: &[&str] = &["role", "text"];
+
+/// The fields of a `message.delta` line, after the common ones.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct MessageDelta {
+    /// The piece of the model's text that arrived.
+    pub text: String,
+}
+
+/// The fields a `message.delta` line holds, after the common ones. The
+/// golden tests hold this list to what the written line has.
+const MESSAGE_DELTA_FIELDS: &[&str] = &["text"];
+
+/// The fields of a `message.completed` line, after the common ones.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct MessageCompleted {
+    /// The whole text of the turn.
+    pub text: String,
+}
+
+/// The fields a `message.completed` line holds, after the common ones. The
+/// golden tests hold this list to what the written line has.
+const MESSAGE_COMPLETED_FIELDS: &[&str] = &["text"];
 
 /// Everything that can go wrong while reading or writing an event line.
 #[derive(Debug, thiserror::Error)]
@@ -178,6 +229,19 @@ impl Event {
                 put(&mut line, "model", &fields.model)?;
                 put(&mut line, "resumed", &fields.resumed)?;
             }
+            Kind::Prompt(fields) => {
+                line.insert("kind".to_owned(), Value::from("prompt"));
+                put(&mut line, "role", &fields.role)?;
+                put(&mut line, "text", &fields.text)?;
+            }
+            Kind::MessageDelta(fields) => {
+                line.insert("kind".to_owned(), Value::from("message.delta"));
+                put(&mut line, "text", &fields.text)?;
+            }
+            Kind::MessageCompleted(fields) => {
+                line.insert("kind".to_owned(), Value::from("message.completed"));
+                put(&mut line, "text", &fields.text)?;
+            }
             Kind::Unknown { raw, .. } => {
                 return serde_json::to_string(raw).map_err(EventError::Json);
             }
@@ -245,6 +309,21 @@ impl Event {
                 extra.retain(|key, _| !RUN_STARTED_FIELDS.contains(&key.as_str()));
                 Kind::RunStarted(fields)
             }
+            "prompt" => {
+                let fields = Prompt::deserialize(&value)?;
+                extra.retain(|key, _| !PROMPT_FIELDS.contains(&key.as_str()));
+                Kind::Prompt(fields)
+            }
+            "message.delta" => {
+                let fields = MessageDelta::deserialize(&value)?;
+                extra.retain(|key, _| !MESSAGE_DELTA_FIELDS.contains(&key.as_str()));
+                Kind::MessageDelta(fields)
+            }
+            "message.completed" => {
+                let fields = MessageCompleted::deserialize(&value)?;
+                extra.retain(|key, _| !MESSAGE_COMPLETED_FIELDS.contains(&key.as_str()));
+                Kind::MessageCompleted(fields)
+            }
             _ => Kind::Unknown {
                 kind: kind_name.clone(),
                 raw: value,
@@ -261,57 +340,4 @@ impl Event {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn first_line() -> &'static str {
-        EXAMPLE_RUN.lines().next().unwrap()
-    }
-
-    fn run_id() -> String {
-        "3f9c1b7d2e5a4c6f8a0b1c2d3e4f5a6b".to_owned()
-    }
-
-    #[test]
-    fn writes_the_first_line_of_the_example_byte_for_byte() {
-        let event = Event::new(
-            run_id(),
-            1,
-            1_765_300_000_123,
-            Kind::RunStarted(RunStarted {
-                cwd: "/home/me/app".to_owned(),
-                model: "qwen3:8b".to_owned(),
-                resumed: None,
-            }),
-        );
-        assert_eq!(event.to_line().unwrap(), first_line());
-    }
-
-    #[test]
-    fn a_written_line_reads_back_to_the_same_bytes() {
-        let event = Event::read(first_line()).unwrap();
-        assert_eq!(event.to_line().unwrap(), first_line());
-    }
-
-    #[test]
-    fn the_common_fields_come_first_in_order() {
-        let event = Event::read(first_line()).unwrap();
-        let written = event.to_line().unwrap();
-        let parsed: serde_json::Value = serde_json::from_str(&written).unwrap();
-        let keys: Vec<&str> = parsed
-            .as_object()
-            .unwrap()
-            .keys()
-            .map(String::as_str)
-            .collect();
-        let first_five: Vec<&str> = keys.iter().take(5).copied().collect();
-        assert_eq!(first_five, ["v", "run", "seq", "at", "kind"]);
-    }
-
-    #[test]
-    fn the_example_run_constant_is_the_golden_file() {
-        assert_eq!(EXAMPLE_RUN, include_str!("event/golden/example.jsonl"));
-        assert_eq!(EXAMPLE_RUN.lines().count(), 10);
-        assert!(EXAMPLE_RUN.starts_with("{\"v\":1"));
-    }
-}
+mod tests;
