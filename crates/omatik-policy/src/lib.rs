@@ -7,5 +7,6 @@
 //! a rule for is never silently allowed.
 #![warn(missing_docs)]
 
+pub mod file;
 pub mod pattern;
 pub mod simple;
