@@ -16,6 +16,7 @@
 
 use std::collections::VecDeque;
 use std::io::Read as _;
+use std::sync::Arc;
 use std::time::Duration;
 
 use omatik_core::adapter::{AdapterError, Cancel, Provider, ToolSpec, Turn, TurnItem};
@@ -39,13 +40,32 @@ pub const CONNECT_LIMIT: Duration = Duration::from_secs(30);
 /// The most time without any byte of the answer.
 pub const READ_LIMIT: Duration = Duration::from_secs(120);
 
+/// What a retry waits through. The tests hand in a sleeper that only
+/// records, so no test waits.
+type Sleeper = Arc<dyn Fn(Duration) + Send + Sync>;
+
+/// The waits between attempts, as the spec lists them. Under the cap of
+/// three attempts only the first two are ever used.
+const RETRY_WAITS: [Duration; 3] = [
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+];
+
+/// The most requests one turn makes.
+const MAX_ATTEMPTS: usize = 3;
+
+/// The most bytes of an error body the status message is taken from.
+const ERROR_BODY_LIMIT_BYTES: usize = 64 * 1024;
+
 /// Talks to one OpenAI-compatible endpoint.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct OpenAiProvider {
     agent: ureq::Agent,
     settings: Settings,
     connect_limit: Duration,
     read_limit: Duration,
+    sleeper: Sleeper,
 }
 
 impl OpenAiProvider {
@@ -78,7 +98,15 @@ impl OpenAiProvider {
             settings,
             connect_limit,
             read_limit,
+            sleeper: Arc::new(std::thread::sleep),
         }
+    }
+
+    /// Replaces the sleeper, so a test can watch the waits instead of
+    /// sleeping through them.
+    pub fn with_sleeper(mut self, sleeper: Sleeper) -> Self {
+        self.sleeper = sleeper;
+        self
     }
 }
 
@@ -95,13 +123,22 @@ impl Provider for OpenAiProvider {
         let api_key = self.settings.api_key.clone();
         let connect_limit = self.connect_limit;
         let read_limit = self.read_limit;
+        let sleeper = Arc::clone(&self.sleeper);
         let conversation = conversation.to_vec();
         let tools = tools.to_vec();
         Box::pin(async move {
             let body = wire::request(&model, &conversation, &tools);
             let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
             let joined = tokio::task::spawn_blocking(move || {
-                attempt(&agent, &url, &api_key, body, connect_limit, read_limit)
+                attempts(
+                    &agent,
+                    &url,
+                    &api_key,
+                    &body,
+                    connect_limit,
+                    read_limit,
+                    &sleeper,
+                )
             })
             .await;
             match joined {
@@ -117,31 +154,118 @@ impl Provider for OpenAiProvider {
     }
 }
 
-/// One attempt: the request sent, the answer's reader handed back. The
-/// reader is `Send`, so it can cross into the turn.
+/// At most three attempts, and only before the first byte of a turn
+/// arrived: a 429, a 5xx, or a failure to connect may be retried; anything
+/// else is final.
 ///
 /// # Errors
-/// `ProviderError::Connect` when nothing answers, `ProviderError::Timeout`
-/// when a limit was hit, `ProviderError::Io` when the request cannot be
-/// sent otherwise.
-fn attempt(
+/// The last attempt's outcome: a reader on success, or the error that
+/// ended the turn.
+fn attempts(
     agent: &ureq::Agent,
     url: &str,
     api_key: &Option<String>,
-    body: String,
+    body: &str,
     connect_limit: Duration,
     read_limit: Duration,
+    sleeper: &Sleeper,
 ) -> Result<ureq::BodyReader<'static>, ProviderError> {
+    let mut outcome = None;
+    for attempt_number in 1..=MAX_ATTEMPTS {
+        match one_attempt(agent, url, api_key, body, connect_limit, read_limit) {
+            Attempt::Done(result) => return result,
+            Attempt::Retry(status, message) => {
+                outcome = Some(ProviderError::Status {
+                    status,
+                    message,
+                    hint: hint_for(status),
+                });
+            }
+            Attempt::Connect => {
+                outcome = Some(ProviderError::Connect {
+                    address: url.to_owned(),
+                });
+            }
+        }
+        if attempt_number < MAX_ATTEMPTS {
+            sleeper(RETRY_WAITS[attempt_number - 1]);
+        }
+    }
+    Err(outcome.expect("a retryable failure ended the attempts"))
+}
+
+/// What one request came to.
+enum Attempt {
+    /// The attempt is over, one way or the other.
+    Done(Result<ureq::BodyReader<'static>, ProviderError>),
+    /// A 429 or a 5xx answered whole: the attempt may be made again.
+    Retry(u16, String),
+    /// Nothing answered: the attempt may be made again.
+    Connect,
+}
+
+/// One attempt: the request sent, the answer judged by its status. The
+/// reader is `Send`, so it can cross into the turn.
+fn one_attempt(
+    agent: &ureq::Agent,
+    url: &str,
+    api_key: &Option<String>,
+    body: &str,
+    connect_limit: Duration,
+    read_limit: Duration,
+) -> Attempt {
     let mut request = agent.post(url).header("content-type", "application/json");
     if let Some(key) = api_key {
         request = request.header("authorization", format!("Bearer {key}"));
     }
-    let response = request.send(body).map_err(|error| {
+    let response = match request.send(body) {
+        Ok(response) => response,
         // The request text carries no header, so no key can leak here.
-        map_send_error(error, url, connect_limit, read_limit)
-    })?;
-    let (_parts, body) = response.into_parts();
-    Ok(body.into_reader())
+        Err(error) => {
+            return match map_send_error(error, url, connect_limit, read_limit) {
+                ProviderError::Connect { .. } => Attempt::Connect,
+                final_error => Attempt::Done(Err(final_error)),
+            };
+        }
+    };
+    let (parts, body) = response.into_parts();
+    let status = parts.status.as_u16();
+    if (200..300).contains(&status) {
+        return Attempt::Done(Ok(body.into_reader()));
+    }
+    let message = first_line_of(body);
+    if status == 429 || (500..600).contains(&status) {
+        Attempt::Retry(status, message)
+    } else {
+        Attempt::Done(Err(ProviderError::Status {
+            status,
+            message,
+            hint: hint_for(status),
+        }))
+    }
+}
+
+/// The first line of an error body, at most 200 characters, whatever came
+/// of reading it.
+fn first_line_of(body: ureq::Body) -> String {
+    let mut text = String::new();
+    let _ = std::io::Read::take(
+        body.into_reader(),
+        u64::try_from(ERROR_BODY_LIMIT_BYTES).expect("the error body limit fits a u64"),
+    )
+    .read_to_string(&mut text);
+    let line = text.lines().next().unwrap_or("");
+    let line = line.trim_end_matches('\r');
+    line.chars().take(200).collect()
+}
+
+/// A word about the key or the address, where one applies.
+fn hint_for(status: u16) -> &'static str {
+    match status {
+        401 => "; the key was refused: check OMATIK_API_KEY or OPENAI_API_KEY",
+        404 => "; the address is likely wrong: the base url usually ends in /v1",
+        _ => "",
+    }
 }
 
 /// What ureq's error says about the request that failed.
@@ -334,6 +458,7 @@ mod tests {
     use crate::testing::{FakeModelServer, Piece, ScriptedResponse};
     use omatik_core::conversation::{Message, Part, Role};
     use omatik_core::prelude::{Cancel, TurnItem};
+    use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
     /// A user message, as a run hands it over.
@@ -361,6 +486,7 @@ mod tests {
     fn a_plain_stream() -> ScriptedResponse {
         ScriptedResponse {
             before: Duration::ZERO,
+            abort: false,
             status: 200,
             headers: vec![("content-type".to_owned(), "text/event-stream".to_owned())],
             body: vec![
@@ -476,6 +602,7 @@ mod tests {
         let server = FakeModelServer::start(Duration::from_secs(5)).expect("the server starts");
         server.script(ScriptedResponse {
             before: Duration::ZERO,
+            abort: false,
             status: 200,
             headers: vec![("content-type".to_owned(), "text/event-stream".to_owned())],
             body: vec![Piece {
@@ -510,6 +637,7 @@ mod tests {
         }
         server.script(ScriptedResponse {
             before: Duration::ZERO,
+            abort: false,
             status: 200,
             headers: vec![("content-type".to_owned(), "text/event-stream".to_owned())],
             body: vec![Piece {
@@ -555,6 +683,7 @@ mod tests {
         let server = FakeModelServer::start(Duration::from_secs(10)).expect("the server starts");
         server.script(ScriptedResponse {
             before: Duration::from_millis(900),
+            abort: false,
             status: 200,
             headers: vec![("content-type".to_owned(), "text/event-stream".to_owned())],
             body: vec![Piece {
@@ -574,6 +703,7 @@ mod tests {
         let server = FakeModelServer::start(Duration::from_secs(10)).expect("the server starts");
         server.script(ScriptedResponse {
             before: Duration::ZERO,
+            abort: false,
             status: 200,
             headers: vec![("content-type".to_owned(), "text/event-stream".to_owned())],
             body: vec![
@@ -621,6 +751,182 @@ mod tests {
         assert!(
             message.contains(address.to_string().as_str()),
             "names the address: {message}"
+        );
+    }
+
+    /// A provider with short time limits and a sleeper that only records.
+    fn a_provider_that_records_waits(
+        server: &FakeModelServer,
+    ) -> (OpenAiProvider, Arc<Mutex<Vec<Duration>>>) {
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&recorded);
+        let provider = a_quick_provider(server).with_sleeper(Arc::new(move |duration| {
+            sink.lock().expect("the waits lock holds").push(duration);
+        }));
+        (provider, recorded)
+    }
+
+    /// A scripted refusal of one status, with a two-line body.
+    fn a_refusal(status: u16) -> ScriptedResponse {
+        ScriptedResponse {
+            before: Duration::ZERO,
+            abort: false,
+            status,
+            headers: vec![("content-type".to_owned(), "text/plain".to_owned())],
+            body: vec![Piece {
+                delay: Duration::ZERO,
+                bytes: b"the model is overloaded\nsecond line\n".to_vec(),
+            }],
+        }
+    }
+
+    /// A plain stream, for an answer that finally succeeds.
+    fn a_success() -> ScriptedResponse {
+        let mut stream = a_plain_stream();
+        stream.before = Duration::ZERO;
+        stream
+    }
+
+    #[tokio::test]
+    async fn a_500_twice_then_200_succeeds_after_waits_of_one_and_two_seconds() {
+        let server = FakeModelServer::start(Duration::from_secs(30)).expect("the server starts");
+        server.script(a_refusal(500));
+        server.script(a_refusal(500));
+        server.script(a_success());
+        let (provider, recorded) = a_provider_that_records_waits(&server);
+
+        let mut turn = provider
+            .turn(&[a_user_message()], &[], Cancel::new())
+            .await
+            .expect("the third attempt gives a turn");
+        assert!(!all_pieces(&mut turn).await.is_empty(), "the turn streams");
+        assert_eq!(server.requests().len(), 3, "three attempts were made");
+        assert_eq!(
+            *recorded.lock().expect("the waits lock holds"),
+            vec![Duration::from_secs(1), Duration::from_secs(2)]
+        );
+    }
+
+    #[tokio::test]
+    async fn three_500s_give_status_with_the_code_and_the_first_line() {
+        let server = FakeModelServer::start(Duration::from_secs(30)).expect("the server starts");
+        server.script(a_refusal(500));
+        server.script(a_refusal(500));
+        server.script(a_refusal(500));
+        let (provider, _recorded) = a_provider_that_records_waits(&server);
+
+        let AdapterError { message } = a_failed_turn(&provider).await;
+        assert!(message.contains("500"), "names the code: {message}");
+        assert!(
+            message.contains("the model is overloaded"),
+            "carries the first line only: {message}"
+        );
+        assert!(
+            !message.contains("second line"),
+            "the first line only: {message}"
+        );
+        assert_eq!(server.requests().len(), 3, "no fourth attempt");
+    }
+
+    #[tokio::test]
+    async fn a_401_gives_the_key_hint_and_no_retry() {
+        let server = FakeModelServer::start(Duration::from_secs(30)).expect("the server starts");
+        server.script(a_refusal(401));
+        let (provider, _recorded) = a_provider_that_records_waits(&server);
+
+        let AdapterError { message } = a_failed_turn(&provider).await;
+        assert!(message.contains("401"), "names the code: {message}");
+        assert!(
+            message.contains("key"),
+            "says a word about the key: {message}"
+        );
+        assert_eq!(server.requests().len(), 1, "no retry");
+    }
+
+    #[tokio::test]
+    async fn a_404_gives_the_base_url_hint_and_no_retry() {
+        let server = FakeModelServer::start(Duration::from_secs(30)).expect("the server starts");
+        server.script(a_refusal(404));
+        let (provider, _recorded) = a_provider_that_records_waits(&server);
+
+        let AdapterError { message } = a_failed_turn(&provider).await;
+        assert!(message.contains("404"), "names the code: {message}");
+        assert!(
+            message.contains("/v1"),
+            "says a word about the base url: {message}"
+        );
+        assert_eq!(server.requests().len(), 1, "no retry");
+    }
+
+    /// The server answers and then closes before the body is whole: the
+    /// turn fails at once, and no retry is sent.
+    #[tokio::test]
+    async fn a_stream_that_breaks_after_its_first_byte_is_not_retried() {
+        let server = FakeModelServer::start(Duration::from_secs(30)).expect("the server starts");
+        server.script(ScriptedResponse {
+            before: Duration::ZERO,
+            abort: true,
+            status: 200,
+            headers: vec![("content-type".to_owned(), "text/event-stream".to_owned())],
+            body: vec![
+                // One byte arrives; the rest the content-length promised
+                // never does.
+                Piece {
+                    delay: Duration::ZERO,
+                    bytes: b"X".to_vec(),
+                },
+                Piece {
+                    delay: Duration::from_millis(200),
+                    bytes: b"data: {\"choices\":[]}\n\n".to_vec(),
+                },
+            ],
+        });
+        let (provider, recorded) = a_provider_that_records_waits(&server);
+
+        let mut turn = provider
+            .turn(&[a_user_message()], &[], Cancel::new())
+            .await
+            .expect("the turn starts");
+        let piece = turn.next().await.expect("the turn answers");
+        let AdapterError { .. } = piece.expect_err("the stream broke");
+        assert_eq!(server.requests().len(), 1, "one request seen");
+        assert!(
+            recorded.lock().expect("the waits lock holds").is_empty(),
+            "no wait, no retry"
+        );
+    }
+
+    /// A refusal to connect is retried, three attempts in all.
+    #[tokio::test]
+    async fn a_failure_to_connect_is_retried_three_times() {
+        // A listener that is gone: nothing answers at its address.
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("it binds");
+        let address = listener.local_addr().expect("the address is known");
+        drop(listener);
+
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&recorded);
+        let provider = OpenAiProvider::with_time_limits(
+            Settings {
+                base_url: format!("http://{address}"),
+                model: "test-model".to_owned(),
+                api_key: None,
+            },
+            Duration::from_millis(500),
+            Duration::from_millis(500),
+        )
+        .with_sleeper(Arc::new(move |duration| {
+            sink.lock().expect("the waits lock holds").push(duration);
+        }));
+
+        let AdapterError { message } = a_failed_turn(&provider).await;
+        assert!(
+            message.contains(address.to_string().as_str()),
+            "names the address: {message}"
+        );
+        assert_eq!(
+            *recorded.lock().expect("the waits lock holds"),
+            vec![Duration::from_secs(1), Duration::from_secs(2)]
         );
     }
 }

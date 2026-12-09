@@ -33,6 +33,10 @@ pub struct Piece {
 pub struct ScriptedResponse {
     /// How long to wait before anything of the answer is written.
     pub before: Duration,
+    /// When the answer should break: the head and the first piece are
+    /// written, the connection then closes with the body unfinished. The
+    /// client sees a stream that broke mid-answer.
+    pub abort: bool,
     /// The status code of the answer's first line.
     pub status: u16,
     /// The headers, in the order they are written. `content-length` is
@@ -159,6 +163,7 @@ fn serve(stream: TcpStream, state: Arc<State>) {
         .pop_front()
         .unwrap_or_else(|| ScriptedResponse {
             before: Duration::ZERO,
+            abort: false,
             status: 500,
             headers: vec![("content-type".to_owned(), "text/plain".to_owned())],
             body: vec![Piece {
@@ -265,7 +270,14 @@ fn write_answer(stream: &mut TcpStream, answer: &ScriptedResponse) -> std::io::R
     head.push_str(&total.to_string());
     head.push_str("\r\nconnection: close\r\n\r\n");
     stream.write_all(head.as_bytes())?;
-    for piece in &answer.body {
+    let pieces = if answer.abort {
+        // The stream breaks after the first piece: the rest of the body
+        // the content-length promised never comes.
+        &answer.body[..1]
+    } else {
+        &answer.body[..]
+    };
+    for piece in pieces {
         if !piece.delay.is_zero() {
             std::thread::sleep(piece.delay);
         }
@@ -297,6 +309,7 @@ mod tests {
     fn a_stream_of_two_pieces() -> ScriptedResponse {
         ScriptedResponse {
             before: Duration::ZERO,
+            abort: false,
             status: 200,
             headers: vec![("content-type".to_owned(), "text/event-stream".to_owned())],
             body: vec![

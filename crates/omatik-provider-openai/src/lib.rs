@@ -43,6 +43,17 @@ pub enum ProviderError {
     /// A time limit was hit.
     #[error("{0}")]
     Timeout(String),
+    /// The endpoint answered with an error status.
+    #[error("the endpoint answered {status}: {message}{hint}")]
+    Status {
+        /// The status code.
+        status: u16,
+        /// The first line of what the endpoint said, at most 200
+        /// characters.
+        message: String,
+        /// A word about the key or the address, where one applies.
+        hint: &'static str,
+    },
     /// The connection broke, and the system said what it was.
     #[error("{0}")]
     Io(String),
