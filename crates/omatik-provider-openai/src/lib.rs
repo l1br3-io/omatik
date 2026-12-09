@@ -31,6 +31,18 @@ pub enum ProviderError {
     /// limit, bytes that are not UTF-8, or JSON that does not fit.
     #[error("{0}")]
     Decode(String),
+    /// Nothing answers at the address.
+    #[error(
+        "nothing answers at {address}: point --base-url at where the server answers, \
+         often http://localhost:11434/v1"
+    )]
+    Connect {
+        /// The address the request went to.
+        address: String,
+    },
+    /// A time limit was hit.
+    #[error("{0}")]
+    Timeout(String),
     /// The connection broke, and the system said what it was.
     #[error("{0}")]
     Io(String),

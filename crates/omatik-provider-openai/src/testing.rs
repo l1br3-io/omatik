@@ -31,6 +31,8 @@ pub struct Piece {
 /// One scripted answer: the status, the headers, and the body in pieces.
 #[derive(Debug, Clone)]
 pub struct ScriptedResponse {
+    /// How long to wait before anything of the answer is written.
+    pub before: Duration,
     /// The status code of the answer's first line.
     pub status: u16,
     /// The headers, in the order they are written. `content-length` is
@@ -156,6 +158,7 @@ fn serve(stream: TcpStream, state: Arc<State>) {
         .expect("the answers lock holds")
         .pop_front()
         .unwrap_or_else(|| ScriptedResponse {
+            before: Duration::ZERO,
             status: 500,
             headers: vec![("content-type".to_owned(), "text/plain".to_owned())],
             body: vec![Piece {
@@ -247,6 +250,9 @@ fn read_body(
 /// Writes the answer: the status line, the headers with one
 /// `content-length` of the whole body, then the body in its pieces.
 fn write_answer(stream: &mut TcpStream, answer: &ScriptedResponse) -> std::io::Result<()> {
+    if !answer.before.is_zero() {
+        std::thread::sleep(answer.before);
+    }
     let total: usize = answer.body.iter().map(|piece| piece.bytes.len()).sum();
     let mut head = format!("HTTP/1.1 {} {}\r\n", answer.status, reason(answer.status));
     for (name, value) in &answer.headers {
@@ -290,6 +296,7 @@ mod tests {
     /// One scripted answer: a 200 of two pieces, the second delayed.
     fn a_stream_of_two_pieces() -> ScriptedResponse {
         ScriptedResponse {
+            before: Duration::ZERO,
             status: 200,
             headers: vec![("content-type".to_owned(), "text/event-stream".to_owned())],
             body: vec![
