@@ -23,21 +23,30 @@ pub fn default_dir(lookup: impl Fn(&str) -> Option<String>) -> Result<PathBuf, S
         .ok_or(StoreError::NoHomeDirectory)
 }
 
-/// Creates `path` when it is missing, with mode `0700`. A `path` that
-/// exists and is a file is an error that names it.
+/// Creates `path` when it is missing, with mode `0700`; a `path` that is
+/// there already is left alone, its mode and all. Two stores opening the
+/// same new root at once both succeed: the create is tried first, and a
+/// directory that appeared in between counts as done. Anything else
+/// there is an error that names it.
 pub(crate) fn ensure_dir(path: &Path) -> Result<(), StoreError> {
-    match std::fs::metadata(path) {
-        Ok(metadata) if metadata.is_dir() => Ok(()),
-        Ok(_) => Err(StoreError::NotADirectory {
+    match DirBuilder::new().mode(0o700).create(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            match std::fs::metadata(path) {
+                Ok(metadata) if metadata.is_dir() => Ok(()),
+                Ok(_) => Err(StoreError::NotADirectory {
+                    path: path.to_owned(),
+                }),
+                Err(source) => Err(StoreError::Io {
+                    path: path.to_owned(),
+                    source,
+                }),
+            }
+        }
+        Err(source) => Err(StoreError::Io {
             path: path.to_owned(),
+            source,
         }),
-        Err(_) => DirBuilder::new()
-            .mode(0o700)
-            .create(path)
-            .map_err(|source| StoreError::Io {
-                path: path.to_owned(),
-                source,
-            }),
     }
 }
 
@@ -60,6 +69,7 @@ mod tests {
     use crate::{SessionStore, StoreError};
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
+    use std::thread;
 
     fn mode(path: &Path) -> u32 {
         std::fs::metadata(path).unwrap().permissions().mode() & 0o777
@@ -107,6 +117,31 @@ mod tests {
     fn the_default_place_is_an_error_when_neither_is_set() {
         let error = crate::paths::default_dir(|_| None).unwrap_err();
         assert!(matches!(error, StoreError::NoHomeDirectory));
+    }
+
+    #[test]
+    fn sixteen_stores_opening_one_new_root_at_once_all_succeed() {
+        let dir = TestDir::new();
+        let root = dir.path().join("omatik");
+        for _ in 0..4 {
+            // Every round races on a root that does not exist yet: the
+            // last one is removed before the next round starts.
+            std::fs::remove_dir_all(&root).ok();
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(16));
+            let openers: Vec<_> = (0..16)
+                .map(|_| {
+                    let root = root.clone();
+                    let barrier = barrier.clone();
+                    thread::spawn(move || {
+                        let _ = barrier.wait();
+                        SessionStore::open(&root).map(|_store| ())
+                    })
+                })
+                .collect();
+            for opener in openers {
+                opener.join().unwrap().unwrap();
+            }
+        }
     }
 
     #[test]
