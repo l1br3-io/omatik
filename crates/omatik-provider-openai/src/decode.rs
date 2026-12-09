@@ -436,6 +436,30 @@ mod tests {
         assert_eq!(items, Vec::<TurnItem>::new());
     }
 
+    /// A tool call that carries no name is a Decode error that says what
+    /// came.
+    #[test]
+    fn a_tool_call_with_no_name_is_decode() {
+        let error = decode_all(&[r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"arguments":"{}"}}]}}]}"#])
+            .expect_err("a call with no name is an error");
+        let ProviderError::Decode(message) = error else {
+            panic!("read as a decode error");
+        };
+        assert!(message.contains("no name"), "says what came: {message}");
+    }
+
+    /// A call piece that carries no index is a Decode error that says
+    /// what came.
+    #[test]
+    fn a_call_piece_with_no_index_is_decode() {
+        let error = decode_all(&[r#"{"choices":[{"delta":{"tool_calls":[{"id":"call_1","function":{"name":"shell","arguments":"{}"}}]}}]}"#])
+            .expect_err("a piece with no index is an error");
+        let ProviderError::Decode(message) = error else {
+            panic!("read as a decode error");
+        };
+        assert!(message.contains("no index"), "says what came: {message}");
+    }
+
     #[test]
     fn a_call_whose_pieces_have_no_id_gets_one_made_up() {
         let items = decode_all(&[r#"{"choices":[{"delta":{"tool_calls":[{"index":2,"function":{"name":"shell","arguments":"{}"}}]}}]}"#])
