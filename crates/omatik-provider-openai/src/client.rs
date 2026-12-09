@@ -314,6 +314,28 @@ fn one_attempt(context: &AttemptContext<'_>, body: &str) -> Attempt {
     let (parts, body) = response.into_parts();
     let status = parts.status.as_u16();
     if (200..300).contains(&status) {
+        // A 200 whose content-type is there and is not an event stream is
+        // not the stream this crate reads. The type and the first line of
+        // the body name what came instead.
+        if let Some(content_type) = parts
+            .headers
+            .get("content-type")
+            .and_then(|value| value.to_str().ok())
+        {
+            let media_type = content_type
+                .split(';')
+                .next()
+                .unwrap_or(content_type)
+                .trim_ascii();
+            if !media_type.eq_ignore_ascii_case("text/event-stream") {
+                let line = first_line_of(body);
+                return Attempt::Done(Err(ProviderError::Decode(format!(
+                    "the answer is not an event stream: content-type {media_type}; it began: \
+                     {:.200}",
+                    line
+                ))));
+            }
+        }
         return Attempt::Done(Ok(body.into_reader()));
     }
     let message = first_line_of(body);
@@ -410,6 +432,11 @@ struct HttpTurn {
     /// The decoder's error waiting to be handed out once the queue has
     /// drained: the pieces before it are not taken back.
     failure: Option<ProviderError>,
+    /// The first line of the body, kept for the error when no data line
+    /// ever came. A line over this bound is cut; the error only needs a
+    /// word of it.
+    first_line: Vec<u8>,
+    first_line_ended: bool,
     /// How many bytes of the stream have been read.
     json_bytes: usize,
     cancel: Cancel,
@@ -426,6 +453,8 @@ impl HttpTurn {
             decoder: Decoder::new(),
             queue: VecDeque::new(),
             failure: None,
+            first_line: Vec::new(),
+            first_line_ended: false,
             json_bytes: 0,
             cancel,
             read_limit,
@@ -494,8 +523,16 @@ impl HttpTurn {
         };
         if n == 0 {
             // The stream ended: the turn ends with it, with or without the
-            // end mark.
+            // end mark. A 200 that ends without one data line carried no
+            // event stream; what came names itself.
             self.reader = None;
+            if self.sse.data_lines() == 0 {
+                self.done = true;
+                return Err(ProviderError::Decode(format!(
+                    "the answer held no data line: {:.200}",
+                    String::from_utf8_lossy(&self.first_line)
+                )));
+            }
             let payloads = self.sse.finish()?;
             self.queue_payloads(payloads)?;
             let items = self.decoder.finish()?;
@@ -514,8 +551,28 @@ impl HttpTurn {
             )));
         }
         // `read` guarantees `n` is inside the buffer.
+        if !self.first_line_ended {
+            self.keep_first_line(&buffer[..n]);
+        }
         let payloads = self.sse.feed(&buffer[..n])?;
         self.queue_payloads(payloads)
+    }
+
+    /// Keeps the body's first line, up to its first newline or 1 KiB.
+    fn keep_first_line(&mut self, bytes: &[u8]) {
+        const FIRST_LINE_LIMIT_BYTES: usize = 1024;
+        let room = FIRST_LINE_LIMIT_BYTES.saturating_sub(self.first_line.len());
+        match bytes.iter().position(|byte| *byte == b'\n') {
+            Some(end) => {
+                let end = end.min(room);
+                self.first_line.extend_from_slice(&bytes[..end]);
+                self.first_line_ended = true;
+            }
+            None => {
+                let take = bytes.len().min(room);
+                self.first_line.extend_from_slice(&bytes[..take]);
+            }
+        }
     }
 
     /// Feeds the payloads the parser handed out into the decoder and
@@ -1332,6 +1389,70 @@ mod tests {
         assert!(
             message.contains("the model is loading"),
             "names the server's message: {message}"
+        );
+    }
+
+    /// A 200 whose content-type is not an event stream is a Decode error
+    /// naming the type and the first line of the body.
+    #[tokio::test]
+    async fn a_200_that_is_not_an_event_stream_is_decode_naming_both() {
+        let server = FakeModelServer::start(Duration::from_secs(5)).expect("the server starts");
+        server.script(ScriptedResponse {
+            before: Duration::ZERO,
+            abort: false,
+            status: 200,
+            headers: vec![("content-type".to_owned(), "application/json".to_owned())],
+            body: vec![Piece {
+                delay: Duration::ZERO,
+                bytes: br#"{"error":{"message":"no such model"}}"#.to_vec(),
+            }],
+        });
+        let provider = a_provider(&server, None);
+
+        let AdapterError { message } = a_failed_turn(&provider).await;
+        assert!(
+            message.contains("application/json"),
+            "names the content type: {message}"
+        );
+        assert!(
+            message.contains("no such model"),
+            "names the first line of the body: {message}"
+        );
+    }
+
+    /// A 200 of event-stream shape that ends without one data line is a
+    /// Decode error naming the first line of what came.
+    #[tokio::test]
+    async fn a_200_that_ends_without_a_data_line_is_decode_naming_what_came() {
+        let server = FakeModelServer::start(Duration::from_secs(5)).expect("the server starts");
+        server.script(ScriptedResponse {
+            before: Duration::ZERO,
+            abort: false,
+            status: 200,
+            headers: vec![("content-type".to_owned(), "text/event-stream".to_owned())],
+            body: vec![Piece {
+                delay: Duration::ZERO,
+                bytes: br#"{"error":{"message":"no such model"}}"#.to_vec(),
+            }],
+        });
+        let provider = a_provider(&server, None);
+
+        // The failure comes inside the stream: the turn starts, and its
+        // pieces end with the error.
+        let mut turn = provider
+            .turn(&[a_user_message()], &[], Cancel::new())
+            .await
+            .expect("the turn starts");
+        let AdapterError { message } = loop {
+            match turn.next().await {
+                None => panic!("the turn ended without an error"),
+                Some(Ok(_)) => continue,
+                Some(Err(error)) => break error,
+            }
+        };
+        assert!(
+            message.contains("no such model"),
+            "names the first line of what came: {message}"
         );
     }
 

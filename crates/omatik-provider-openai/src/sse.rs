@@ -17,12 +17,19 @@ pub const LINE_LIMIT_BYTES: usize = 8 * 1024 * 1024;
 pub struct SseParser {
     /// The bytes of the line being read, ended by the next LF.
     line: Vec<u8>,
+    /// How many `data:` lines have gone by, with or without a payload.
+    data_lines: usize,
 }
 
 impl SseParser {
     /// A parser with nothing read yet.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// How many `data:` lines have gone by so far.
+    pub fn data_lines(&self) -> usize {
+        self.data_lines
     }
 
     /// Feeds one read of bytes and returns the payloads the read
@@ -37,6 +44,9 @@ impl SseParser {
         for byte in bytes {
             if *byte == b'\n' {
                 let line = std::mem::take(&mut self.line);
+                if is_data_line(&line) {
+                    self.data_lines += 1;
+                }
                 if let Some(payload) = payload_of(&line)? {
                     payloads.push(payload);
                 }
@@ -60,11 +70,24 @@ impl SseParser {
     /// The same as [`SseParser::feed`].
     pub fn finish(&mut self) -> Result<Vec<String>, ProviderError> {
         let line = std::mem::take(&mut self.line);
+        if is_data_line(&line) {
+            self.data_lines += 1;
+        }
         match payload_of(&line)? {
             Some(payload) => Ok(vec![payload]),
             None => Ok(Vec::new()),
         }
     }
+}
+
+/// Whether the line is a `data:` line, with or without a payload after it.
+fn is_data_line(line: &[u8]) -> bool {
+    let line = match line {
+        // One CR right before the LF is part of the line end.
+        [body @ .., b'\r'] => body,
+        _ => line,
+    };
+    line.starts_with(b"data:")
 }
 
 /// The payload of one complete line, or none when the line carries none:
