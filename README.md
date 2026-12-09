@@ -8,3 +8,4 @@ The agent works on a codebase through built-in tools (read a file, write or edit
 
 - [Events](docs/events.md) — the kinds of thing a run reports, one JSON object per line, the change rule, and the exit codes.
 - [The core](docs/core.md) — what a program that embeds `omatik-core` hands in, the order of a run, and what happens when an adapter is left out.
+- [Models](docs/models.md) — the three settings that point omatik at an endpoint, the two sets of names they are read from, and what each error means.

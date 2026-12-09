@@ -1,0 +1,49 @@
+# Models
+
+`omatik` talks to any OpenAI-compatible endpoint: in the cloud, or on the
+same machine — Ollama, llama.cpp, LM Studio, vLLM. This page is for the
+person who runs `omatik`: the three settings that point it at a model, the
+two sets of names they are read from, and what each error means and what to
+do about it.
+
+## The three settings
+
+| Setting | Where it comes from, first with a value wins | Default |
+|---|---|---|
+| `base_url` | `--base-url`, then `OMATIK_BASE_URL`, then `OPENAI_BASE_URL`, then `base-url` in `omatik.toml` | `http://localhost:11434/v1`, a local Ollama |
+| `model` | `--model`, then `OMATIK_MODEL`, then `OPENAI_MODEL`, then `model` in `omatik.toml` | none. It must be set, or the run stops |
+| `api_key` | the environment only: `OMATIK_API_KEY`, then `OPENAI_API_KEY` | none. A local server needs no key |
+
+Each setting is resolved on its own: a flag for the model does not stop the
+file from supplying the base url. A value that is there but empty counts as
+no value, and the next place is read.
+
+The key is an exception: it has no flag and no place in `omatik.toml`,
+because the agent can read that file. It comes from the environment alone,
+and it is never printed — not in an error, not in an event.
+
+## The two sets of names
+
+Every setting is read first at its `OMATIK_` name, then at the `OPENAI_`
+name of the same kind. The `OPENAI_` names are in wide use, and a CI job
+often has one set already:
+
+| Setting | Read first | Read second |
+|---|---|---|
+| `base_url` | `OMATIK_BASE_URL` | `OPENAI_BASE_URL` |
+| `model` | `OMATIK_MODEL` | `OPENAI_MODEL` |
+| `api_key` | `OMATIK_API_KEY` | `OPENAI_API_KEY` |
+
+An `OMATIK_` name that is set always wins over its `OPENAI_` name.
+
+## What each error means
+
+| Error | What it means | What to do |
+|---|---|---|
+| `Config` | No model is set, or the base url is not `http` or `https` | Set `--model`, `OMATIK_MODEL` or `model` in `omatik.toml`; for the base url, keep the `http://` or `https://` |
+| `Connect` | Nothing answers at the address | Check that the server is running, and that the base url points at it — it usually ends in `/v1` |
+| `Status` | The endpoint answered with an error status, and the message says which | 401: the key was refused, check `OMATIK_API_KEY` or `OPENAI_API_KEY`. 404: the address is likely wrong, the base url usually ends in `/v1`. 429 or 5xx: the endpoint is busy or failing; omatik retries these twice before giving up |
+| `Decode` | The answer was not in the shape omatik reads, or one turn went over 16 MiB of JSON | Retry the prompt; if it repeats, the endpoint may not speak streaming chat completions as expected |
+| `Timeout` | A time limit was hit, and the message says which: 30 seconds to connect, or 120 seconds without any byte | Check that the server is up and answering; a slow model may need a longer limit in a later version |
+| `Io` | The connection broke | Retry; if it repeats, check the network between omatik and the endpoint |
+| `Cancelled` | The run was cancelled | Nothing to do |
