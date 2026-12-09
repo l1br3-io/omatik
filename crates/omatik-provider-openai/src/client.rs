@@ -768,6 +768,44 @@ mod tests {
         assert_eq!(bearer, Some("Bearer test-key"));
     }
 
+    /// Both key variables empty resolve to no key, and no authorization
+    /// header goes on the wire.
+    #[tokio::test]
+    async fn an_empty_key_on_both_names_sends_no_authorization() {
+        let server = FakeModelServer::start(Duration::from_secs(5)).expect("the server starts");
+        server.script(a_plain_stream());
+        let resolved = Settings::resolve(
+            &crate::settings::SettingSources {
+                flag: Some(format!("http://{}", server.address())),
+                file: None,
+            },
+            &crate::settings::SettingSources {
+                flag: Some("test-model".to_owned()),
+                file: None,
+            },
+            |name| match name {
+                "OMATIK_API_KEY" | "OPENAI_API_KEY" => Some(String::new()),
+                _ => None,
+            },
+        )
+        .expect("the settings resolve");
+        assert_eq!(resolved.api_key, None, "an empty key is no key");
+        let provider = OpenAiProvider::new(resolved);
+
+        let mut turn = provider
+            .turn(&[a_user_message()], &[], Cancel::new())
+            .await
+            .expect("the turn starts");
+        assert!(!all_pieces(&mut turn).await.is_empty(), "the turn streams");
+        assert!(
+            !server.requests()[0]
+                .headers
+                .iter()
+                .any(|(name, _)| name == "authorization"),
+            "no authorization header on the wire"
+        );
+    }
+
     #[tokio::test]
     async fn a_turn_that_ends_without_the_done_mark_ends_normally() {
         let server = FakeModelServer::start(Duration::from_secs(5)).expect("the server starts");

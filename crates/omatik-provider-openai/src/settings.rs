@@ -363,6 +363,61 @@ mod tests {
         );
     }
 
+    /// An empty value is no value: wherever one sits, the next place is
+    /// read, and for the key the next variable is read.
+    #[test]
+    fn an_empty_value_is_no_value() {
+        // An empty flag is passed over for the file.
+        let empty_flag = SettingSources {
+            flag: Some(String::new()),
+            file: Some("http://file-host:11434/v1".to_owned()),
+        };
+        let resolved = Settings::resolve(
+            &empty_flag,
+            &sources(MODEL_VALUES, &[Level::Flag]),
+            env_of(&[]),
+        )
+        .expect("the settings resolve");
+        assert_eq!(
+            resolved.base_url, "http://file-host:11434/v1",
+            "an empty flag is no value"
+        );
+
+        // An empty `OMATIK_MODEL` is passed over for `OPENAI_MODEL`.
+        let resolved = Settings::resolve(
+            &sources(BASE_URL_VALUES, &[Level::Flag]),
+            &sources(MODEL_VALUES, &[]),
+            env_of(&[("OMATIK_MODEL", ""), ("OPENAI_MODEL", "openai-env-model")]),
+        )
+        .expect("the settings resolve");
+        assert_eq!(
+            resolved.model, "openai-env-model",
+            "an empty OMATIK_MODEL is no value"
+        );
+
+        // An empty `OMATIK_API_KEY` is passed over for `OPENAI_API_KEY`,
+        // and with both empty there is no key.
+        let resolved = Settings::resolve(
+            &sources(BASE_URL_VALUES, &[Level::Flag]),
+            &sources(MODEL_VALUES, &[Level::Flag]),
+            env_of(&[("OMATIK_API_KEY", ""), ("OPENAI_API_KEY", "openai-key")]),
+        )
+        .expect("the settings resolve");
+        assert_eq!(
+            resolved.api_key.as_deref(),
+            Some("openai-key"),
+            "an empty OMATIK_API_KEY is no key"
+        );
+
+        let resolved = Settings::resolve(
+            &sources(BASE_URL_VALUES, &[Level::Flag]),
+            &sources(MODEL_VALUES, &[Level::Flag]),
+            env_of(&[("OMATIK_API_KEY", ""), ("OPENAI_API_KEY", "")]),
+        )
+        .expect("the settings resolve");
+        assert_eq!(resolved.api_key, None, "two empty keys are no key");
+    }
+
     /// An environment lookup from a plain table.
     fn env_of<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
         let map: HashMap<&str, &str> = pairs.iter().copied().collect();
