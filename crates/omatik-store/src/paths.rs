@@ -10,13 +10,17 @@ use omatik_core::run::RunId;
 use crate::StoreError;
 
 /// The default place runs are kept, from a lookup that is handed in:
-/// `OMATIK_HOME` when the lookup has it, else `HOME`. The lookup is handed
-/// in so this crate never reads the environment itself; `cli` reads
-/// `OMATIK_HOME` and passes the directory on.
+/// `OMATIK_HOME` when the lookup has it, else `HOME`. A value that is
+/// empty counts as not set, so an empty `OMATIK_HOME` falls through to
+/// `HOME`. The lookup is handed in so this crate never reads the
+/// environment itself; `cli` reads `OMATIK_HOME` and passes the
+/// directory on.
 ///
 /// # Errors
-/// When the lookup has neither `OMATIK_HOME` nor `HOME`.
+/// When the lookup has neither `OMATIK_HOME` nor `HOME`, or both are
+/// empty.
 pub fn default_dir(lookup: impl Fn(&str) -> Option<String>) -> Result<PathBuf, StoreError> {
+    let lookup = |name: &str| lookup(name).filter(|value| !value.is_empty());
     lookup("OMATIK_HOME")
         .or_else(|| lookup("HOME"))
         .map(PathBuf::from)
@@ -116,6 +120,28 @@ mod tests {
     #[test]
     fn the_default_place_is_an_error_when_neither_is_set() {
         let error = crate::paths::default_dir(|_| None).unwrap_err();
+        assert!(matches!(error, StoreError::NoHomeDirectory));
+    }
+
+    #[test]
+    fn an_empty_omatik_home_counts_as_not_set_and_home_is_taken() {
+        let place = crate::paths::default_dir(|name| match name {
+            "OMATIK_HOME" => Some(String::new()),
+            "HOME" => Some("/home/me".to_owned()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(place, PathBuf::from("/home/me"));
+    }
+
+    #[test]
+    fn an_empty_home_on_its_own_is_no_home_directory() {
+        let error = crate::paths::default_dir(|name| match name {
+            "OMATIK_HOME" => Some(String::new()),
+            "HOME" => Some(String::new()),
+            _ => None,
+        })
+        .unwrap_err();
         assert!(matches!(error, StoreError::NoHomeDirectory));
     }
 
