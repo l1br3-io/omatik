@@ -49,14 +49,26 @@ fn writes_the_first_line_of_the_example_byte_for_byte() {
 }
 
 #[test]
+fn run_started_writes_exactly_the_fields_of_the_table() {
+    assert_eq!(
+        written_keys(&run_started()),
+        ["v", "run", "seq", "at", "kind", "cwd", "model", "resumed"]
+    );
+}
+
+#[test]
 fn a_written_line_reads_back_to_the_same_bytes() {
     let event = Event::read(first_line()).unwrap();
     assert_eq!(event.to_line().unwrap(), first_line());
 }
 
+/// The common fields come first in what `to_line` writes, for a kind
+/// without `call` and for one with it. The order is checked on the line
+/// the code writes, not on the golden text it must match anyway.
 #[test]
 fn the_common_fields_come_first_in_order() {
-    let parsed: serde_json::Value = serde_json::from_str(first_line()).unwrap();
+    let parsed: serde_json::Value =
+        serde_json::from_str(&run_started().to_line().unwrap()).unwrap();
     let keys: Vec<&str> = parsed
         .as_object()
         .unwrap()
@@ -65,6 +77,26 @@ fn the_common_fields_come_first_in_order() {
         .collect();
     let first_five: Vec<&str> = keys.iter().take(5).copied().collect();
     assert_eq!(first_five, ["v", "run", "seq", "at", "kind"]);
+
+    let with_call = Event::new(
+        run_id(),
+        4,
+        1_765_300_000_901,
+        Kind::ToolCall(ToolCall {
+            call: "call_1".to_owned(),
+            tool: "shell".to_owned(),
+            arguments: arguments("cargo test"),
+        }),
+    );
+    let parsed: serde_json::Value = serde_json::from_str(&with_call.to_line().unwrap()).unwrap();
+    let keys: Vec<&str> = parsed
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    let first_six: Vec<&str> = keys.iter().take(6).copied().collect();
+    assert_eq!(first_six, ["v", "run", "seq", "at", "kind", "call"]);
 }
 
 #[test]
