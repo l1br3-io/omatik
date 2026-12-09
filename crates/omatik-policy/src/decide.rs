@@ -49,15 +49,15 @@ fn rule_matches(rule: &PolicyRule, request: &CallRequest, working_directory: &st
     }
     // A pattern narrows the rule; with neither, every call of the tool
     // matches.
-    if let Some(pattern) = &rule.command {
-        if !command_argument_matches(pattern, request) {
-            return false;
-        }
+    if let Some(pattern) = &rule.command
+        && !command_argument_matches(pattern, request)
+    {
+        return false;
     }
-    if let Some(pattern) = &rule.path {
-        if !path_argument_matches(pattern, working_directory, request) {
-            return false;
-        }
+    if let Some(pattern) = &rule.path
+        && !path_argument_matches(pattern, working_directory, request)
+    {
+        return false;
     }
     true
 }

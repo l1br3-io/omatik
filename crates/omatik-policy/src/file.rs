@@ -19,30 +19,62 @@ pub enum PolicyError {
     Toml(#[from] toml::de::Error),
     /// Rule `index`: the rule has no `tool`.
     #[error("rule {index}: the rule has no `tool`")]
-    MissingTool { index: u32 },
+    MissingTool {
+        /// The rule's number, counting from 1.
+        index: u32,
+    },
     /// Rule `index`: `tool` is not a tool name.
     #[error("rule {index}: `tool` is not a name")]
-    BadTool { index: u32 },
+    BadTool {
+        /// The rule's number, counting from 1.
+        index: u32,
+    },
     /// Rule `index`: the rule has no `decision`.
     #[error("rule {index}: the rule has no `decision`")]
-    MissingDecision { index: u32 },
+    MissingDecision {
+        /// The rule's number, counting from 1.
+        index: u32,
+    },
     /// Rule `index`: the decision is none of the three words.
     #[error("rule {index}: unknown decision `{decision}`")]
-    UnknownDecision { index: u32, decision: String },
+    UnknownDecision {
+        /// The rule's number, counting from 1.
+        index: u32,
+        /// The decision as the file wrote it.
+        decision: String,
+    },
     /// Rule `index`: the rule has a key this module does not know.
     #[error("rule {index}: unknown key `{key}`")]
-    UnknownKey { index: u32, key: String },
+    UnknownKey {
+        /// The rule's number, counting from 1.
+        index: u32,
+        /// The key the rule carries.
+        key: String,
+    },
     /// Rule `index`: `key` does not hold pattern text.
     #[error("rule {index}: `{key}` is not a pattern")]
-    BadPattern { index: u32, key: String },
+    BadPattern {
+        /// The rule's number, counting from 1.
+        index: u32,
+        /// The field that does not hold pattern text.
+        key: String,
+    },
     /// Rule `index`: the tool runs no commands, so a `command` pattern
     /// on it can never match.
     #[error("rule {index}: a command pattern never matches `{tool}`, which runs no commands")]
-    CommandOnFileTool { index: u32, tool: String },
+    CommandOnFileTool {
+        /// The rule's number, counting from 1.
+        index: u32,
+        /// The tool the rule names.
+        tool: String,
+    },
     /// Rule `index`: `shell` takes no `path` argument, so a `path`
     /// pattern on it can never match.
     #[error("rule {index}: a path pattern never matches `shell`")]
-    PathOnShell { index: u32 },
+    PathOnShell {
+        /// The rule's number, counting from 1.
+        index: u32,
+    },
 }
 
 /// The word a rule carries: what a call that matches it gets.
