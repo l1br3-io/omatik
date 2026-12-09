@@ -407,6 +407,9 @@ struct HttpTurn {
     decoder: Decoder,
     /// The pieces the reads have completed, not handed out yet.
     queue: VecDeque<TurnItem>,
+    /// The decoder's error waiting to be handed out once the queue has
+    /// drained: the pieces before it are not taken back.
+    failure: Option<ProviderError>,
     /// How many bytes of the stream have been read.
     json_bytes: usize,
     cancel: Cancel,
@@ -422,6 +425,7 @@ impl HttpTurn {
             sse: SseParser::new(),
             decoder: Decoder::new(),
             queue: VecDeque::new(),
+            failure: None,
             json_bytes: 0,
             cancel,
             read_limit,
@@ -515,14 +519,21 @@ impl HttpTurn {
     }
 
     /// Feeds the payloads the parser handed out into the decoder and
-    /// queues the pieces.
-    ///
-    /// # Errors
-    /// `ProviderError::Decode` from the decoder.
+    /// queues the pieces. On a payload the decoder rejects, the pieces
+    /// before it stand in the queue and the error is stashed: the turn
+    /// hands the pieces out, then ends with the error. Reading stops
+    /// there; dropping the reader closes the connection.
     fn queue_payloads(&mut self, payloads: Vec<String>) -> Result<(), ProviderError> {
         for payload in payloads {
-            let items = self.decoder.feed(&payload)?;
-            self.queue.extend(items);
+            match self.decoder.feed(&payload) {
+                Ok(items) => self.queue.extend(items),
+                Err(error) => {
+                    self.failure = Some(error);
+                    self.reader = None;
+                    self.done = true;
+                    return Ok(());
+                }
+            }
         }
         Ok(())
     }
@@ -534,6 +545,9 @@ impl Turn for HttpTurn {
             loop {
                 if let Some(item) = self.queue.pop_front() {
                     return Some(Ok(item));
+                }
+                if let Some(error) = self.failure.take() {
+                    return Some(Err(AdapterError::new(error.to_string())));
                 }
                 if self.done {
                     return None;
@@ -1274,6 +1288,50 @@ mod tests {
             started.elapsed() < Duration::from_millis(900),
             "the answer came well under the wait, waited {:?}",
             started.elapsed()
+        );
+    }
+
+    /// An error payload inside a stream of 200 ends the turn with the
+    /// error; the pieces before it are not taken back.
+    #[tokio::test]
+    async fn an_error_inside_a_stream_of_200_ends_the_turn_with_the_error() {
+        let server = FakeModelServer::start(Duration::from_secs(5)).expect("the server starts");
+        let piece = |bytes: &[u8]| Piece {
+            delay: Duration::ZERO,
+            bytes: bytes.to_vec(),
+        };
+        server.script(ScriptedResponse {
+            before: Duration::ZERO,
+            abort: false,
+            status: 200,
+            headers: vec![("content-type".to_owned(), "text/event-stream".to_owned())],
+            body: vec![
+                piece(a_text_chunk("so far").as_slice()),
+                piece(
+                    b"data: {\"error\":{\"message\":\"the model is loading\",\"type\":\"server_error\",\"code\":null}}\n\n",
+                ),
+                piece(b"data: [DONE]\n\n"),
+            ],
+        });
+        let provider = a_provider(&server, None);
+
+        let mut turn = provider
+            .turn(&[a_user_message()], &[], Cancel::new())
+            .await
+            .expect("the turn starts");
+        let first = turn.next().await.expect("the turn answers");
+        assert_eq!(
+            first.expect("the text came through"),
+            TurnItem::Text {
+                text: "so far".to_owned()
+            },
+            "the piece before the error is not taken back"
+        );
+        let piece = turn.next().await.expect("the turn answers the error");
+        let AdapterError { message } = piece.expect_err("the turn ends with the error");
+        assert!(
+            message.contains("the model is loading"),
+            "names the server's message: {message}"
         );
     }
 

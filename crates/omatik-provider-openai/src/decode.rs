@@ -50,8 +50,9 @@ impl Decoder {
     /// for the end of the stream, where every open call comes out whole.
     ///
     /// # Errors
-    /// `ProviderError::Decode` when the chunk is not one JSON object, a
-    /// tool call piece is not usable, or the usage figures are not there.
+    /// `ProviderError::Decode` when the chunk is not one JSON object, it
+    /// carries an error and no choices, a tool call piece is not usable,
+    /// or the usage figures are not there.
     pub fn feed(&mut self, payload: &str) -> Result<Vec<TurnItem>, ProviderError> {
         if payload == DONE_MARK {
             return Ok(Vec::new());
@@ -59,6 +60,20 @@ impl Decoder {
         let value: serde_json::Value = serde_json::from_str(payload).map_err(|error| {
             ProviderError::Decode(format!("a chunk is not one JSON object: {error}"))
         })?;
+        // A payload that is one JSON object carrying an error and no
+        // choices is the endpoint failing inside its stream of 200. The
+        // pieces before it stand; the turn ends with the error.
+        if value.get("error").is_some() && value.get("choices").is_none() {
+            let reported = value
+                .get("error")
+                .and_then(|error| error.get("message"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("no message given");
+            return Err(ProviderError::Decode(format!(
+                "the endpoint reported an error inside the stream: {:.200}",
+                reported
+            )));
+        }
         let delta = value
             .get("choices")
             .and_then(serde_json::Value::as_array)
@@ -394,6 +409,24 @@ mod tests {
         assert!(
             matches!(error, ProviderError::Decode(_)),
             "read as {error:?}"
+        );
+    }
+
+    /// A payload that is a JSON object carrying an error and no choices
+    /// is a Decode error naming the server's message.
+    #[test]
+    fn an_error_payload_inside_a_stream_is_decode_naming_the_message() {
+        let error = decode_all(&[
+            r#"{"choices":[{"delta":{"content":"so far"}}]}"#,
+            r#"{"error":{"message":"the model is loading","type":"server_error","code":null}}"#,
+        ])
+        .expect_err("an error payload is an error");
+        let ProviderError::Decode(message) = error else {
+            panic!("read as a decode error");
+        };
+        assert!(
+            message.contains("the model is loading"),
+            "names the server's message: {message}"
         );
     }
 
