@@ -11,14 +11,15 @@
 //! as bytes, and what is not UTF-8 comes back replaced, never panics.
 #![warn(clippy::indexing_slicing, clippy::arithmetic_side_effects)]
 
+use std::io::Read;
 use std::os::unix::io::FromRawFd;
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::{Arc, Mutex};
 
 use omatik_core::adapter::ToolSpec;
 use serde_json::Value;
-use tokio::io::AsyncReadExt;
 
 use crate::{Answer, ToolError};
 
@@ -105,9 +106,6 @@ pub(crate) async fn run(
 
 /// Runs one command and collects its output.
 async fn execute(command: &str, dir: &Path, timeout_secs: u32) -> Result<Answer, ToolError> {
-    // The time limit is kept in task tl-5; the call's value is read and
-    // checked at the argument.
-    let _ = timeout_secs;
     let mut shell = tokio::process::Command::new("/bin/sh");
     shell.arg("-c").arg(command).current_dir(dir);
     shell.stdin(Stdio::null());
@@ -115,6 +113,11 @@ async fn execute(command: &str, dir: &Path, timeout_secs: u32) -> Result<Answer,
     // environment. Until a filtered one is handed in, a command gets
     // none.
     shell.env_clear();
+    // The child leads a process group of its own, so a time limit can
+    // end the command and everything it started together. A dropped
+    // call takes its child with it.
+    shell.process_group(0);
+    shell.kill_on_drop(true);
 
     // Both streams write into one pipe, so the output is joined in the
     // order the command wrote it. Two pipes cannot promise that: which
@@ -154,9 +157,6 @@ async fn execute(command: &str, dir: &Path, timeout_secs: u32) -> Result<Answer,
     let stderr_into_pipe = unsafe { Stdio::from_raw_fd(write_fd) };
     shell.stdout(stdout_into_pipe);
     shell.stderr(stderr_into_pipe);
-    // SAFETY: `read_fd` is the pipe's read end, open and owned by no
-    // one else; the `File` closes it when it is dropped.
-    let mut output_stream = tokio::fs::File::from(unsafe { std::fs::File::from_raw_fd(read_fd) });
 
     let mut child = shell.spawn().map_err(|cause| ToolError::Spawn {
         tool: NAME,
@@ -167,23 +167,70 @@ async fn execute(command: &str, dir: &Path, timeout_secs: u32) -> Result<Answer,
     // must close now, or reading the pipe never sees its end.
     drop(shell);
 
-    // The command's whole output comes through the one pipe, in the
-    // order it was written.
-    let mut collected = Vec::new();
-    let mut chunk = [0u8; 8 * 1024];
-    loop {
-        match output_stream.read(&mut chunk).await {
-            Ok(0) | Err(_) => break,
-            Ok(read) => collected.extend_from_slice(chunk.get(..read).unwrap_or_default()),
+    // The output is read on its own thread, never on the run: a call
+    // that is dropped mid-command cannot hold the host's runtime, and
+    // a time limit ends the wait without having to end the reading.
+    let collected = Arc::new(Mutex::new(Vec::new()));
+    let (read_done, read_finished) = std::sync::mpsc::channel();
+    // SAFETY: `read_fd` is the pipe's read end, open and owned by no
+    // one else; the `File` closes it when the thread is done with it.
+    let mut pipe = unsafe { std::fs::File::from_raw_fd(read_fd) };
+    let buffer = Arc::clone(&collected);
+    std::thread::spawn(move || {
+        let mut chunk = [0u8; 8 * 1024];
+        loop {
+            match pipe.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(read) => {
+                    let mut taken = buffer
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    taken.extend_from_slice(chunk.get(..read).unwrap_or_default());
+                }
+            }
         }
-    }
-    let status = child.wait().await.map_err(|cause| ToolError::Spawn {
-        tool: NAME,
-        command: command.to_owned(),
-        cause: cause.to_string(),
-    })?;
+        drop(pipe);
+        let _ = read_done.send(());
+    });
 
-    let text = String::from_utf8_lossy(&collected).into_owned();
+    // The time limit is around the command: when it lapses, the whole
+    // group is killed, and the answer is the output so far.
+    let mut timed_out = false;
+    let wait_result = tokio::time::timeout(
+        std::time::Duration::from_secs(u64::from(timeout_secs)),
+        child.wait(),
+    )
+    .await;
+    let status = match wait_result {
+        Ok(result) => result.map_err(|cause| ToolError::Spawn {
+            tool: NAME,
+            command: command.to_owned(),
+            cause: cause.to_string(),
+        })?,
+        Err(_elapsed) => {
+            timed_out = true;
+            kill_group(&mut child);
+            // The group is gone, so the pipe ends at once and the
+            // reading thread finishes; the child is reaped so no zombie
+            // is left behind.
+            child.wait().await.map_err(|cause| ToolError::Spawn {
+                tool: NAME,
+                command: command.to_owned(),
+                cause: cause.to_string(),
+            })?
+        }
+    };
+
+    // Take the output: normally the reader finished when the command
+    // did; give it two seconds more, then take what is there.
+    let _ = read_finished.recv_timeout(std::time::Duration::from_secs(2));
+    let text = {
+        let mut taken = collected
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        std::mem::take(&mut *taken)
+    };
+    let text = String::from_utf8_lossy(&text).into_owned();
     let last = match status.code() {
         Some(code) => format!("exit status: {code}"),
         // A status without a code is a signal on unix; the signal's
@@ -214,7 +261,26 @@ async fn execute(command: &str, dir: &Path, timeout_secs: u32) -> Result<Answer,
     output.push('\n');
     let mut answer = Answer::plain(output);
     answer.truncated = truncated;
+    if timed_out {
+        answer.error = Some(format!(
+            "the command timed out after {timeout_secs} seconds and was killed"
+        ));
+    }
     Ok(answer)
+}
+
+/// Kills the child's whole process group: the command and everything
+/// it started.
+fn kill_group(child: &mut tokio::process::Child) {
+    if let Some(pid) = child.id() {
+        // The child leads a process group of its own, so the group's
+        // number is the child's pid; a negative pid names the group.
+        let group = i32::try_from(pid).unwrap_or(i32::MAX).wrapping_neg();
+        // SAFETY: sending SIGKILL to the child's process group ends
+        // processes; nothing is written through the signal, and the
+        // descriptor table is untouched.
+        let _ = unsafe { libc::kill(group, libc::SIGKILL) };
+    }
 }
 
 #[cfg(test)]
@@ -348,6 +414,94 @@ mod tests {
             nested.canonicalize().expect("the path resolves").as_path(),
             "the command ran in the directory the call named"
         );
+    }
+
+    /// A command that starts a long sleep in the background and waits,
+    /// with a one-second limit, returns within a few seconds, and the
+    /// sleep is gone: the whole process group is killed.
+    #[test]
+    fn a_command_over_its_time_limit_is_killed_with_its_group() {
+        let dir = TestDir::new();
+        let started = std::time::Instant::now();
+        let waited = block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(15),
+                super::run(
+                    &as_map(serde_json::json!({
+                        "command": "/bin/sleep 3000 & echo $!; wait",
+                        "timeout": 1
+                    })),
+                    dir.path(),
+                ),
+            )
+            .await
+        });
+        let answer = waited
+            .expect("the one-second limit ends the command in a few seconds")
+            .expect("the command runs");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "the command ended quickly, not after the sleep: {elapsed:?}"
+        );
+        let error = answer.error.expect("a timeout is an error");
+        assert!(error.contains("timed out"), "{error}");
+        assert!(
+            answer.output.contains("exit status:"),
+            "the exit status is still the last line: {}",
+            answer.output
+        );
+        let pid_line = answer.output.lines().next().unwrap_or_default();
+        let pid: i32 = pid_line
+            .trim()
+            .parse()
+            .expect("the background sleep's process id is in the output");
+        // The sleep is gone: kill with signal 0 asks whether it is
+        // there, and the answer is no once it is reaped.
+        let mut gone = false;
+        for _ in 0..50 {
+            // SAFETY: asking the system whether process `pid` exists;
+            // signal 0 changes nothing.
+            if unsafe { libc::kill(pid, 0) } != 0 {
+                gone = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(gone, "the background sleep is gone");
+    }
+
+    /// A `timeout` over 3,600 is an error.
+    #[test]
+    fn a_timeout_over_the_cap_is_an_error() {
+        let dir = TestDir::new();
+        let error = run(
+            dir.path(),
+            serde_json::json!({ "command": "echo hi", "timeout": 3601 }),
+        )
+        .expect_err("a timeout over the cap is an error");
+        let shown = error.to_string();
+        assert!(shown.contains("timeout"), "{shown}");
+        assert!(shown.contains("3600"), "{shown}");
+    }
+
+    /// A `timeout` of 0 is an error.
+    #[test]
+    fn a_timeout_of_0_is_an_error() {
+        let dir = TestDir::new();
+        let error = run(
+            dir.path(),
+            serde_json::json!({ "command": "echo hi", "timeout": 0 }),
+        )
+        .expect_err("a timeout of 0 is an error");
+        let shown = error.to_string();
+        assert!(shown.contains("timeout"), "{shown}");
+    }
+
+    /// No `timeout` means 120 seconds.
+    #[test]
+    fn no_timeout_means_the_default_of_120_seconds() {
+        assert_eq!(DEFAULT_TIMEOUT_SECS, 120);
     }
 
     /// The schema names exactly `command`, `cwd` and `timeout`; only
