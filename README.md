@@ -10,3 +10,4 @@ The agent works on a codebase through built-in tools (read a file, write or edit
 - [The core](docs/core.md) — what a program that embeds `omatik-core` hands in, the order of a run, and what happens when an adapter is left out.
 - [The tools](docs/tools.md) — the four built-in tools, their arguments and limits, and what a command can see of the environment.
 - [Configuration](docs/config.md) — the permission rules and the secrets list of `omatik.toml`: the patterns, the strictest rule that wins, the default, and what happens to a mistaken file.
+- [Sessions](docs/sessions.md) — where runs are kept, what is in a session file, how to resume one, and that nothing is deleted.

@@ -140,6 +140,10 @@ version = "0.1.0"
 [[package]]
 name = "omatik-store"
 version = "0.1.0"
+dependencies = [
+ "omatik-core",
+ "thiserror",
+]
 
 [[package]]
 name = "omatik-tools"
