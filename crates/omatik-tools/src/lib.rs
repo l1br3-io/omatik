@@ -21,6 +21,7 @@ use serde_json::Value;
 
 mod edit_file;
 mod read_file;
+mod shell;
 mod write_file;
 
 #[cfg(test)]
@@ -120,6 +121,17 @@ pub enum ToolError {
         /// How many times the text was found.
         count: usize,
     },
+    /// A command could not be started at all: what was tried, and what
+    /// the system said.
+    #[error("{tool}: `{command}` could not start: {cause}")]
+    Spawn {
+        /// The tool that runs commands.
+        tool: &'static str,
+        /// The command as the call gave it.
+        command: String,
+        /// What the system said.
+        cause: String,
+    },
     /// The run asked for a tool this crate does not have.
     #[error("no built-in tool is named `{name}`")]
     UnknownTool {
@@ -168,7 +180,12 @@ impl Builtin {
 
     /// The specs of the tools built so far.
     fn specs(&self) -> Vec<ToolSpec> {
-        vec![read_file::spec(), write_file::spec(), edit_file::spec()]
+        vec![
+            read_file::spec(),
+            write_file::spec(),
+            edit_file::spec(),
+            shell::spec(),
+        ]
     }
 }
 
@@ -224,6 +241,7 @@ async fn run_one(
     match name {
         edit_file::NAME => edit_file::run(arguments, cwd).await,
         read_file::NAME => read_file::run(arguments, cwd).await,
+        shell::NAME => shell::run(arguments, cwd).await,
         write_file::NAME => write_file::run(arguments, cwd).await,
         other => Err(ToolError::UnknownTool {
             name: other.to_owned(),
@@ -323,7 +341,7 @@ mod tests {
         let builtin = Builtin::new("/tmp");
         let ready = wait(builtin.ready());
         assert_eq!(ready.problems, Vec::<String>::new());
-        assert_eq!(ready.tools.len(), 3);
+        assert_eq!(ready.tools.len(), 4);
         let read = ready.tools.first().expect("the first tool");
         assert_eq!(read.name, "read_file");
         assert!(read.read_only, "read_file changes nothing it works on");
@@ -334,6 +352,9 @@ mod tests {
         let edit = ready.tools.get(2).expect("the third tool");
         assert_eq!(edit.name, "edit_file");
         assert!(!edit.read_only, "edit_file changes the file it edits");
+        let shell = ready.tools.get(3).expect("the fourth tool");
+        assert_eq!(shell.name, "shell");
+        assert!(!shell.read_only, "shell runs a command");
     }
 
     /// `read_file` is the only read-only tool; every other name reads
@@ -416,5 +437,19 @@ mod tests {
             std::fs::read_to_string(dir.file("notes.txt")).expect("the file exists"),
             "one three\n"
         );
+    }
+
+    /// A `shell` call runs through the dispatch: what the command
+    /// printed comes back with its exit status.
+    #[test]
+    fn shell_runs_through_the_dispatch() {
+        let dir = TestDir::new();
+        let builtin = Builtin::new(dir.path());
+        let outcome = run_tool(
+            &builtin,
+            &a_call("shell", serde_json::json!({ "command": "echo through" })),
+        );
+        assert_eq!(outcome.error, None);
+        assert_eq!(outcome.output, "through\nexit status: 0\n");
     }
 }
