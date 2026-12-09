@@ -1019,3 +1019,100 @@ fn the_example_run_read_and_written_again_is_the_same_ten_lines() {
         .join("\n");
     assert_eq!(rewritten + "\n", EXAMPLE_RUN);
 }
+
+/// The events spec's table of kinds, copied by hand: each entry is the
+/// kind's name and the fields it holds after the common ones. This test
+/// knows nothing of the event code.
+const KINDS: &[(&str, &[&str])] = &[
+    ("run.started", &["cwd", "model", "resumed"]),
+    ("prompt", &["role", "text"]),
+    ("message.delta", &["text"]),
+    ("message.completed", &["text"]),
+    ("tool.call", &["tool", "arguments"]),
+    ("permission.asked", &["tool", "arguments", "rule"]),
+    ("permission.answered", &["answer"]),
+    (
+        "tool.result",
+        &[
+            "tool",
+            "output",
+            "error",
+            "duration_ms",
+            "truncated",
+            "allowed_by",
+        ],
+    ),
+    ("tool.denied", &["tool", "by", "reason"]),
+    ("usage", &["input", "output", "total", "cost_micros"]),
+    (
+        "hook.ran",
+        &["hook", "event", "blocked", "error", "duration_ms"],
+    ),
+    ("error", &["message", "fatal"]),
+    (
+        "run.completed",
+        &[
+            "status",
+            "reason",
+            "turns",
+            "calls",
+            "denied",
+            "input",
+            "output",
+            "cost_micros",
+        ],
+    ),
+];
+
+/// The spec's rule for `call`: it comes when the event is about one tool call.
+const CALL_KINDS: &[&str] = &[
+    "tool.call",
+    "permission.asked",
+    "permission.answered",
+    "tool.result",
+    "tool.denied",
+];
+
+#[test]
+fn the_events_page_names_all_thirteen_kinds() {
+    let page = include_str!("../../../../docs/events.md");
+    for (name, _) in KINDS {
+        assert!(page.contains(name), "the events page has no {name}");
+    }
+}
+
+#[test]
+fn a_reader_built_from_the_spec_alone_parses_the_example_run() {
+    for (index, line) in EXAMPLE_RUN.lines().enumerate() {
+        let ordinal = index
+            .checked_add(1)
+            .expect("more lines than addressable memory");
+        let value: serde_json::Value = serde_json::from_str(line)
+            .unwrap_or_else(|e| panic!("line {ordinal} is not JSON: {e}"));
+        let object = value.as_object().expect("one object per line");
+        assert_eq!(
+            object.get("v").and_then(serde_json::Value::as_u64),
+            Some(1),
+            "line {ordinal}: v is not 1"
+        );
+        let kind = object
+            .get("kind")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_else(|| panic!("line {ordinal} has no kind"));
+        let own = KINDS
+            .iter()
+            .find(|(name, _)| *name == kind)
+            .unwrap_or_else(|| panic!("line {ordinal}: the table has no {kind}"))
+            .1;
+        let mut expected: Vec<&str> = vec!["v", "run", "seq", "at", "kind"];
+        if CALL_KINDS.contains(&kind) {
+            expected.push("call");
+        }
+        expected.extend_from_slice(own);
+        let keys: Vec<&str> = object.keys().map(String::as_str).collect();
+        assert_eq!(
+            keys, expected,
+            "line {ordinal}: the fields are not the table's"
+        );
+    }
+}

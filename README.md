@@ -6,4 +6,4 @@ The agent works on a codebase through built-in tools (read a file, write or edit
 
 ## Documentation
 
-No page exists yet. The first arrives with the `events` module: the kinds of thing a run reports and the fixed JSON shape of each.
+- [Events](docs/events.md) — the kinds of thing a run reports, one JSON object per line, the change rule, and the exit codes.
