@@ -6,6 +6,8 @@
 //! and on which line the first one is.
 #![warn(clippy::indexing_slicing, clippy::arithmetic_side_effects)]
 
+use std::io::{Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use omatik_core::adapter::ToolSpec;
@@ -123,11 +125,22 @@ fn replace_text(
             });
         }
     }
-    let bytes = std::fs::read(full).map_err(|cause| ToolError::File {
-        tool: NAME,
-        path: shown_path.to_owned(),
-        cause: cause.to_string(),
-    })?;
+    // The open does not wait (O_NONBLOCK), and what was opened is
+    // judged too: a path swapped for a fifo between the check and the
+    // open cannot hang the call waiting for a writer.
+    let bytes = {
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).custom_flags(libc::O_NONBLOCK);
+        let mut file = crate::open_regular(full, &options, NAME, shown_path)?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)
+            .map_err(|cause| ToolError::File {
+                tool: NAME,
+                path: shown_path.to_owned(),
+                cause: cause.to_string(),
+            })?;
+        bytes
+    };
     let text = String::from_utf8(bytes).map_err(|_| ToolError::NotUtf8 {
         tool: NAME,
         path: shown_path.to_owned(),
@@ -156,11 +169,22 @@ fn replace_text(
     } else {
         text.replacen(old_string, new_string, 1)
     };
-    std::fs::write(full, edited).map_err(|cause| ToolError::File {
-        tool: NAME,
-        path: shown_path.to_owned(),
-        cause: cause.to_string(),
-    })?;
+    // The write back is a second open at the same path, judged the
+    // same way: it does not wait, and what was opened is a regular
+    // file or the call is refused.
+    let mut options = std::fs::OpenOptions::new();
+    options
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .custom_flags(libc::O_NONBLOCK);
+    let mut out = crate::open_regular(full, &options, NAME, shown_path)?;
+    out.write_all(edited.as_bytes())
+        .map_err(|cause| ToolError::File {
+            tool: NAME,
+            path: shown_path.to_owned(),
+            cause: cause.to_string(),
+        })?;
 
     let count = u32::try_from(count).unwrap_or(u32::MAX);
     let places = if count == 1 {

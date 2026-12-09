@@ -4,6 +4,8 @@
 //! path of a directory is an error.
 #![warn(clippy::indexing_slicing, clippy::arithmetic_side_effects)]
 
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use omatik_core::adapter::ToolSpec;
@@ -95,11 +97,22 @@ fn write_whole(full: &Path, shown_path: &str, content: &str) -> Result<Answer, T
         })?;
     }
     let bytes = content.len();
-    std::fs::write(full, content).map_err(|cause| ToolError::File {
-        tool: NAME,
-        path: shown_path.to_owned(),
-        cause: cause.to_string(),
-    })?;
+    // The open does not wait (O_NONBLOCK), and what was opened is
+    // judged too: a path swapped for a fifo between the check and the
+    // open cannot hang the call waiting for a reader.
+    let mut options = std::fs::OpenOptions::new();
+    options
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .custom_flags(libc::O_NONBLOCK);
+    let mut file = crate::open_regular(full, &options, NAME, shown_path)?;
+    file.write_all(content.as_bytes())
+        .map_err(|cause| ToolError::File {
+            tool: NAME,
+            path: shown_path.to_owned(),
+            cause: cause.to_string(),
+        })?;
     Ok(Answer::plain(format!(
         "wrote {bytes} bytes to {shown_path}"
     )))

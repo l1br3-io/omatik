@@ -340,6 +340,46 @@ pub(crate) fn resolve(cwd: &Path, path: &str) -> PathBuf {
     }
 }
 
+/// Opens a path without waiting, and refuses what was opened when it
+/// is not a regular file. The options carry `O_NONBLOCK`, so the open
+/// of a fifo answers at once instead of waiting for the other end;
+/// the judgment is made on the file that was opened, so a path
+/// swapped for a fifo between the check and the open cannot turn the
+/// call into a wait. What the options open is the caller's to say:
+/// read, or write with create and truncate.
+pub(crate) fn open_regular(
+    full: &Path,
+    options: &std::fs::OpenOptions,
+    tool: &'static str,
+    shown_path: &str,
+) -> Result<std::fs::File, ToolError> {
+    let file = options.open(full).map_err(|cause| ToolError::File {
+        tool,
+        path: shown_path.to_owned(),
+        cause: cause.to_string(),
+    })?;
+    let metadata = file.metadata().map_err(|cause| ToolError::File {
+        tool,
+        path: shown_path.to_owned(),
+        cause: cause.to_string(),
+    })?;
+    if metadata.is_dir() {
+        return Err(ToolError::File {
+            tool,
+            path: shown_path.to_owned(),
+            cause: "it is a directory, not a file".to_owned(),
+        });
+    }
+    if !metadata.is_file() {
+        return Err(ToolError::File {
+            tool,
+            path: shown_path.to_owned(),
+            cause: "it is not a regular file".to_owned(),
+        });
+    }
+    Ok(file)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

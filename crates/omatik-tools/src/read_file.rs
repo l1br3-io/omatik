@@ -7,6 +7,7 @@
 //! `offset`.
 #![warn(clippy::indexing_slicing, clippy::arithmetic_side_effects)]
 
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use omatik_core::adapter::ToolSpec;
@@ -107,11 +108,14 @@ fn read_lines(
             cause: "it is not a regular file".to_owned(),
         });
     }
-    let file = std::fs::File::open(full).map_err(|cause| ToolError::File {
-        tool: NAME,
-        path: shown_path.to_owned(),
-        cause: cause.to_string(),
-    })?;
+    let file = {
+        // The open does not wait (O_NONBLOCK), and what was opened is
+        // judged too: a path swapped for a fifo between the check and
+        // the open cannot hang the call.
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).custom_flags(libc::O_NONBLOCK);
+        crate::open_regular(full, &options, NAME, shown_path)?
+    };
     read_lines_from(file, shown_path, offset, limit)
 }
 
