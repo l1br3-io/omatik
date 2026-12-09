@@ -1,0 +1,11 @@
+[package]
+name = "p-reqwest"
+version = "0.1.0"
+edition = "2021"
+
+# The heavier async HTTP client, for comparison against ureq. Same job, same TLS.
+[dependencies]
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream"] }
+tokio = { version = "1", default-features = false, features = ["rt", "macros"] }
+serde_json = "1"
+futures = "0.3"

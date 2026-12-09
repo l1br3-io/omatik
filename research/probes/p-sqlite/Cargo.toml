@@ -1,0 +1,8 @@
+[package]
+name = "p-sqlite"
+version = "0.1.0"
+edition = "2021"
+
+# Optional SQLite index (C amalgamation compiled in — the "pure Rust" exception).
+[dependencies]
+rusqlite = { version = "0.43", features = ["bundled"] }

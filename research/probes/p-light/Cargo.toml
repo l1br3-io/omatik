@@ -1,0 +1,18 @@
+[package]
+name = "p-light"
+version = "0.1.0"
+edition = "2021"
+
+# `omatik` without MCP and SQLite: run + chat + serve over the built-in tools.
+# p-all minus rmcp, agent-client-protocol, rusqlite and tokio-stream.
+[dependencies]
+tokio = { version = "1", default-features = false, features = ["rt", "rt-multi-thread", "macros", "time", "sync", "process", "fs", "io-util", "net"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+clap = { version = "4", features = ["derive"] }
+toml = "1"
+anyhow = "1"
+thiserror = "2"
+ureq = { version = "3", default-features = false, features = ["rustls", "json", "gzip"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json"] }
+futures = "0.3"

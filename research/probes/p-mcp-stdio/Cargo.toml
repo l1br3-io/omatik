@@ -1,0 +1,20 @@
+[package]
+name = "p-mcp-stdio"
+version = "0.1.0"
+edition = "2021"
+
+# p-light plus the MCP client over child processes only. No reqwest: the
+# streamable-HTTP transport is what brings it in, so leaving that transport
+# out is the cheapest way to carry MCP.
+[dependencies]
+tokio = { version = "1", default-features = false, features = ["rt", "rt-multi-thread", "macros", "time", "sync", "process", "fs", "io-util", "net"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+clap = { version = "4", features = ["derive"] }
+toml = "1"
+anyhow = "1"
+thiserror = "2"
+ureq = { version = "3", default-features = false, features = ["rustls", "json", "gzip"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json"] }
+futures = "0.3"
+rmcp = { version = "3.12", default-features = false, features = ["client", "transport-child-process"] }

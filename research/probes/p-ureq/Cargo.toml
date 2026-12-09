@@ -1,0 +1,9 @@
+[package]
+name = "p-ureq"
+version = "0.1.0"
+edition = "2021"
+
+# Blocking HTTP client with rustls TLS — the lean provider-transport candidate.
+[dependencies]
+ureq = { version = "3", default-features = false, features = ["rustls", "json", "gzip"] }
+serde_json = "1"

@@ -1,0 +1,9 @@
+[package]
+name = "p-acp"
+version = "0.1.0"
+edition = "2021"
+
+# Agent Client Protocol types over stdio (what Zed/JetBrains editors speak).
+[dependencies]
+agent-client-protocol = { version = "5.7", features = ["stdio"] }
+serde_json = "1"

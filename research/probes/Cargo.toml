@@ -1,0 +1,23 @@
+[workspace]
+members = [
+    "p-floor",
+    "p-core",
+    "p-ureq",
+    "p-reqwest",
+    "p-rmcp",
+    "p-acp",
+    "p-server",
+    "p-sqlite",
+    "p-all",
+    "p-light",
+    "p-mcp-stdio",
+]
+resolver = "3"
+
+# Mirrors zerostack's shipped release profile (17.7 MB anchor).
+[profile.release]
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+strip = true
+debug = false
