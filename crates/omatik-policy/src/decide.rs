@@ -1,0 +1,658 @@
+//! How one call is judged: the rules that name its tool are candidates,
+//! the strictest of the ones that match wins, and with no match the
+//! default applies (P12): a read-only tool is allowed, every other tool
+//! asks.
+//!
+//! The answer carries the number of the rule that decided, or the word
+//! `default`. When no rule matched, the core's built-in default makes
+//! the same call, so the trait hands it none and lets the core spell
+//! the answer.
+#![warn(clippy::indexing_slicing, clippy::arithmetic_side_effects)]
+
+use crate::file::{Decision as Word, Policy, Rule as PolicyRule, rule_number};
+use crate::pattern::matches;
+use crate::simple::is_simple;
+use omatik_core::adapter::{BoxFut, CallRequest, Decision};
+use omatik_core::event::{AllowedBy, Rule};
+
+impl Policy {
+    /// What this policy says about the call. The default applies here:
+    /// the answer is a `Decision` either way, carrying a rule's number
+    /// or the word `default`.
+    pub fn decide(&self, request: &CallRequest, read_only: bool) -> Decision {
+        let mut matched: Option<(u32, Word)> = None;
+        for (position, rule) in self.rules().iter().enumerate() {
+            if !rule_matches(rule, request, self.working_directory()) {
+                continue;
+            }
+            if matched.is_none_or(|(_, word)| rule.decision > word) {
+                matched = Some((rule_number(position), rule.decision));
+            }
+        }
+        match matched {
+            Some((number, word)) => rule_answer(number, word),
+            None => default_answer(read_only),
+        }
+    }
+}
+
+/// Whether the rule names the call: its tool, and any pattern it
+/// narrows by.
+fn rule_matches(rule: &PolicyRule, request: &CallRequest, working_directory: &str) -> bool {
+    // The rule's tool names the call's tool, exactly or by its start.
+    let named = match rule.tool.strip_suffix('*') {
+        Some(start) => request.tool.starts_with(start),
+        None => rule.tool == request.tool,
+    };
+    if !named {
+        return false;
+    }
+    // A pattern narrows the rule; with neither, every call of the tool
+    // matches.
+    if let Some(pattern) = &rule.command
+        && !command_argument_matches(pattern, request)
+    {
+        return false;
+    }
+    if let Some(pattern) = &rule.path
+        && !path_argument_matches(pattern, working_directory, request)
+    {
+        return false;
+    }
+    true
+}
+
+/// Whether the rule's `command` pattern names the call's command: only
+/// a simple command can match, and its surrounding spaces do not count.
+fn command_argument_matches(pattern: &str, request: &CallRequest) -> bool {
+    let Some(command) = request
+        .arguments
+        .get("command")
+        .and_then(|value| value.as_str())
+    else {
+        return false;
+    };
+    // The shell would split a command that is not simple; the pattern
+    // never sees it, whatever the pattern says.
+    if !is_simple(command) {
+        return false;
+    }
+    matches(pattern, command.trim())
+}
+
+/// Whether the rule's `path` pattern names the call's path: the path is
+/// judged joined onto the run's working directory, with `.` and `..`
+/// resolved.
+fn path_argument_matches(pattern: &str, working_directory: &str, request: &CallRequest) -> bool {
+    let Some(path) = request
+        .arguments
+        .get("path")
+        .and_then(|value| value.as_str())
+    else {
+        return false;
+    };
+    matches(pattern, &resolve_path(path, working_directory))
+}
+
+/// The call's path, joined onto the working directory, with `.` and
+/// `..` resolved. The work is on the text: this crate never reads the
+/// disk.
+fn resolve_path(path: &str, working_directory: &str) -> String {
+    // The join is absolute when either side is; the result keeps the
+    // slash, so that a pattern written with one matches it.
+    let absolute = path.starts_with('/') || working_directory.starts_with('/');
+    let joined = if path.starts_with('/') {
+        String::from(path)
+    } else {
+        format!("{working_directory}/{path}")
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for part in joined.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if parts.last().is_some_and(|&last| last != "..") {
+                    parts.pop();
+                } else if !absolute {
+                    // A `..` beyond the start of a relative path stays.
+                    parts.push("..");
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    if absolute {
+        format!("/{}", parts.join("/"))
+    } else {
+        parts.join("/")
+    }
+}
+
+/// The answer of one rule: the call's decision, with the rule's number.
+fn rule_answer(number: u32, word: Word) -> Decision {
+    match word {
+        Word::Allow => Decision::Allow {
+            allowed_by: AllowedBy::Rule,
+        },
+        Word::Ask => Decision::Ask {
+            rule: Rule::Number(number),
+        },
+        Word::Deny => Decision::Deny {
+            reason: format!("denied by rule {number}"),
+        },
+    }
+}
+
+/// The default (P12): a read-only tool is allowed, every other tool
+/// asks, and the answer says so.
+fn default_answer(read_only: bool) -> Decision {
+    if read_only {
+        Decision::Allow {
+            allowed_by: AllowedBy::Default,
+        }
+    } else {
+        Decision::Ask {
+            rule: Rule::Default,
+        }
+    }
+}
+
+/// The core's `Policy` slot: what a rule says about the call, or none
+/// when no rule matched, so that the core's built-in default applies.
+impl omatik_core::adapter::Policy for Policy {
+    fn decide(&self, request: &CallRequest, read_only: bool) -> BoxFut<'static, Option<Decision>> {
+        Box::pin(std::future::ready(match self.decide(request, read_only) {
+            // No rule matched: the core makes the same call this crate
+            // would, so the default is the core's to spell.
+            Decision::Allow {
+                allowed_by: AllowedBy::Default,
+            }
+            | Decision::Ask {
+                rule: Rule::Default,
+            } => None,
+            decided => Some(decided),
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use omatik_core::adapter::Policy as CorePolicy;
+
+    /// A call for a tool, with string arguments.
+    fn call(tool: &str, arguments: &[(&str, &str)]) -> CallRequest {
+        let mut map = serde_json::Map::new();
+        for (key, value) in arguments {
+            map.insert(
+                (*key).to_owned(),
+                serde_json::Value::String((*value).to_owned()),
+            );
+        }
+        CallRequest {
+            call: String::from("call-1"),
+            tool: tool.to_owned(),
+            arguments: map,
+        }
+    }
+
+    /// A future the policy hands back is ready at once: one poll with a
+    /// waker that does nothing is enough.
+    fn ready<T>(future: impl std::future::Future<Output = T>) -> T {
+        let mut future = std::pin::pin!(future);
+        let waker = std::task::Waker::noop();
+        let mut context = std::task::Context::from_waker(waker);
+        match std::future::Future::poll(future.as_mut(), &mut context) {
+            std::task::Poll::Ready(value) => value,
+            std::task::Poll::Pending => panic!("the policy never waits"),
+        }
+    }
+
+    #[test]
+    fn one_rule_that_matches_decides() {
+        let policy = Policy::parse(
+            "[[rules]]\ntool = \"shell\"\ncommand = \"cargo *\"\ndecision = \"allow\"",
+        )
+        .expect("a good file");
+        assert_eq!(
+            policy.decide(&call("shell", &[("command", "cargo test")]), false),
+            Decision::Allow {
+                allowed_by: AllowedBy::Rule
+            }
+        );
+        // The same call, denied instead.
+        let policy = Policy::parse(
+            "[[rules]]\ntool = \"shell\"\ncommand = \"cargo *\"\ndecision = \"deny\"",
+        )
+        .expect("a good file");
+        assert_eq!(
+            policy.decide(&call("shell", &[("command", "cargo test")]), false),
+            Decision::Deny {
+                reason: String::from("denied by rule 1")
+            }
+        );
+    }
+
+    #[test]
+    fn a_rule_for_another_tool_does_not_match() {
+        let policy =
+            Policy::parse("[[rules]]\ntool = \"read_file\"\npath = \"**\"\ndecision = \"deny\"")
+                .expect("a good file");
+        // `write_file` is not named: the default applies.
+        assert_eq!(
+            policy.decide(&call("write_file", &[("path", "/etc/hosts")]), false),
+            Decision::Ask {
+                rule: Rule::Default
+            }
+        );
+    }
+
+    #[test]
+    fn the_strictest_matching_rule_wins_whichever_comes_first() {
+        // The deny is written after the broad allow.
+        let policy = Policy::parse(
+            "[[rules]]\ntool = \"shell\"\ndecision = \"allow\"\n\n[[rules]]\ntool = \"shell\"\ncommand = \"rm *\"\ndecision = \"deny\"",
+        )
+        .expect("a good file");
+        assert_eq!(
+            policy.decide(&call("shell", &[("command", "rm -rf tmp")]), false),
+            Decision::Deny {
+                reason: String::from("denied by rule 2")
+            }
+        );
+        // The same two rules, the deny written first.
+        let policy = Policy::parse(
+            "[[rules]]\ntool = \"shell\"\ncommand = \"rm *\"\ndecision = \"deny\"\n\n[[rules]]\ntool = \"shell\"\ndecision = \"allow\"",
+        )
+        .expect("a good file");
+        assert_eq!(
+            policy.decide(&call("shell", &[("command", "rm -rf tmp")]), false),
+            Decision::Deny {
+                reason: String::from("denied by rule 1")
+            }
+        );
+        // An ask beats an allow.
+        let policy = Policy::parse(
+            "[[rules]]\ntool = \"shell\"\ndecision = \"allow\"\n\n[[rules]]\ntool = \"shell\"\ncommand = \"git push*\"\ndecision = \"ask\"",
+        )
+        .expect("a good file");
+        assert_eq!(
+            policy.decide(
+                &call("shell", &[("command", "git push origin main")]),
+                false
+            ),
+            Decision::Ask {
+                rule: Rule::Number(2)
+            }
+        );
+    }
+
+    #[test]
+    fn with_no_rules_read_only_is_allowed_and_the_rest_asks() {
+        // The default policy: what a run gets when there is no file.
+        let policy = Policy::default();
+        assert_eq!(
+            policy.decide(&call("read_file", &[("path", "src/a.rs")]), true),
+            Decision::Allow {
+                allowed_by: AllowedBy::Default
+            }
+        );
+        for tool in ["write_file", "edit_file", "shell"] {
+            assert_eq!(
+                policy.decide(&call(tool, &[]), false),
+                Decision::Ask {
+                    rule: Rule::Default
+                },
+                "`{tool}` asks by the default"
+            );
+        }
+    }
+
+    #[test]
+    fn the_default_policy_is_the_policy_with_no_rules() {
+        assert_eq!(
+            Policy::default(),
+            Policy::parse("").expect("the empty text")
+        );
+    }
+
+    #[test]
+    fn a_star_matches_every_tool_of_that_server() {
+        let policy = Policy::parse("[[rules]]\ntool = \"mcp__github__*\"\ndecision = \"ask\"")
+            .expect("a good file");
+        for tool in ["mcp__github__pulls", "mcp__github__issues"] {
+            assert_eq!(
+                policy.decide(&call(tool, &[]), false),
+                Decision::Ask {
+                    rule: Rule::Number(1)
+                },
+                "`{tool}` is named by the star"
+            );
+        }
+        // Another server is not named.
+        assert_eq!(
+            policy.decide(&call("mcp__gitlab__pulls", &[]), false),
+            Decision::Ask {
+                rule: Rule::Default
+            }
+        );
+    }
+
+    #[test]
+    fn a_command_pattern_does_not_match_a_command_that_is_not_simple() {
+        let policy =
+            Policy::parse("[[rules]]\ntool = \"shell\"\ncommand = \"**\"\ndecision = \"allow\"")
+                .expect("a good file");
+        // Whatever the pattern, the shell would split this text.
+        assert_eq!(
+            policy.decide(
+                &call("shell", &[("command", "git status; rm -rf /")]),
+                false
+            ),
+            Decision::Ask {
+                rule: Rule::Default
+            }
+        );
+    }
+
+    #[test]
+    fn a_command_pattern_looks_at_the_command_with_its_spaces_removed() {
+        let policy = Policy::parse(
+            "[[rules]]\ntool = \"shell\"\ncommand = \"cargo test*\"\ndecision = \"allow\"",
+        )
+        .expect("a good file");
+        assert_eq!(
+            policy.decide(
+                &call("shell", &[("command", "  cargo test --lib  ")]),
+                false
+            ),
+            Decision::Allow {
+                allowed_by: AllowedBy::Rule
+            }
+        );
+        // A call without a command argument is not named by the pattern.
+        assert_eq!(
+            policy.decide(&call("shell", &[]), false),
+            Decision::Ask {
+                rule: Rule::Default
+            }
+        );
+    }
+
+    #[test]
+    fn a_path_pattern_looks_at_the_path_joined_onto_the_working_directory() {
+        let policy = Policy::parse(
+            "[[rules]]\ntool = \"write_file\"\npath = \"/etc/**\"\ndecision = \"deny\"",
+        )
+        .expect("a good file")
+        .with_working_directory("/home/me/project");
+        // An absolute path is judged as it stands.
+        assert_eq!(
+            policy.decide(&call("write_file", &[("path", "/etc/hosts")]), false),
+            Decision::Deny {
+                reason: String::from("denied by rule 1")
+            }
+        );
+        // A path outside the rule is not named.
+        assert_eq!(
+            policy.decide(&call("write_file", &[("path", "src/a.rs")]), false),
+            Decision::Ask {
+                rule: Rule::Default
+            }
+        );
+    }
+
+    #[test]
+    fn a_dot_inside_a_path_is_removed() {
+        // `src/./a.rs` is the same file as `src/a.rs`, so both are
+        // judged as the same text; a literal pattern tells them apart.
+        let policy = Policy::parse(
+            "[[rules]]\ntool = \"write_file\"\npath = \"/home/me/project/src/a.rs\"\ndecision = \"deny\"",
+        )
+        .expect("a good file")
+        .with_working_directory("/home/me/project");
+        assert_eq!(
+            policy.decide(&call("write_file", &[("path", "src/./a.rs")]), false),
+            Decision::Deny {
+                reason: String::from("denied by rule 1")
+            }
+        );
+    }
+
+    #[test]
+    fn a_path_pattern_sees_the_dots_resolved() {
+        let policy = Policy::parse(
+            "[[rules]]\ntool = \"write_file\"\npath = \"/home/me/project/**\"\ndecision = \"deny\"",
+        )
+        .expect("a good file")
+        .with_working_directory("/home/me/project/sub");
+        // `..` walks out of `sub`, and lands back in the project.
+        assert_eq!(
+            policy.decide(&call("write_file", &[("path", "../other")]), false),
+            Decision::Deny {
+                reason: String::from("denied by rule 1")
+            }
+        );
+        // Two steps out leave the project.
+        assert_eq!(
+            policy.decide(&call("write_file", &[("path", "../../secret")]), false),
+            Decision::Ask {
+                rule: Rule::Default
+            }
+        );
+        // A call without a path argument is not named by the pattern.
+        assert_eq!(
+            policy.decide(&call("write_file", &[]), false),
+            Decision::Ask {
+                rule: Rule::Default
+            }
+        );
+    }
+
+    #[test]
+    fn an_exact_tool_name_does_not_name_a_tool_that_starts_with_it() {
+        // `shell` is an exact name: a tool called `shellbox` is not
+        // named by it, and the star is there for that.
+        let policy =
+            Policy::parse("[[rules]]\ntool = \"shell\"\ndecision = \"deny\"").expect("a good file");
+        assert_eq!(
+            policy.decide(&call("shellbox", &[]), false),
+            Decision::Ask {
+                rule: Rule::Default
+            }
+        );
+    }
+
+    #[test]
+    fn a_dot_dot_beyond_the_start_of_a_relative_path_stays() {
+        // With `proj` the working directory, `../../x` walks out of it
+        // and stops there: `../x`, not `x`.
+        let policy =
+            Policy::parse("[[rules]]\ntool = \"write_file\"\npath = \"../x\"\ndecision = \"deny\"")
+                .expect("a good file")
+                .with_working_directory("proj");
+        assert_eq!(
+            policy.decide(&call("write_file", &[("path", "../../x")]), false),
+            Decision::Deny {
+                reason: String::from("denied by rule 1")
+            }
+        );
+    }
+
+    #[test]
+    fn a_rule_with_both_patterns_needs_both_to_match() {
+        // Both patterns at once sit on an MCP tool: `shell` refuses a
+        // path, the file tools refuse a command.
+        let policy = Policy::parse(
+            "[[rules]]\ntool = \"mcp__run__exec\"\ncommand = \"cargo *\"\npath = \"/etc/**\"\ndecision = \"deny\"",
+        )
+        .expect("a good file")
+        .with_working_directory("/home/me");
+        // Both match: the rule decides.
+        assert_eq!(
+            policy.decide(
+                &call(
+                    "mcp__run__exec",
+                    &[("command", "cargo test"), ("path", "/etc/hosts")]
+                ),
+                false
+            ),
+            Decision::Deny {
+                reason: String::from("denied by rule 1")
+            }
+        );
+        // The command matches, the path does not.
+        assert_eq!(
+            policy.decide(
+                &call(
+                    "mcp__run__exec",
+                    &[("command", "cargo test"), ("path", "src/a.rs")]
+                ),
+                false
+            ),
+            Decision::Ask {
+                rule: Rule::Default
+            }
+        );
+        // The path matches, the command does not.
+        assert_eq!(
+            policy.decide(
+                &call(
+                    "mcp__run__exec",
+                    &[("command", "git status"), ("path", "/etc/hosts")]
+                ),
+                false
+            ),
+            Decision::Ask {
+                rule: Rule::Default
+            }
+        );
+    }
+
+    #[test]
+    fn an_argument_that_is_not_a_string_never_matches_a_pattern_rule() {
+        // A number where the command belongs is not a command, and a
+        // list where the path belongs is not a path: the pattern rules
+        // cannot name such a call, and the default applies.
+        let policy = Policy::parse(
+            "[[rules]]\ntool = \"shell\"\ncommand = \"**\"\ndecision = \"deny\"\n\n[[rules]]\ntool = \"write_file\"\npath = \"**\"\ndecision = \"deny\"",
+        )
+        .expect("a good file");
+        let numbered = CallRequest {
+            call: String::from("call-1"),
+            tool: String::from("shell"),
+            arguments: serde_json::json!({ "command": 7 })
+                .as_object()
+                .expect("an object")
+                .clone(),
+        };
+        assert_eq!(
+            policy.decide(&numbered, false),
+            Decision::Ask {
+                rule: Rule::Default
+            }
+        );
+        let listed = CallRequest {
+            call: String::from("call-1"),
+            tool: String::from("write_file"),
+            arguments: serde_json::json!({ "path": ["/etc/hosts"] })
+                .as_object()
+                .expect("an object")
+                .clone(),
+        };
+        assert_eq!(
+            policy.decide(&listed, false),
+            Decision::Ask {
+                rule: Rule::Default
+            }
+        );
+    }
+
+    #[test]
+    fn a_bare_star_names_every_tool_and_a_mid_star_is_ordinary() {
+        // `*` alone: every tool is named, the built-ins included.
+        let policy =
+            Policy::parse("[[rules]]\ntool = \"*\"\ndecision = \"deny\"").expect("a good file");
+        for tool in ["shell", "read_file", "mcp__github__pulls"] {
+            assert_eq!(
+                policy.decide(&call(tool, &[]), false),
+                Decision::Deny {
+                    reason: String::from("denied by rule 1")
+                },
+                "`{tool}` is named by the bare star"
+            );
+        }
+        // A star in the middle of a name is an ordinary character:
+        // only the tool called `a*b` is named.
+        let policy =
+            Policy::parse("[[rules]]\ntool = \"a*b\"\ndecision = \"deny\"").expect("a good file");
+        assert_eq!(
+            policy.decide(&call("a*b", &[]), false),
+            Decision::Deny {
+                reason: String::from("denied by rule 1")
+            }
+        );
+        assert_eq!(
+            policy.decide(&call("axb", &[]), false),
+            Decision::Ask {
+                rule: Rule::Default
+            }
+        );
+    }
+
+    #[test]
+    fn the_trait_hands_the_core_the_rule_that_matched() {
+        let policy = Policy::parse(
+            "[[rules]]\ntool = \"shell\"\ncommand = \"cargo *\"\ndecision = \"allow\"",
+        )
+        .expect("a good file");
+        assert_eq!(
+            ready(CorePolicy::decide(
+                &policy,
+                &call("shell", &[("command", "cargo test")]),
+                false,
+            )),
+            Some(Decision::Allow {
+                allowed_by: AllowedBy::Rule
+            })
+        );
+    }
+
+    #[test]
+    fn the_trait_hands_none_when_no_rule_matched() {
+        let policy = Policy::parse("").expect("the empty text");
+        assert_eq!(
+            ready(CorePolicy::decide(&policy, &call("shell", &[]), false)),
+            None
+        );
+        assert_eq!(
+            ready(CorePolicy::decide(&policy, &call("read_file", &[]), true)),
+            None
+        );
+    }
+
+    #[test]
+    fn a_rule_that_cannot_match_the_arguments_does_not_decide() {
+        // A rule narrowed by `path` on an MCP tool whose calls carry no
+        // path argument never matches one, whatever the pattern says.
+        let policy = Policy::parse(
+            "[[rules]]\ntool = \"mcp__github__*\"\ndecision = \"ask\"\n\n[[rules]]\ntool = \"mcp__github__pulls\"\npath = \"**\"\ndecision = \"deny\"",
+        )
+        .expect("a good file");
+        // The plain rule matches; the narrowed one cannot.
+        assert_eq!(
+            policy.decide(&call("mcp__github__pulls", &[]), false),
+            Decision::Ask {
+                rule: Rule::Number(1)
+            }
+        );
+        // With a path argument the narrowed rule matches too, and the
+        // strictest word wins.
+        assert_eq!(
+            policy.decide(&call("mcp__github__pulls", &[("path", "docs/x.md")]), false),
+            Decision::Deny {
+                reason: String::from("denied by rule 2")
+            }
+        );
+    }
+}
