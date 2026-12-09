@@ -5,8 +5,9 @@ use omatik_core::conversation::{Message, Part, Role};
 use omatik_core::prelude::ToolSpec;
 
 /// The JSON body of one request: the model, the conversation as messages,
-/// the tools, and the fixed fields `tool_choice: "auto"`, `stream: true`
-/// and `stream_options` with `include_usage` on.
+/// the tools with `tool_choice: "auto"` when there are tools, and the
+/// fixed fields `stream: true` and `stream_options` with `include_usage`
+/// on. `tool_choice` picks among `tools`, so it goes out only with them.
 ///
 /// A part of a kind this build does not know is left out of the messages:
 /// no endpoint can read it. It stays in the conversation, which is the
@@ -18,8 +19,8 @@ pub fn request(model: &str, conversation: &[Message], tools: &[ToolSpec]) -> Str
     if !tools.is_empty() {
         let listed: Vec<serde_json::Value> = tools.iter().map(tool).collect();
         body.insert("tools".to_owned(), serde_json::Value::from(listed));
+        body.insert("tool_choice".to_owned(), serde_json::Value::from("auto"));
     }
-    body.insert("tool_choice".to_owned(), serde_json::Value::from("auto"));
     body.insert("stream".to_owned(), serde_json::Value::from(true));
     body.insert(
         "stream_options".to_owned(),
@@ -225,9 +226,9 @@ mod tests {
             value.get("model").and_then(serde_json::Value::as_str),
             Some("test-model")
         );
-        assert_eq!(
-            value.get("tool_choice").and_then(serde_json::Value::as_str),
-            Some("auto")
+        assert!(
+            value.get("tool_choice").is_none(),
+            "tool_choice picks among tools, and none were sent"
         );
         assert_eq!(
             value.get("stream").and_then(serde_json::Value::as_bool),
