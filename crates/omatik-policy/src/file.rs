@@ -340,6 +340,16 @@ decision = \"ask\"
     }
 
     #[test]
+    fn a_rule_with_no_decision_is_an_error_that_names_the_rule() {
+        let text = format!("{THREE_RULES}[[rules]]\ntool = \"shell\"");
+        let error = Policy::parse(&text).unwrap_err();
+        assert!(
+            error.to_string().contains("rule 4"),
+            "no `rule 4` in: {error}"
+        );
+    }
+
+    #[test]
     fn the_spec_four_mistakes_are_each_their_own_variant() {
         let parse_fourth =
             |fourth: &str| Policy::parse(&format!("{THREE_RULES}[[rules]]\n{fourth}")).unwrap_err();
