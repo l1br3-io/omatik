@@ -95,7 +95,13 @@ way. When a run fails, its last two events, the `error` and the
 `run.completed`, go to the store and then to every sink, each on its own:
 one that cannot take one of them stops none of the others. The store is
 handed them only when it already holds an event of the run, so a stored
-run always starts with `run.started`. A secret on the list is replaced by
+run always starts with `run.started`. The last two events of a failed
+run keep their numbers whether or not the store takes them, so the store
+and the sinks agree on the numbers of the two. A store that refuses the
+`error` and takes the `run.completed` leaves a gap in the stored
+numbers, and the gap shows that a line was lost. In the rest of a run an
+event the store refuses is not counted, and the `error` takes its
+number. A secret on the list is replaced by
 `***` before any sink sees an event, and before the model is given a
 tool's output. Everything that enters the conversation is masked too: a
 denial's reason, the model's own text, and the JSON of its calls'
