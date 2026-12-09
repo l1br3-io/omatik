@@ -1,6 +1,24 @@
 //! Talks to any OpenAI-compatible endpoint, cloud or local, and turns what
 //! it sends into the core's pieces: streamed text and tool calls.
 //!
+//! The settings are read first from the flag, then `OMATIK_*`, then
+//! `OPENAI_*`, then `omatik.toml`, then the default; an empty value is no
+//! value, and the next place is read. The key comes from the environment
+//! alone — `OMATIK_API_KEY`, then `OPENAI_API_KEY` — and it is never
+//! printed; put it there and never in the base url, which a connect error
+//! prints as it was set. The proxy variables of the shell have no effect:
+//! the client is built with no proxy.
+//!
+//! One turn is one streaming chat completion. It is retried at most three
+//! times, only for the status 429, a 5xx, or a failure to connect, and
+//! only before the first byte came, with waits of 1, 2, then 4 seconds.
+//! Its limits: 30 seconds to connect, 120 seconds without any byte, and a
+//! request whose sending stands still for as long as the read limit ends
+//! the attempt — a limit on standing still, not on the whole body. One
+//! turn holds at most 16 MiB of JSON. A cancel is answered at once
+//! wherever the turn waits, and no further attempt is made; a thread that
+//! sits in one read may stay until the read's own limit ends it.
+//!
 //! A turn watches the cancel flag while it waits, which needs tokio's
 //! time driver; the crate turns on tokio's `time` feature for that.
 #![warn(missing_docs)]
