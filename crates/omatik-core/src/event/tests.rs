@@ -1592,6 +1592,40 @@ fn the_events_page_names_all_thirteen_kinds() {
     }
 }
 
+/// The page lists every field of every kind, in the kind's own table row:
+/// removing one from the page fails this test.
+#[test]
+fn the_events_page_lists_every_field_of_every_kind() {
+    let page = include_str!("../../../../docs/events.md");
+    for (name, fields) in KINDS {
+        let row = page
+            .lines()
+            .find(|line| line.starts_with(&format!("| `{name}` |")))
+            .unwrap_or_else(|| panic!("the events page has no row for {name}"));
+        for field in *fields {
+            assert!(
+                row.contains(field),
+                "the events page's row for {name} has no field {field}"
+            );
+        }
+    }
+}
+
+/// The fenced block that shows the example run is the constant, byte for
+/// byte: the page cannot drift from what the code writes.
+#[test]
+fn the_events_page_shows_the_example_run_exactly() {
+    let page = include_str!("../../../../docs/events.md");
+    let block = page
+        .split("```")
+        .find(|segment| segment.contains("\"kind\":\"run.started\""))
+        .expect("the page shows the example run in a fenced block");
+    let block = block
+        .strip_prefix('\n')
+        .expect("the block starts after its fence");
+    assert_eq!(block, EXAMPLE_RUN);
+}
+
 #[test]
 fn a_reader_built_from_the_spec_alone_parses_the_example_run() {
     for (index, line) in EXAMPLE_RUN.lines().enumerate() {
