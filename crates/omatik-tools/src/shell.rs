@@ -176,6 +176,10 @@ async fn execute(
     // The `Command` holds the parent's copies of the write ends; they
     // must close now, or reading the pipe never sees its end.
     drop(shell);
+    // A dropped call takes the whole group with it, not only the leader.
+    let mut guard = GroupOnDrop {
+        pid: child.id().and_then(|pid| i32::try_from(pid).ok()),
+    };
 
     // The output is read on its own thread, never on the run: a call
     // that is dropped mid-command cannot hold the host's runtime, and
@@ -228,6 +232,9 @@ async fn execute(
             })?
         }
     };
+    // The child is reaped: a later drop of the guard must not signal a
+    // group whose number another process may hold by then.
+    guard.pid = None;
 
     // Take the output: normally the reader finished when the command
     // did; give it two seconds more, then take what is there.
@@ -291,6 +298,26 @@ fn kill_group(child: &mut tokio::process::Child) {
     }
 }
 
+/// Ends the child's process group when the call goes away without an
+/// answer. Tokio kills the leader on drop; a child that outlives its
+/// leader does not die with it, so the group is signalled too.
+struct GroupOnDrop {
+    /// The child's pid while the command runs. `None` once the child
+    /// is reaped, so a late drop never signals a reused pid.
+    pid: Option<i32>,
+}
+
+impl Drop for GroupOnDrop {
+    fn drop(&mut self) {
+        if let Some(pid) = self.pid {
+            // SAFETY: SIGKILL to the child's own group ends the command
+            // and everything it started; nothing is written through the
+            // signal.
+            let _ = unsafe { libc::kill(pid.wrapping_neg(), libc::SIGKILL) };
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -315,6 +342,30 @@ mod tests {
         std::fs::read_dir("/dev/fd")
             .expect("/dev/fd lists the open descriptors")
             .count()
+    }
+
+    /// The process id of a process whose command line carries `needle`,
+    /// or none. The list comes from `ps`, which ends at once.
+    fn pid_with_argument(needle: &str) -> Option<i32> {
+        let listed = std::process::Command::new("/bin/ps")
+            .arg("-axo")
+            .arg("pid=,command=")
+            .output()
+            .expect("ps lists the processes");
+        let text = String::from_utf8_lossy(&listed.stdout);
+        for row in text.lines() {
+            if !row.contains(needle) {
+                continue;
+            }
+            let pid = row
+                .split_whitespace()
+                .next()
+                .and_then(|word| word.parse::<i32>().ok());
+            if pid.is_some() {
+                return pid;
+            }
+        }
+        None
     }
 
     /// The answer ends with `exit status: 0` for a command that
@@ -515,6 +566,57 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         panic!("ten failed spawns left descriptors open");
+    }
+
+    /// A call that is dropped while its command runs takes the whole
+    /// process group with it, not only the shell that led it: the
+    /// command started a sleep, and after the drop no process with the
+    /// sleep's unique argument may exist.
+    #[test]
+    fn a_dropped_call_kills_the_whole_process_group() {
+        let dir = TestDir::new();
+        // The test's process id is in the sleep's argument, so the
+        // process is ours and no other test's.
+        let marker = format!("61.{}", std::process::id());
+        let command = format!("echo go; /bin/sleep {marker}; echo never");
+        // Drop the call 300 milliseconds in: the timeout ends (and so
+        // drops) the future while the command is still running.
+        let dropped = block_on(async {
+            tokio::time::timeout(
+                Duration::from_millis(300),
+                super::run(
+                    &as_map(serde_json::json!({ "command": command })),
+                    dir.path(),
+                    &[],
+                ),
+            )
+            .await
+        });
+        assert!(
+            dropped.is_err(),
+            "the call is dropped while the sleep still runs"
+        );
+        // Within five seconds nothing with the marker may exist.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut gone = false;
+        while std::time::Instant::now() < deadline {
+            if pid_with_argument(&marker).is_none() {
+                gone = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        // Whatever the answer, the test ends no process of its own: if
+        // something with the marker is still there, kill it by the pid
+        // the system named.
+        if let Some(pid) = pid_with_argument(&marker) {
+            // SAFETY: ending this test's own leftover sleep by its pid;
+            // SIGKILL writes nothing.
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+            }
+        }
+        assert!(gone, "the sleep died with the dropped call");
     }
 
     /// A `timeout` over 3,600 is an error.
