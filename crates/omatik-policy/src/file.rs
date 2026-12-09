@@ -165,6 +165,8 @@ impl Policy {
     /// The run's working directory, for the `path` patterns: a call's
     /// `path` argument is judged joined onto it, with `.` and `..`
     /// resolved. The default is `.`, the directory the run starts in.
+    /// The directory is used as given, so a `path` rule sees absolute
+    /// paths only when the host hands an absolute directory.
     pub fn with_working_directory(mut self, working_directory: impl Into<String>) -> Self {
         self.working_directory = working_directory.into();
         self
@@ -355,8 +357,8 @@ decision = \"ask\"
             |fourth: &str| Policy::parse(&format!("{THREE_RULES}[[rules]]\n{fourth}"));
         // A number where a `path` pattern belongs, on a tool that takes
         // a path. Under the old break this parsed as the empty pattern.
-        let error = parse_fourth("tool = \"read_file\"\npath = 3\ndecision = \"allow\"")
-            .unwrap_err();
+        let error =
+            parse_fourth("tool = \"read_file\"\npath = 3\ndecision = \"allow\"").unwrap_err();
         assert!(matches!(
             error,
             PolicyError::BadPattern { index: 4, ref key } if key == "path"
@@ -366,8 +368,8 @@ decision = \"ask\"
             "no `rule 4` or `path` in: {error}"
         );
         // The same for `command` on `shell`, whose command is text.
-        let error = parse_fourth("tool = \"shell\"\ncommand = 3\ndecision = \"allow\"")
-            .unwrap_err();
+        let error =
+            parse_fourth("tool = \"shell\"\ncommand = 3\ndecision = \"allow\"").unwrap_err();
         assert!(matches!(
             error,
             PolicyError::BadPattern { index: 4, ref key } if key == "command"
@@ -419,10 +421,15 @@ decision = \"ask\"
 
     #[test]
     fn text_that_is_not_toml_is_an_error() {
-        assert!(matches!(
-            Policy::parse("[[rules"),
-            Err(PolicyError::Toml(_))
-        ));
+        let error = Policy::parse("[[rules").unwrap_err();
+        assert!(matches!(error, PolicyError::Toml(_)));
+        // The page promises the line and the column, and the message
+        // has them, with the numbers.
+        let words = error.to_string();
+        assert!(
+            words.contains("line 1") && words.contains("column 8"),
+            "no line and column in: {words}"
+        );
     }
 
     #[test]
@@ -471,6 +478,12 @@ env = [\"GITHUB_TOKEN\", \"NOT_SET_TOKEN\"]
         assert!(
             error.to_string().contains("files"),
             "no `files` in: {error}"
+        );
+        // The key is named by its line and column: line 3, column 1.
+        let words = error.to_string();
+        assert!(
+            words.contains("line 3") && words.contains("column 1"),
+            "no line and column in: {words}"
         );
     }
 

@@ -33,15 +33,17 @@ decision = "allow"
   write `**`.
 - `path` narrows a rule for a tool that takes a path. The pattern is
   matched against the call's path joined onto the run's working
-  directory, with `.` and `..` resolved, as text. omatik starts a run
-  in an absolute directory (the one it was started in, or the one
-  `--cwd` names), so the text a rule sees is an absolute path. A rule
-  for the project's own files starts with `**/` (`**/src/**`,
-  `**/.env*`) or names the directory; a rule that starts with a plain
-  name, like `src/**` or `.env*`, matches nothing in a real run. A
-  symbolic link is not followed — the link's own path is judged — and
-  the match is case-sensitive, so on a disk that ignores case (a Mac by
-  default) a `deny` is sidestepped by a change of case.
+  directory, with `.` and `..` resolved, as text. The `omatik` command
+  will start each run in an absolute directory; a program that embeds
+  this crate hands the working directory itself, and a rule sees what
+  it hands. With an absolute directory the text a rule sees is an
+  absolute path, so a rule for the project's own files starts with
+  `**/` (`**/src/**`, `**/.env*`) or names the directory; a rule that
+  starts with a plain name, like `src/**` or `.env*`, matches nothing
+  while the directory is absolute. A symbolic link is not followed —
+  the link's own path is judged — and the match is case-sensitive, so
+  on a disk that ignores case (a Mac by default) a `deny` is
+  sidestepped by a change of case.
 - A rule with neither pattern matches every call of the tool.
 
 ## Patterns
@@ -63,6 +65,15 @@ holds `;`, `&`, `|`, a backtick, `$(`, `<`, `>`, or a line break never
 matches one, whatever the pattern says. So `allow "git *"` does not allow
 `git status; rm -rf /` — that call falls to a rule without a pattern, or
 to the default.
+
+A `command` rule judges the text the model wrote, not the command a
+shell would run from it: a flag reordered, quoted, escaped, or spelled
+long is different text, and the pattern sees the difference. Against
+rules that deny `rm -rf *` and allow `rm *`, `rm -rf build` is denied,
+and every one of these is allowed: `rm -fr build`, `rm '-rf' build`,
+`rm \-rf build`, `rm -r -f build`, `rm --recursive --force build`. A
+deny that means to stop the tool however it is spelled, not one
+spelling of it, is written without a pattern.
 
 ## The strictest rule wins
 
@@ -104,7 +115,12 @@ mistakes: a line that is not valid TOML; a `decision` that is none of
 the three words; a rule with no `decision`; a key a rule or the
 `[secrets]` table does not know; a rule with no `tool`; a `command`
 pattern on `read_file`, `write_file` or `edit_file`; and a `path` pattern
-on `shell` — each of those could never match, so each is a mistake. A
+on `shell` — each of those could never match, so each is a mistake. An
+empty pattern is accepted, and it matches almost nothing: an empty
+`command` pattern matches a call whose command is empty once the spaces
+around it are removed, an empty `tool` names only a tool whose name is
+empty, and an empty `path` pattern matches only a path that resolves to
+nothing, which an absolute working directory never produces. A
 line that is not valid TOML, and a key the `[secrets]` table does not
 know, are named by their line and column, not by a rule's number.
 
