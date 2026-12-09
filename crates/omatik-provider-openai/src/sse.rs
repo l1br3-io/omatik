@@ -45,7 +45,7 @@ impl SseParser {
             if *byte == b'\n' {
                 let line = std::mem::take(&mut self.line);
                 if is_data_line(&line) {
-                    self.data_lines += 1;
+                    self.data_lines = self.data_lines.saturating_add(1);
                 }
                 if let Some(payload) = payload_of(&line)? {
                     payloads.push(payload);
@@ -71,7 +71,7 @@ impl SseParser {
     pub fn finish(&mut self) -> Result<Vec<String>, ProviderError> {
         let line = std::mem::take(&mut self.line);
         if is_data_line(&line) {
-            self.data_lines += 1;
+            self.data_lines = self.data_lines.saturating_add(1);
         }
         match payload_of(&line)? {
             Some(payload) => Ok(vec![payload]),

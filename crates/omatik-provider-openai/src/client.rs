@@ -265,12 +265,10 @@ fn attempts(
                 });
             }
         }
-        if attempt_number < MAX_ATTEMPTS {
-            if wait(RETRY_WAITS[attempt_number - 1], sleeper, cancel) {
-                // The run was cancelled during the wait: the next attempt
-                // is not made.
-                return Err(ProviderError::Cancelled);
-            }
+        if attempt_number < MAX_ATTEMPTS && wait(RETRY_WAITS[attempt_number - 1], sleeper, cancel) {
+            // The run was cancelled during the wait: the next attempt is
+            // not made.
+            return Err(ProviderError::Cancelled);
         }
     }
     Err(outcome.expect("a retryable failure ended the attempts"))
