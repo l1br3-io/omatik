@@ -120,9 +120,13 @@ impl OpenAiProvider {
         // limit is per write, not a total for the body: a large
         // conversation on a slow link is not cut, but a write that makes
         // no progress for as long as the read limit ends the attempt.
+        // No proxy: ureq would read one from the environment by default
+        // (`Proxy::try_from_env`, src/proxy.rs), and a proxy setting is
+        // one this build asks for before it uses.
         let agent = ureq::Agent::new_with_config(
             ureq::Agent::config_builder()
                 .http_status_as_error(false)
+                .proxy(None)
                 .timeout_connect(Some(connect_limit))
                 .timeout_per_read(Some(read_limit))
                 .timeout_per_write(Some(read_limit))
@@ -1161,6 +1165,53 @@ mod tests {
             message.contains("could not be sent"),
             "names the sending: {message}"
         );
+    }
+
+    /// The helper the proxy test runs again in a child process, with a
+    /// proxy variable set for that child alone. The turn must reach the
+    /// fake server anyway.
+    #[tokio::test]
+    async fn helper_the_turn_reaches_the_server() {
+        let server = FakeModelServer::start(Duration::from_secs(5)).expect("the server starts");
+        server.script(a_plain_stream());
+        let provider = a_provider(&server, None);
+
+        let mut turn = provider
+            .turn(&[a_user_message()], &[], Cancel::new())
+            .await
+            .expect("the turn starts");
+        assert!(!all_pieces(&mut turn).await.is_empty(), "the turn streams");
+    }
+
+    /// The client reads no proxy variable. With one set, the request must
+    /// still reach the local server. The variable is set for a child
+    /// process of the test binary alone, never for this test's own
+    /// process; on a client that reads it, the child's turn fails.
+    #[test]
+    fn a_proxy_variable_is_not_read() {
+        // An address nothing answers at, for the child's proxy to point
+        // at.
+        let dead = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("it binds");
+        let dead_address = dead.local_addr().expect("the address is known");
+        drop(dead);
+        let dead_proxy = format!("http://{dead_address}");
+
+        let exe = std::env::current_exe().expect("the test binary is known");
+        for variable in ["HTTP_PROXY", "ALL_PROXY"] {
+            let outcome = std::process::Command::new(&exe)
+                .args([
+                    "--exact",
+                    "client::tests::helper_the_turn_reaches_the_server",
+                ])
+                .env(variable, &dead_proxy)
+                .output()
+                .expect("the child runs");
+            assert!(
+                outcome.status.success(),
+                "with {variable} set, the child's turn failed:\n{}",
+                String::from_utf8_lossy(&outcome.stdout)
+            );
+        }
     }
 
     /// A turn cancelled before it starts makes no request, and no retry.
