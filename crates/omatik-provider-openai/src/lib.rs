@@ -3,6 +3,7 @@
 #![warn(missing_docs)]
 
 pub mod settings;
+pub mod wire;
 
 pub mod prelude {
     //! The items a user of this crate almost always names.

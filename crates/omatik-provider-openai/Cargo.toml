@@ -7,3 +7,9 @@ license.workspace = true
 
 [dependencies]
 thiserror.workspace = true
+
+[dependencies.omatik-core]
+path = "../omatik-core"
+
+[dependencies.serde_json]
+workspace = true
