@@ -317,11 +317,13 @@ impl Policy for FakePolicy {
     }
 }
 
-/// An asker that answers from a script, or fails.
+/// An asker that answers from a script, or fails. A clone shares the
+/// state, so a test can read what it was asked after it was handed over.
+#[derive(Debug, Clone)]
 pub struct FakeAsk {
-    answers: Mutex<VecDeque<Answer>>,
+    answers: Arc<Mutex<VecDeque<Answer>>>,
     fail: Option<String>,
-    asked: Mutex<Vec<AskQuestion>>,
+    asked: Arc<Mutex<Vec<AskQuestion>>>,
 }
 
 impl FakeAsk {
@@ -338,18 +340,18 @@ impl FakeAsk {
     /// An asker that answers in this order; the last answer repeats.
     pub fn answers(answers: Vec<Answer>) -> Self {
         Self {
-            answers: Mutex::new(answers.into_iter().collect()),
+            answers: Arc::new(Mutex::new(answers.into_iter().collect())),
             fail: None,
-            asked: Mutex::new(Vec::new()),
+            asked: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
     /// An asker that fails with this text: the run treats that as a deny.
     pub fn failing(message: impl Into<String>) -> Self {
         Self {
-            answers: Mutex::new(VecDeque::new()),
+            answers: Arc::new(Mutex::new(VecDeque::new())),
             fail: Some(message.into()),
-            asked: Mutex::new(Vec::new()),
+            asked: Arc::new(Mutex::new(Vec::new())),
         }
     }
 

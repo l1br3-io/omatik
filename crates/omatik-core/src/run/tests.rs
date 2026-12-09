@@ -2,13 +2,13 @@
 //! named `case_<number>_<name>`, as the chunk numbers them.
 
 use crate::adapter::{
-    CallRequest, Cancel, Decision, EventSink, Instructions, Policy, ToolSpec, TurnItem,
+    CallRequest, Cancel, Decision, EventSink, Instructions, Policy, ToolOutcome, ToolSpec, TurnItem,
 };
 use crate::conversation::{Message, Part, Role as MessageRole};
 use crate::event::AllowedBy;
-use crate::event::{Kind, Role as PromptRole, RunStatus};
+use crate::event::{Kind, Role as PromptRole, Rule, RunStatus};
 use crate::fakes::{
-    FakeClock, FakeInstructions, FakePolicy, FakeStore, FakeTools, Journal, RecordingSink,
+    FakeAsk, FakeClock, FakeInstructions, FakePolicy, FakeStore, FakeTools, Journal, RecordingSink,
     ScriptedProvider, ScriptedTurn, block_on,
 };
 use crate::run::{Adapters, RunId, RunInput, run};
@@ -68,6 +68,7 @@ fn a_tool_call(call: &str, tool: &str, command: &str) -> TurnItem {
 
 /// A run request with the given turns, tools and policy: the plain-answer
 /// setup passes no tools and no policy.
+#[allow(clippy::too_many_arguments)]
 fn request_with(
     turns: Vec<ScriptedTurn>,
     store: &FakeStore,
@@ -75,6 +76,7 @@ fn request_with(
     system_text: Option<&str>,
     tools: FakeTools,
     policy: Option<Box<dyn Policy>>,
+    ask: Option<Box<dyn crate::adapter::Ask>>,
 ) -> RunInput {
     RunInput {
         adapters: Adapters {
@@ -83,7 +85,7 @@ fn request_with(
             store: Box::new(store.clone()),
             sinks,
             policy,
-            ask: None,
+            ask,
             hooks: None,
             instructions: system_text
                 .map(|text| Box::new(FakeInstructions::text(text)) as Box<dyn Instructions>),
@@ -113,6 +115,7 @@ fn plain_request(
         sinks,
         system_text,
         FakeTools::new(vec![]),
+        None,
         None,
     )
 }
@@ -229,7 +232,7 @@ fn a_run_with_no_instructions_emits_no_system_prompt() {
 #[test]
 fn case_2_tool_call_allowed_by_a_rule() {
     let store = FakeStore::new();
-    let tools = FakeTools::new(vec![shell_spec()]).with_outcome(crate::adapter::ToolOutcome {
+    let tools = FakeTools::new(vec![shell_spec()]).with_outcome(ToolOutcome {
         output: "test result: ok. 5 passed".to_owned(),
         error: None,
         duration_ms: 2190,
@@ -269,6 +272,7 @@ fn case_2_tool_call_allowed_by_a_rule() {
         None,
         tools.clone(),
         Some(Box::new(policy)),
+        None,
     );
     let output = block_on(run(request));
 
@@ -320,6 +324,7 @@ fn case_6_two_calls_in_one_turn_in_order() {
         None,
         tools.clone(),
         Some(Box::new(policy)),
+        None,
     );
     block_on(run(request));
 
@@ -352,6 +357,7 @@ fn case_18_a_tool_problem_is_reported_and_the_run_goes_on() {
         Vec::new(),
         None,
         tools,
+        None,
         None,
     );
     let output = block_on(run(request));
@@ -393,6 +399,7 @@ fn a_read_only_tool_with_no_rule_runs_with_allowed_by_default() {
         Vec::new(),
         None,
         tools,
+        None,
         None,
     );
     let output = block_on(run(request));
@@ -483,6 +490,7 @@ fn a_policy_allow_with_the_origin_ask_runs_with_no_question() {
         None,
         tools,
         Some(Box::new(policy)),
+        None,
     );
     let output = block_on(run(request));
 
@@ -499,4 +507,159 @@ fn a_policy_allow_with_the_origin_ask_runs_with_no_question() {
     });
     assert_eq!(allowed, Some(AllowedBy::Ask));
     assert_eq!(output.totals.calls, 1);
+}
+
+/// A scripted call turn, then a plain answer, for the ask cases.
+fn ask_setup(store: &FakeStore, ask: Option<Box<dyn crate::adapter::Ask>>) -> RunInput {
+    request_with(
+        vec![
+            ScriptedTurn::Items(vec![
+                a_tool_call("call_1", "shell", "cargo test"),
+                TurnItem::Usage {
+                    input: 812,
+                    output: 10,
+                    total: 822,
+                    cost_micros: None,
+                },
+            ]),
+            ScriptedTurn::Items(vec![
+                TurnItem::Text {
+                    text: "Done.".to_owned(),
+                },
+                TurnItem::Usage {
+                    input: 492,
+                    output: 8,
+                    total: 500,
+                    cost_micros: None,
+                },
+            ]),
+        ],
+        store,
+        Vec::new(),
+        None,
+        FakeTools::new(vec![shell_spec()]).with_outcome(ToolOutcome {
+            output: "test result: ok. 5 passed".to_owned(),
+            error: None,
+            duration_ms: 2190,
+            truncated: false,
+        }),
+        Some(Box::new(FakePolicy::new().with_rule(
+            "shell",
+            Decision::Ask {
+                rule: Rule::Number(3),
+            },
+        ))),
+        ask,
+    )
+}
+
+/// Case 3, asked and allowed: the events equal the golden file, and the
+/// asker was handed the question with its rule.
+#[test]
+fn case_3_asked_and_allowed() {
+    let store = FakeStore::new();
+    let asker = FakeAsk::allowing();
+    let asker_handle = asker.clone();
+    let request = ask_setup(&store, Some(Box::new(asker)));
+    block_on(run(request));
+
+    assert_events_match(&store, include_str!("golden/asked-allowed.jsonl"));
+    let asked = asker_handle.asked();
+    assert_eq!(asked.len(), 1);
+    let question = asked.first().expect("one question");
+    assert_eq!(question.request.call, "call_1");
+    assert_eq!(question.rule, Rule::Number(3));
+}
+
+/// Case 4, asked and denied: the run goes on, and the next turn's
+/// conversation holds the denial where the result of the call would be.
+#[test]
+fn case_4_asked_and_denied_the_run_goes_on() {
+    let store = FakeStore::new();
+    let request = ask_setup(&store, Some(Box::new(FakeAsk::denying())));
+    let output = block_on(run(request));
+
+    assert_events_match(&store, include_str!("golden/asked-denied.jsonl"));
+    assert_eq!(output.totals.denied, 1);
+    assert_eq!(output.totals.calls, 0);
+    let denial = output.conversation.get(2).expect("the tool message");
+    assert_eq!(
+        denial,
+        &Message {
+            role: MessageRole::Tool,
+            parts: vec![Part::ToolResult {
+                call: "call_1".to_owned(),
+                output: "the person denied the call".to_owned(),
+                error: None,
+            }],
+        },
+        "the denial stands where the result of the call would be"
+    );
+}
+
+/// Case 5, no `Ask` adapter: an ask is a deny, and the run goes on.
+#[test]
+fn case_5_no_ask_adapter_so_denied() {
+    let store = FakeStore::new();
+    let request = request_with(
+        vec![
+            ScriptedTurn::Items(vec![
+                a_tool_call("call_1", "shell", "ls"),
+                TurnItem::Usage {
+                    input: 700,
+                    output: 9,
+                    total: 709,
+                    cost_micros: None,
+                },
+            ]),
+            ScriptedTurn::Items(vec![
+                TurnItem::Text {
+                    text: "Fine.".to_owned(),
+                },
+                TurnItem::Usage {
+                    input: 480,
+                    output: 7,
+                    total: 487,
+                    cost_micros: None,
+                },
+            ]),
+        ],
+        &store,
+        Vec::new(),
+        None,
+        FakeTools::new(vec![shell_spec()]),
+        None,
+        None,
+    );
+    let output = block_on(run(request));
+
+    assert_events_match(&store, include_str!("golden/no-ask.jsonl"));
+    assert_eq!(output.totals.denied, 1);
+}
+
+/// An `Ask` that fails gives the same events as no `Ask` at all.
+#[test]
+fn an_ask_that_fails_gives_the_same_events_as_no_ask() {
+    let with_asker = FakeStore::new();
+    let failing = ask_setup(
+        &with_asker,
+        Some(Box::new(FakeAsk::failing("the terminal is closed"))),
+    );
+    block_on(run(failing));
+
+    let without_asker = FakeStore::new();
+    let absent = ask_setup(&without_asker, None);
+    block_on(run(absent));
+
+    let asked_lines: Vec<String> = with_asker
+        .events()
+        .iter()
+        .map(|event| event.to_line().expect("a stored event writes back"))
+        .collect();
+    let absent_lines: Vec<String> = without_asker
+        .events()
+        .iter()
+        .map(|event| event.to_line().expect("a stored event writes back"))
+        .collect();
+    assert_eq!(asked_lines, absent_lines);
 }

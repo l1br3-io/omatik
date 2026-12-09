@@ -1,0 +1,12 @@
+{"v":1,"run":"3f9c1b7d2e5a4c6f8a0b1c2d3e4f5a6b","seq":1,"at":1765300000000,"kind":"run.started","cwd":"/home/me/app","model":"qwen3:8b","resumed":null}
+{"v":1,"run":"3f9c1b7d2e5a4c6f8a0b1c2d3e4f5a6b","seq":2,"at":1765300000000,"kind":"prompt","role":"user","text":"Fix the failing test"}
+{"v":1,"run":"3f9c1b7d2e5a4c6f8a0b1c2d3e4f5a6b","seq":3,"at":1765300000000,"kind":"message.completed","text":""}
+{"v":1,"run":"3f9c1b7d2e5a4c6f8a0b1c2d3e4f5a6b","seq":4,"at":1765300000000,"kind":"tool.call","call":"call_1","tool":"shell","arguments":{"command":"cargo test"}}
+{"v":1,"run":"3f9c1b7d2e5a4c6f8a0b1c2d3e4f5a6b","seq":5,"at":1765300000000,"kind":"permission.asked","call":"call_1","tool":"shell","arguments":{"command":"cargo test"},"rule":3}
+{"v":1,"run":"3f9c1b7d2e5a4c6f8a0b1c2d3e4f5a6b","seq":6,"at":1765300000000,"kind":"permission.answered","call":"call_1","answer":"deny"}
+{"v":1,"run":"3f9c1b7d2e5a4c6f8a0b1c2d3e4f5a6b","seq":7,"at":1765300000000,"kind":"tool.denied","call":"call_1","tool":"shell","by":"ask","reason":"the person denied the call"}
+{"v":1,"run":"3f9c1b7d2e5a4c6f8a0b1c2d3e4f5a6b","seq":8,"at":1765300000000,"kind":"usage","input":812,"output":10,"total":822,"cost_micros":null}
+{"v":1,"run":"3f9c1b7d2e5a4c6f8a0b1c2d3e4f5a6b","seq":9,"at":1765300000000,"kind":"message.delta","text":"Done."}
+{"v":1,"run":"3f9c1b7d2e5a4c6f8a0b1c2d3e4f5a6b","seq":10,"at":1765300000000,"kind":"message.completed","text":"Done."}
+{"v":1,"run":"3f9c1b7d2e5a4c6f8a0b1c2d3e4f5a6b","seq":11,"at":1765300000000,"kind":"usage","input":492,"output":8,"total":500,"cost_micros":null}
+{"v":1,"run":"3f9c1b7d2e5a4c6f8a0b1c2d3e4f5a6b","seq":12,"at":1765300000000,"kind":"run.completed","status":"completed","reason":null,"turns":2,"calls":0,"denied":1,"input":1304,"output":18,"cost_micros":null}

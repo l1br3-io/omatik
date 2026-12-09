@@ -6,14 +6,14 @@
 //! through an adapter. One function per step of the spec's order.
 
 use crate::adapter::{
-    AdapterError, Ask, CallRequest, Cancel, Clock, Context, Decision, EventSink, Hooks,
-    Instructions, Policy, Provider, Store, ToolOutcome, ToolSpec, Tools, TurnItem,
+    AdapterError, Ask, AskQuestion, CallRequest, Cancel, Clock, Context, Decision, EventSink,
+    Hooks, Instructions, Policy, Provider, Store, ToolOutcome, ToolSpec, Tools, TurnItem,
 };
 use crate::conversation::{Message, Part, Role};
 use crate::event::{
-    AllowedBy, DeniedBy, ErrorEvent, Event, Kind, MessageCompleted, MessageDelta, Prompt,
-    Role as PromptRole, Rule, RunCompleted, RunStarted, RunStatus, ToolCall, ToolDenied,
-    ToolResult, Usage,
+    AllowedBy, Answer, DeniedBy, ErrorEvent, Event, Kind, MessageCompleted, MessageDelta,
+    PermissionAnswered, PermissionAsked, Prompt, Role as PromptRole, Rule, RunCompleted,
+    RunStarted, RunStatus, ToolCall, ToolDenied, ToolResult, Usage,
 };
 
 /// The id of a run: 16 bytes written as 32 hex characters.
@@ -390,40 +390,94 @@ impl Run {
         let decision = decision.unwrap_or_else(|| built_in_default(read_only));
         match decision {
             Decision::Allow { allowed_by } => {
-                // The hooks are asked at before_tool (they arrive with the
-                // hooks task). The tool runs, inside its time limit.
-                let outcome = self.adapters.tools.run(&request, self.cancel.clone()).await;
-                self.totals.calls += 1;
-                self.emit(Kind::ToolResult(ToolResult {
-                    call: request.call.clone(),
-                    tool: request.tool.clone(),
-                    output: outcome.output.clone(),
-                    error: outcome.error.clone(),
-                    duration_ms: outcome.duration_ms,
-                    truncated: outcome.truncated,
-                    allowed_by,
-                }))
-                .await?;
+                let outcome = self.run_allowed(&request, allowed_by).await?;
                 Ok((request, outcome))
             }
-            Decision::Ask { .. } => {
-                // An ask is a deny when nobody can answer (P14): this run
-                // has no asker yet. The asker's own flow arrives with the
-                // ask task.
-                let outcome = self
-                    .deny(
-                        &request,
-                        DeniedBy::Ask,
-                        "nobody is there to answer".to_owned(),
-                    )
-                    .await?;
-                Ok((request, outcome))
+            Decision::Ask { rule } => {
+                // An ask emits `permission.asked`, hands the question to
+                // `Ask`, and emits `permission.answered`. With no asker,
+                // or when the asker itself fails, an ask is a deny (P14):
+                // the question is recorded, the answer never comes, and
+                // the call does not run.
+                self.emit(Kind::PermissionAsked(PermissionAsked {
+                    call: request.call.clone(),
+                    tool: request.tool.clone(),
+                    arguments: request.arguments.clone(),
+                    rule,
+                }))
+                .await?;
+                let question = AskQuestion {
+                    request: request.clone(),
+                    rule,
+                };
+                let answer = match &self.adapters.ask {
+                    Some(asker) => asker.ask(&question).await.ok(),
+                    None => None,
+                };
+                match answer {
+                    Some(answer) => {
+                        self.emit(Kind::PermissionAnswered(PermissionAnswered {
+                            call: request.call.clone(),
+                            answer,
+                        }))
+                        .await?;
+                        match answer {
+                            Answer::Allow => {
+                                let outcome = self.run_allowed(&request, AllowedBy::Ask).await?;
+                                Ok((request, outcome))
+                            }
+                            Answer::Deny => {
+                                let outcome = self
+                                    .deny(
+                                        &request,
+                                        DeniedBy::Ask,
+                                        "the person denied the call".to_owned(),
+                                    )
+                                    .await?;
+                                Ok((request, outcome))
+                            }
+                        }
+                    }
+                    None => {
+                        let outcome = self
+                            .deny(
+                                &request,
+                                DeniedBy::Ask,
+                                "nobody is there to answer".to_owned(),
+                            )
+                            .await?;
+                        Ok((request, outcome))
+                    }
+                }
             }
             Decision::Deny { reason } => {
                 let outcome = self.deny(&request, DeniedBy::Policy, reason).await?;
                 Ok((request, outcome))
             }
         }
+    }
+
+    /// The call was allowed: the hooks are asked at before_tool (they
+    /// arrive with the hooks task), the tool runs inside its time limit,
+    /// and `tool.result` says what came of it.
+    async fn run_allowed(
+        &mut self,
+        request: &CallRequest,
+        allowed_by: AllowedBy,
+    ) -> Result<ToolOutcome, AdapterError> {
+        let outcome = self.adapters.tools.run(request, self.cancel.clone()).await;
+        self.totals.calls += 1;
+        self.emit(Kind::ToolResult(ToolResult {
+            call: request.call.clone(),
+            tool: request.tool.clone(),
+            output: outcome.output.clone(),
+            error: outcome.error.clone(),
+            duration_ms: outcome.duration_ms,
+            truncated: outcome.truncated,
+            allowed_by,
+        }))
+        .await?;
+        Ok(outcome)
     }
 
     /// The call was not run: `tool.denied`, and the model gets a result
