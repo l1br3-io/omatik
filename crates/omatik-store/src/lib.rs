@@ -67,8 +67,11 @@ pub enum StoreError {
         #[from]
         source: omatik_core::event::EventError,
     },
-    /// The text is not a run id: 32 lower-case hex characters.
-    #[error("not a run id: {run}")]
+    /// The text is not a run id: 32 lower-case hex characters. What the
+    /// error shows of the text is cut to 240 characters and has its
+    /// control characters written as their escapes, the way the events
+    /// module shows text that came from a line.
+    #[error("not a run id: {}", sanitized(&run))]
     BadRunId {
         /// The text that is not a run id.
         run: String,
@@ -123,6 +126,62 @@ pub mod prelude {
     pub use crate::paths::default_dir;
     pub use crate::read::{RunSummary, SummaryStatus};
     pub use crate::{SessionStore, StoreError};
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::StoreError;
+
+    /// A bad run id comes from a caller, and what an error shows of it
+    /// must not carry a terminal escape or 640 bytes of it: the text is
+    /// cut and its control characters are written as their escapes, the
+    /// way the events module shows text that came from a line.
+    #[test]
+    fn a_bad_run_id_is_cut_and_its_control_characters_are_escaped() {
+        let run = format!("{}\u{1b}[31m", "x".repeat(640));
+        let error = StoreError::BadRunId { run };
+        let shown = error.to_string();
+        assert!(
+            !shown.contains('\u{1b}'),
+            "the text holds a raw escape: {shown:?}"
+        );
+        assert!(shown.starts_with("not a run id: "));
+        assert!(shown.ends_with("..."), "the text was not cut: {shown:?}");
+        assert!(
+            shown.chars().count() <= 240 + "not a run id: ".chars().count(),
+            "the text is longer than the cut allows: {shown:?}"
+        );
+    }
+}
+
+/// The longest text an error shows of caller-supplied text, the `...` it
+/// ends with when cut included.
+const ERROR_TEXT_LIMIT: usize = 240;
+
+/// The characters an error keeps before the `...` it ends with when cut.
+const ERROR_TEXT_KEPT: usize = 237;
+
+/// The text an error shows of text a caller handed in: its control
+/// characters written as their escape, nothing else changed, and the
+/// whole cut to [`ERROR_TEXT_LIMIT`] characters with a `...` at the end
+/// when it was cut. The same shape the events module gives text that
+/// came from a line; a copy, because `omatik-core` does not export it.
+fn sanitized(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for character in text.chars() {
+        if character.is_control() {
+            escaped.extend(character.escape_debug());
+        } else {
+            escaped.push(character);
+        }
+    }
+    if escaped.chars().count() <= ERROR_TEXT_LIMIT {
+        escaped
+    } else {
+        let mut cut: String = escaped.chars().take(ERROR_TEXT_KEPT).collect();
+        cut.push_str("...");
+        cut
+    }
 }
 
 /// The store fills the core's `Store` slot: events are appended to the
