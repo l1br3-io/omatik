@@ -311,7 +311,13 @@ async fn execute(
     };
     let status = match status {
         Ok(status) => status,
-        Err(error) => return Err(error),
+        // The wait itself failed: whether the child was reaped by now
+        // is not known, so the guard is disarmed before the error goes
+        // out, and no group is signalled on the way back.
+        Err(error) => {
+            guard.pid = None;
+            return Err(error);
+        }
     };
     // The child is reaped: a later drop of the guard must not signal a
     // group whose number another process may hold by then. When the
@@ -415,12 +421,15 @@ async fn reaped(
 }
 
 /// Kills the child's whole process group: the command and everything
-/// it started.
+/// it started. A pid that does not fit the signal call names no group
+/// here, exactly as the drop of the guard names none.
 fn kill_group(child: &mut tokio::process::Child) {
-    if let Some(pid) = child.id() {
+    if let Some(pid) = child.id()
+        && let Ok(pid) = i32::try_from(pid)
+    {
         // The child leads a process group of its own, so the group's
         // number is the child's pid; a negative pid names the group.
-        let group = i32::try_from(pid).unwrap_or(i32::MAX).wrapping_neg();
+        let group = pid.wrapping_neg();
         // SAFETY: sending SIGKILL to the child's process group ends
         // processes; nothing is written through the signal, and the
         // descriptor table is untouched.
