@@ -20,7 +20,10 @@ no value, and the next place is read.
 
 The key is an exception: it has no flag and no place in `omatik.toml`,
 because the agent can read that file. It comes from the environment alone,
-and it is never printed — not in an error, not in an event.
+and it is never printed — not in an error, not in an event. Put it in
+`OMATIK_API_KEY` or `OPENAI_API_KEY`, and never in the base url: a failure
+to connect prints the base url as it was set, so a secret in it would be
+printed.
 
 ## The two sets of names
 
