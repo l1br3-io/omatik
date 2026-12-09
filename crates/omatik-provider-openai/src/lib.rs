@@ -5,8 +5,8 @@
 //! `OPENAI_*`, then `omatik.toml`, then the default; an empty value is no
 //! value, and the next place is read. The key comes from the environment
 //! alone — `OMATIK_API_KEY`, then `OPENAI_API_KEY` — and it is never
-//! printed; put it there and never in the base url, which a connect error
-//! prints as it was set. The proxy variables of the shell have no effect:
+//! printed; put it there and never in the base url, on which a connect
+//! error builds the address it prints. The proxy variables of the shell have no effect:
 //! the client is built with no proxy.
 //!
 //! One turn is one streaming chat completion. It makes at most three
