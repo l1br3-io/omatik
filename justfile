@@ -25,3 +25,12 @@ selftest:
 # No .rs file under crates/ is over 3,000 lines (AGENTS.md).
 size-check:
     @scripts/check_file_size.sh
+
+# rustfmt on what the path names: a .rs file, or every .rs under a
+# directory. With no path: cargo fmt --all.
+fmt path='':
+    @scripts/fmt.sh "{{path}}"
+
+# Every file formatted?
+fmt-check:
+    @cargo fmt --check --all
