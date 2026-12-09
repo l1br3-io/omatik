@@ -49,14 +49,14 @@ impl Cancel {
 
     /// Sets the flag.
     pub fn cancel(&self) {
-        // A plain flag: nothing else rides on the order of this store
-        // beside it.
-        self.0.store(true, Ordering::Relaxed);
+        // The default order: a host may set the flag and then release some
+        // other latch, and the run must see the two in that order.
+        self.0.store(true, Ordering::SeqCst);
     }
 
     /// Whether the flag is set.
     pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::Relaxed)
+        self.0.load(Ordering::SeqCst)
     }
 }
 

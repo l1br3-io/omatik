@@ -155,6 +155,16 @@ struct TurnUsage {
     cost_micros: Option<u64>,
 }
 
+/// What came of one turn of the model.
+enum TurnOutcome {
+    /// The turn had calls, and the run goes around again.
+    Another,
+    /// The turn was whole with no calls: the run is over.
+    Done,
+    /// A cancel was seen during the turn: the run ends stopped.
+    Stopped,
+}
+
 /// One run: its fixed parts, the conversation it builds, and its totals.
 struct Run {
     adapters: Adapters,
@@ -162,7 +172,6 @@ struct Run {
     run_id: RunId,
     cwd: String,
     model: String,
-    #[expect(dead_code, reason = "the limit check arrives with the limit task")]
     turn_limit: u32,
     clock: Box<dyn Clock>,
     cancel: Cancel,
@@ -201,12 +210,43 @@ pub async fn run(input: RunInput) -> RunOutput {
 }
 
 impl Run {
-    /// The steps of the order, for the turns this run takes.
+    /// The steps of the order, for the turns this run takes. The cancel
+    /// and the turn limit are looked at before each turn.
     async fn execute(&mut self) -> Result<(), AdapterError> {
         self.start().await?;
         self.ready().await?;
-        while self.next_turn().await? {}
-        self.finish().await
+        loop {
+            if self.cancel.is_cancelled() {
+                return self
+                    .end(RunStatus::Stopped, Some("the run was cancelled".to_owned()))
+                    .await;
+            }
+            if self.totals.turns >= u64::from(self.turn_limit) {
+                return self
+                    .end(
+                        RunStatus::Limit,
+                        Some("the run reached its turn limit".to_owned()),
+                    )
+                    .await;
+            }
+            match self.next_turn().await? {
+                TurnOutcome::Another => {}
+                TurnOutcome::Done => {
+                    // A cancel seen by the end of the run ends it stopped.
+                    if self.cancel.is_cancelled() {
+                        return self
+                            .end(RunStatus::Stopped, Some("the run was cancelled".to_owned()))
+                            .await;
+                    }
+                    return self.end(RunStatus::Completed, None).await;
+                }
+                TurnOutcome::Stopped => {
+                    return self
+                        .end(RunStatus::Stopped, Some("the run was cancelled".to_owned()))
+                        .await;
+                }
+            }
+        }
     }
 
     /// Step 1: start. `run.started`, the system text as a prompt when
@@ -260,9 +300,8 @@ impl Run {
     }
 
     /// Steps 3 to 7: hand the conversation to the context, ask the model,
-    /// take the turn apart, and run what it asked for. True when the run
-    /// goes around again for the next turn.
-    async fn next_turn(&mut self) -> Result<bool, AdapterError> {
+    /// take the turn apart, and run what it asked for.
+    async fn next_turn(&mut self) -> Result<TurnOutcome, AdapterError> {
         // Step 3: what the context hands back is what the model gets; the
         // stored conversation is unchanged.
         let asked = match &self.adapters.context {
@@ -322,11 +361,16 @@ impl Run {
             }))
             .await?;
         }
+        // A cancel seen while the model was answering ends the run before
+        // the turn is taken apart.
+        if self.cancel.is_cancelled() {
+            return Ok(TurnOutcome::Stopped);
+        }
 
         // Step 6, then step 7, when the model asked for calls; step 5,
         // when it did not.
         let mut results = Vec::new();
-        let mut another = false;
+        let had_calls = !calls.is_empty();
         if calls.is_empty() {
             self.emit_usage(usage).await?;
             let mut parts = Vec::new();
@@ -338,9 +382,18 @@ impl Run {
                 parts,
             });
         } else {
-            another = true;
             for request in calls {
-                results.push(self.one_call(request).await?);
+                // A cancel is looked at before each call: nothing of this
+                // tool follows in the events.
+                if self.cancel.is_cancelled() {
+                    return Ok(TurnOutcome::Stopped);
+                }
+                match self.one_call(request).await? {
+                    Some(recorded) => results.push(recorded),
+                    // The cancel was seen while the permission was being
+                    // decided: nothing of this tool follows.
+                    None => return Ok(TurnOutcome::Stopped),
+                }
             }
             self.emit_usage(usage).await?;
             // Step 7: add the turn to the conversation: the model's text,
@@ -372,7 +425,11 @@ impl Run {
             }
         }
         self.totals.turns += 1;
-        Ok(another)
+        Ok(if had_calls {
+            TurnOutcome::Another
+        } else {
+            TurnOutcome::Done
+        })
     }
 
     /// Step 6, for one call, one at a time: the permission check, the
@@ -381,7 +438,7 @@ impl Run {
     async fn one_call(
         &mut self,
         request: CallRequest,
-    ) -> Result<(CallRequest, ToolOutcome), AdapterError> {
+    ) -> Result<Option<(CallRequest, ToolOutcome)>, AdapterError> {
         // Permission check. The policy says allow, ask or deny; with no
         // policy, or when no rule matched, the built-in default applies.
         let read_only = self.adapters.tools.read_only(&request.tool);
@@ -390,10 +447,15 @@ impl Run {
             None => None,
         };
         let decision = decision.unwrap_or_else(|| built_in_default(read_only));
+        // The cancel may have been set while the permission was being
+        // decided: the call does not run, and nothing of it follows.
+        if self.cancel.is_cancelled() {
+            return Ok(None);
+        }
         match decision {
             Decision::Allow { allowed_by } => {
                 let outcome = self.checked_run(&request, allowed_by).await?;
-                Ok((request, outcome))
+                Ok(Some((request, outcome)))
             }
             Decision::Ask { rule } => {
                 // An ask emits `permission.asked`, hands the question to
@@ -426,7 +488,7 @@ impl Run {
                         match answer {
                             Answer::Allow => {
                                 let outcome = self.checked_run(&request, AllowedBy::Ask).await?;
-                                Ok((request, outcome))
+                                Ok(Some((request, outcome)))
                             }
                             Answer::Deny => {
                                 let outcome = self
@@ -436,7 +498,7 @@ impl Run {
                                         "the person denied the call".to_owned(),
                                     )
                                     .await?;
-                                Ok((request, outcome))
+                                Ok(Some((request, outcome)))
                             }
                         }
                     }
@@ -448,13 +510,13 @@ impl Run {
                                 "nobody is there to answer".to_owned(),
                             )
                             .await?;
-                        Ok((request, outcome))
+                        Ok(Some((request, outcome)))
                     }
                 }
             }
             Decision::Deny { reason } => {
                 let outcome = self.deny(&request, DeniedBy::Policy, reason).await?;
-                Ok((request, outcome))
+                Ok(Some((request, outcome)))
             }
         }
     }
@@ -571,15 +633,15 @@ impl Run {
         Ok(())
     }
 
-    /// Step 8: the run ran to its end. The hooks are asked at
+    /// Step 8: the run is over, whatever ended it. The hooks are asked at
     /// run_finished before the last event.
-    async fn finish(&mut self) -> Result<(), AdapterError> {
+    async fn end(&mut self, status: RunStatus, reason: Option<String>) -> Result<(), AdapterError> {
         self.hooks(Moment::RunFinished, None).await?;
-        self.status = RunStatus::Completed;
+        self.status = status;
         let totals = self.totals.clone();
         self.emit(Kind::RunCompleted(RunCompleted {
-            status: RunStatus::Completed,
-            reason: None,
+            status,
+            reason,
             turns: totals.turns,
             calls: totals.calls,
             denied: totals.denied,

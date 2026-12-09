@@ -12,6 +12,9 @@ use crate::fakes::{
     RecordingSink, ScriptedProvider, ScriptedTurn, block_on,
 };
 use crate::run::{Adapters, RunId, RunInput, run};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::Poll;
 
 /// The run id every case uses, the example run's own.
 const RUN_ID: &str = "3f9c1b7d2e5a4c6f8a0b1c2d3e4f5a6b";
@@ -835,4 +838,179 @@ fn hooks_at_the_four_moments() {
     block_on(run(request));
 
     assert_events_match(&store, include_str!("golden/hooks-four-moments.jsonl"));
+}
+
+/// A policy that holds its decision until the test lets it go, so the test
+/// can set the cancel flag while the permission is being decided.
+struct HeldPolicy {
+    go: Arc<AtomicBool>,
+}
+
+impl Policy for HeldPolicy {
+    fn decide(
+        &self,
+        _request: &CallRequest,
+        _read_only: bool,
+    ) -> crate::adapter::BoxFut<'static, Option<Decision>> {
+        let go = Arc::clone(&self.go);
+        Box::pin(std::future::poll_fn(move |_| {
+            if go.load(Ordering::SeqCst) {
+                Poll::Ready(Some(Decision::Allow {
+                    allowed_by: AllowedBy::Rule,
+                }))
+            } else {
+                Poll::Pending
+            }
+        }))
+    }
+}
+
+/// Case 7, the turn limit: with the limit at two turns, the run stops
+/// after the second turn with `limit`, and `run.completed` is last.
+#[test]
+fn case_7_the_turn_limit() {
+    let store = FakeStore::new();
+    let mut request = request_with(
+        vec![
+            ScriptedTurn::Items(vec![
+                a_tool_call("call_1", "shell", "ls"),
+                TurnItem::Usage {
+                    input: 600,
+                    output: 8,
+                    total: 608,
+                    cost_micros: None,
+                },
+            ]),
+            ScriptedTurn::Items(vec![
+                a_tool_call("call_2", "shell", "cargo test"),
+                TurnItem::Usage {
+                    input: 640,
+                    output: 9,
+                    total: 649,
+                    cost_micros: None,
+                },
+            ]),
+        ],
+        &store,
+        Vec::new(),
+        None,
+        FakeTools::new(vec![shell_spec()]),
+        Some(Box::new(FakePolicy::new().with_rule(
+            "shell",
+            Decision::Allow {
+                allowed_by: AllowedBy::Rule,
+            },
+        ))),
+        None,
+    );
+    request.turn_limit = 2;
+    let output = block_on(run(request));
+
+    assert_events_match(&store, include_str!("golden/limit.jsonl"));
+    assert_eq!(output.status, RunStatus::Limit);
+    assert_eq!(output.totals.turns, 2);
+}
+
+/// Case 12, a cancel set before the first turn: the run stops after the
+/// start, with `run.completed` last.
+#[test]
+fn case_12_cancelled_before_the_first_turn() {
+    let store = FakeStore::new();
+    let request = plain_request(plain_turn(), &store, Vec::new(), None);
+    request.cancel.cancel();
+    let output = block_on(run(request));
+
+    assert_events_match(&store, include_str!("golden/stopped.jsonl"));
+    assert_eq!(output.status, RunStatus::Stopped);
+}
+
+/// A cancel that comes after `tool.call` leaves nothing from that tool in
+/// the events: the permission was being decided when the flag was set, and
+/// the call does not run.
+#[test]
+fn a_cancel_after_the_tool_call_leaves_nothing_from_that_tool() {
+    let store = FakeStore::new();
+    let go = Arc::new(AtomicBool::new(false));
+    let cancel = Cancel::new();
+    let mut request = request_with(
+        vec![ScriptedTurn::Items(vec![
+            a_tool_call("call_1", "shell", "ls"),
+            TurnItem::Usage {
+                input: 600,
+                output: 8,
+                total: 608,
+                cost_micros: None,
+            },
+        ])],
+        &store,
+        Vec::new(),
+        None,
+        FakeTools::new(vec![shell_spec()]),
+        Some(Box::new(HeldPolicy {
+            go: Arc::clone(&go),
+        })),
+        None,
+    );
+    request.cancel = cancel.clone();
+    let finished = std::thread::spawn(move || block_on(run(request)));
+    // The run is now waiting in the permission: the flag is set, and only
+    // then is the decision let through.
+    cancel.cancel();
+    go.store(true, Ordering::SeqCst);
+    let output = finished.join().expect("the run finished");
+
+    for event in store.events() {
+        assert!(
+            !matches!(
+                event.kind(),
+                Kind::ToolResult(_) | Kind::PermissionAsked(_) | Kind::HookRan(_)
+            ),
+            "nothing of the tool follows: {}",
+            event.to_line().expect("a stored event writes back")
+        );
+    }
+    let events = store.events();
+    let last = events.last().expect("the run wrote events");
+    match last.kind() {
+        Kind::RunCompleted(completed) => assert_eq!(completed.status, RunStatus::Stopped),
+        other => panic!("the last event is {other:?}"),
+    }
+    assert_eq!(output.status, RunStatus::Stopped);
+}
+
+/// The cancel handle can be set while the run waits in the provider: the
+/// fake turn waits until the flag is set, and the run ends stopped.
+#[test]
+fn the_cancel_handle_can_be_set_while_the_run_waits() {
+    let store = FakeStore::new();
+    let cancel = Cancel::new();
+    let mut request = plain_request(
+        ScriptedTurn::UntilCancelled(vec![
+            TurnItem::Text {
+                text: "woke.".to_owned(),
+            },
+            TurnItem::Usage {
+                input: 10,
+                output: 2,
+                total: 12,
+                cost_micros: None,
+            },
+        ]),
+        &store,
+        Vec::new(),
+        None,
+    );
+    request.cancel = cancel.clone();
+    let finished = std::thread::spawn(move || block_on(run(request)));
+    // The run is waiting in the provider: the flag is set from anywhere.
+    cancel.cancel();
+    let output = finished.join().expect("the run finished");
+
+    assert_eq!(output.status, RunStatus::Stopped);
+    let events = store.events();
+    let last = events.last().expect("the run wrote events");
+    match last.kind() {
+        Kind::RunCompleted(completed) => assert_eq!(completed.status, RunStatus::Stopped),
+        other => panic!("the last event is {other:?}"),
+    }
 }
