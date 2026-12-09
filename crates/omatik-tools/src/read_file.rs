@@ -313,6 +313,29 @@ impl LinePicker {
         self.offset.saturating_sub(1)
     }
 
+    /// The first shown line alone is over the byte cap: its first
+    /// bytes are what fits, the rest of the line is never held, and
+    /// the count alone goes on from here. The cut head ends inside the
+    /// line, whole characters only.
+    fn cut_over_cap(&mut self, number: u64, line: &str) {
+        let piece = format!("{number}: {line}");
+        let mut end = 0usize;
+        for (at, character) in piece.char_indices() {
+            let next = at.saturating_add(character.len_utf8());
+            if next > BYTE_CAP {
+                break;
+            }
+            end = next;
+        }
+        if let Some(head) = piece.get(..end) {
+            self.output.push_str(head);
+        }
+        self.shown = 1;
+        self.cut_line = Some(number);
+        self.carry.clear();
+        self.mode = Mode::Count;
+    }
+
     /// Shows one whole line, or stops showing if the cap or the limit
     /// says the answer is full. One line alone over the cap is cut:
     /// its first bytes are what fits.
@@ -322,21 +345,7 @@ impl LinePicker {
             .saturating_add(line.len())
             .saturating_add(1);
         if self.shown == 0 && piece_len > BYTE_CAP {
-            let piece = format!("{number}: {line}\n");
-            let mut end = 0usize;
-            for (at, character) in piece.char_indices() {
-                let next = at.saturating_add(character.len_utf8());
-                if next > BYTE_CAP {
-                    break;
-                }
-                end = next;
-            }
-            if let Some(head) = piece.get(..end) {
-                self.output.push_str(head);
-            }
-            self.shown = 1;
-            self.cut_line = Some(number);
-            self.mode = Mode::Count;
+            self.cut_over_cap(number, line);
         } else if self.shown > 0 && self.output.len().saturating_add(piece_len) > BYTE_CAP {
             self.mode = Mode::Count;
         } else {
@@ -364,22 +373,8 @@ impl LinePicker {
         if self.shown == 0 && piece_len > BYTE_CAP {
             // The first shown line is over the cap: cut it here, so
             // the rest of the line is never held.
-            let piece = format!("{number}: {}", self.carry);
-            let mut end = 0usize;
-            for (at, character) in piece.char_indices() {
-                let next = at.saturating_add(character.len_utf8());
-                if next > BYTE_CAP {
-                    break;
-                }
-                end = next;
-            }
-            if let Some(head) = piece.get(..end) {
-                self.output.push_str(head);
-            }
-            self.shown = 1;
-            self.cut_line = Some(number);
-            self.carry.clear();
-            self.mode = Mode::Count;
+            let carry = std::mem::take(&mut self.carry);
+            self.cut_over_cap(number, &carry);
         } else if self.shown > 0 && self.output.len().saturating_add(piece_len) > BYTE_CAP {
             self.carry.clear();
             self.mode = Mode::Count;
