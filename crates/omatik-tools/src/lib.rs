@@ -388,6 +388,56 @@ mod tests {
         assert!(!builtin.read_only("nope"));
     }
 
+    /// Every schema is valid JSON and names exactly the arguments its
+    /// tool reads; the required arguments are the ones without a
+    /// default. One test for the four.
+    #[test]
+    fn every_schema_names_exactly_the_arguments_its_tool_reads() {
+        let expected: &[(&str, &[&str], &[&str])] = &[
+            ("read_file", &["limit", "offset", "path"], &["path"]),
+            ("write_file", &["content", "path"], &["content", "path"]),
+            (
+                "edit_file",
+                &["new_string", "old_string", "path", "replace_all"],
+                &["new_string", "old_string", "path"],
+            ),
+            ("shell", &["command", "cwd", "timeout"], &["command"]),
+        ];
+        let builtin = Builtin::new("/tmp");
+        let ready = wait(builtin.ready());
+        assert_eq!(ready.tools.len(), expected.len());
+        for (spec, (name, properties, required)) in ready.tools.iter().zip(expected) {
+            assert_eq!(spec.name, *name, "the tools are listed in order");
+            let object = spec.schema.as_object().expect("the schema is an object");
+            assert_eq!(object.get("type").and_then(Value::as_str), Some("object"));
+            let given_properties = object
+                .get("properties")
+                .and_then(Value::as_object)
+                .expect("the schema names its properties");
+            let mut property_names: Vec<&str> =
+                given_properties.keys().map(String::as_str).collect();
+            property_names.sort_unstable();
+            assert_eq!(
+                property_names, *properties,
+                "the schema of {name} names exactly its arguments"
+            );
+            let mut given_required: Vec<Option<&str>> = object
+                .get("required")
+                .and_then(Value::as_array)
+                .expect("the schema names its required arguments")
+                .iter()
+                .map(Value::as_str)
+                .collect();
+            given_required.sort_unstable();
+            let wanted_required: Vec<Option<&str>> =
+                required.iter().map(|name| Some(*name)).collect();
+            assert_eq!(
+                given_required, wanted_required,
+                "the schema of {name} requires exactly the arguments without a default"
+            );
+        }
+    }
+
     /// An unknown tool name is an error, and the error names it.
     #[test]
     fn an_unknown_tool_name_is_an_error() {
