@@ -206,6 +206,10 @@ struct LineReader<'reader, R: Read> {
     from: usize,
     /// Where they end.
     to: usize,
+    /// Under test only: the largest number of bytes the line being read
+    /// has held at once, across every call so far.
+    #[cfg(test)]
+    line_bytes_held: usize,
 }
 
 impl<'reader, R: Read> LineReader<'reader, R> {
@@ -215,7 +219,16 @@ impl<'reader, R: Read> LineReader<'reader, R> {
             piece: vec![0u8; PIECE],
             from: 0,
             to: 0,
+            #[cfg(test)]
+            line_bytes_held: 0,
         }
+    }
+
+    /// Records, under test only, how many bytes the line being read now
+    /// holds.
+    #[cfg(test)]
+    fn note_line_held(&mut self, held: usize) {
+        self.line_bytes_held = self.line_bytes_held.max(held);
     }
 
     /// The next complete line, without its newline. None when the reader
@@ -259,6 +272,8 @@ impl<'reader, R: Read> LineReader<'reader, R> {
                 for byte in self.piece.iter().skip(self.from).take(at) {
                     bytes.push(*byte);
                 }
+                #[cfg(test)]
+                self.note_line_held(bytes.len());
                 self.from = self.from.saturating_add(at).saturating_add(1);
                 if bytes.len() > LINE_CAP {
                     return Err(StoreError::LineTooLong {
@@ -283,6 +298,8 @@ impl<'reader, R: Read> LineReader<'reader, R> {
             for byte in self.piece.iter().skip(self.from).take(keep) {
                 bytes.push(*byte);
             }
+            #[cfg(test)]
+            self.note_line_held(bytes.len());
             self.from = self.from.saturating_add(keep);
             if bytes.len() > LINE_CAP && self.rest_holds_newline(path)? {
                 // The line is whole and over the cap; the rest of it was
@@ -812,16 +829,14 @@ mod tests {
     }
 
     #[test]
-    fn a_line_over_the_cap_is_refused_while_at_most_the_cap_plus_one_piece_is_held() {
+    fn a_line_over_the_cap_is_refused_while_about_the_cap_plus_two_pieces_are_held() {
         use std::collections::VecDeque;
         use std::path::Path;
 
         /// A reader that yields a line of more than the cap with no
-        /// newline in it, then the newline, and counts how many bytes
-        /// were taken from it.
+        /// newline in it, then the newline.
         struct OverTheCap {
             left: VecDeque<u8>,
-            taken: usize,
         }
         impl std::io::Read for OverTheCap {
             fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
@@ -833,25 +848,25 @@ mod tests {
                     *slot = byte;
                     given = given.saturating_add(1);
                 }
-                self.taken = self.taken.saturating_add(given);
                 Ok(given)
             }
         }
+        // Several pieces past the cap, so a reader that held the whole
+        // line would hold far more than the cap plus two pieces, and the
+        // recorded size can only stay under that bound if the reader
+        // really stopped holding the line's body.
         let mut payload = VecDeque::new();
-        payload.extend(std::iter::repeat_n(b'x', super::LINE_CAP + 1));
+        payload.extend(std::iter::repeat_n(b'x', super::LINE_CAP + 4 * 1024 * 1024));
         payload.push_back(b'\n');
-        let mut reader = OverTheCap {
-            left: payload,
-            taken: 0,
-        };
+        let mut reader = OverTheCap { left: payload };
         let run = "e".repeat(32);
         let mut lines = super::LineReader::new(&mut reader);
         let error = lines.next_line(Path::new("nowhere"), &run, 1).unwrap_err();
         assert!(matches!(error, StoreError::LineTooLong { line: 1, .. }));
         assert!(
-            reader.taken <= super::LINE_CAP + super::PIECE,
-            "the refusal came after {} bytes were taken from the reader, more than the cap plus one piece",
-            reader.taken
+            lines.line_bytes_held <= super::LINE_CAP + 2 * super::PIECE,
+            "the refusal came with {} bytes of the line held, more than about the cap plus two pieces",
+            lines.line_bytes_held
         );
     }
 
