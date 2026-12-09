@@ -425,26 +425,68 @@ const RUN_COMPLETED_FIELDS: &[&str] = &[
 ];
 
 /// Everything that can go wrong while reading or writing an event line.
+///
+/// The text an error shows holds no control character and is at most 240
+/// characters: the value a reading error repeats comes from the line, and
+/// a program that prints the text should not be fed fake log lines or
+/// terminal escapes.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum EventError {
     /// The line is not valid JSON.
-    #[error("event line is not valid JSON: {0}")]
     Json(#[from] serde_json::Error),
     /// The line is not one JSON object.
-    #[error("event line is not one JSON object")]
     NotAnObject,
     /// The line has no kind a reader can name.
-    #[error("event line has no kind")]
     NoKind,
     /// A common field a known kind must have is missing or not the right shape.
-    #[error("event line of kind `{kind}` has no usable `{field}`")]
     MissingField {
         /// The kind the line names.
         kind: String,
         /// The common field that is missing or unusable.
         field: &'static str,
     },
+}
+
+/// The longest text an error shows, the `...` it ends with when cut included.
+const ERROR_TEXT_LIMIT: usize = 240;
+
+/// The characters an error keeps before the `...` it ends with when cut.
+const ERROR_TEXT_KEPT: usize = 237;
+
+/// The text an error shows: its control characters written as their escape,
+/// nothing else changed, and the whole cut to [`ERROR_TEXT_LIMIT`]
+/// characters with a `...` at the end when it was cut.
+fn sanitized(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for character in text.chars() {
+        if character.is_control() {
+            escaped.extend(character.escape_debug());
+        } else {
+            escaped.push(character);
+        }
+    }
+    if escaped.chars().count() <= ERROR_TEXT_LIMIT {
+        escaped
+    } else {
+        let mut cut: String = escaped.chars().take(ERROR_TEXT_KEPT).collect();
+        cut.push_str("...");
+        cut
+    }
+}
+
+impl std::fmt::Display for EventError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let text = match self {
+            Self::Json(e) => format!("event line is not valid JSON: {e}"),
+            Self::NotAnObject => "event line is not one JSON object".to_owned(),
+            Self::NoKind => "event line has no kind".to_owned(),
+            Self::MissingField { kind, field } => {
+                format!("event line of kind `{kind}` has no usable `{field}`")
+            }
+        };
+        write!(f, "{}", sanitized(&text))
+    }
 }
 
 /// The error for a common field a known kind must have and does not have.

@@ -512,6 +512,60 @@ fn a_rule_number_of_zero_is_a_reading_error() {
     }
 }
 
+/// The text an error shows holds no control character: a role with a
+/// newline and an escape byte in it cannot feed fake log lines or terminal
+/// escapes to a program that prints the error.
+#[test]
+fn an_error_text_holds_no_control_character() {
+    let run = run_id();
+    let line = format!(
+        "{{\"v\":1,\"run\":\"{run}\",\"seq\":2,\"at\":5,\"kind\":\"prompt\",\"role\":\"x\\n\\u001b[31m\",\"text\":\"hi\"}}"
+    );
+    let message = Event::read(&line).unwrap_err().to_string();
+    assert!(!message.contains('\n'), "{message:?}");
+    assert!(!message.contains('\u{1b}'), "{message:?}");
+    assert!(message.contains("\\n"), "{message:?}");
+    assert!(message.contains("\\u{1b}"), "{message:?}");
+}
+
+/// A value an error repeats does not set the text's length: 50,000
+/// characters come back as at most 240, ending with the `...` of a cut.
+#[test]
+fn a_long_value_in_an_error_is_cut_at_the_limit() {
+    let run = run_id();
+    let role = "a".repeat(50_000);
+    let line = format!(
+        "{{\"v\":1,\"run\":\"{run}\",\"seq\":2,\"at\":5,\"kind\":\"prompt\",\"role\":\"{role}\",\"text\":\"hi\"}}"
+    );
+    let message = Event::read(&line).unwrap_err().to_string();
+    assert!(
+        message.chars().count() <= 240,
+        "{}",
+        message.chars().count()
+    );
+    assert!(message.ends_with("..."));
+}
+
+/// Text with nothing to escape keeps serde's own quoting and the module's
+/// own wording, letter for letter.
+#[test]
+fn an_error_with_nothing_to_escape_is_unchanged() {
+    let run = run_id();
+    let no_seq = format!(
+        "{{\"v\":1,\"run\":\"{run}\",\"at\":5,\"kind\":\"prompt\",\"role\":\"user\",\"text\":\"hi\"}}"
+    );
+    assert_eq!(
+        Event::read(&no_seq).unwrap_err().to_string(),
+        "event line of kind `prompt` has no usable `seq`"
+    );
+
+    let arguments_line = format!(
+        "{{\"v\":1,\"run\":\"{run}\",\"seq\":4,\"at\":5,\"kind\":\"tool.call\",\"call\":\"call_1\",\"tool\":\"shell\",\"arguments\":\"x\"}}"
+    );
+    let message = Event::read(&arguments_line).unwrap_err().to_string();
+    assert!(message.contains("string \"x\""), "{message:?}");
+}
+
 #[test]
 fn a_word_outside_the_three_of_by_is_a_reading_error() {
     let run = run_id();
