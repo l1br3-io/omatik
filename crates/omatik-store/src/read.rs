@@ -7,7 +7,7 @@
 #![warn(clippy::indexing_slicing, clippy::arithmetic_side_effects)]
 
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use omatik_core::event::{Event, Kind, RunStatus};
@@ -20,6 +20,11 @@ use crate::{SessionStore, StoreError};
 /// length of a line, and a file can hold one of any size, so a reader
 /// refuses a longer one instead of trying to hold it.
 const LINE_CAP: usize = 16 * 1024 * 1024;
+
+/// How many bytes a line is read in, one piece at a time, so a line of
+/// any size never has to be held whole: at the moment a line over the
+/// cap is refused, no more than the cap plus one piece is held.
+const PIECE: usize = 64 * 1024;
 
 /// How many bytes the last-line reader looks at one go, from the end of
 /// the file backwards, so a long run's body is never read.
@@ -167,35 +172,143 @@ fn first_complete_line(
             path: path.to_owned(),
             source,
         })?;
-    let mut reader = BufReader::new(&mut *file);
-    let mut bytes = Vec::new();
-    let read = reader
-        .read_until(b'\n', &mut bytes)
-        .map_err(|source| StoreError::Io {
-            path: path.to_owned(),
-            source,
-        })?;
-    if read == 0 {
-        return Ok(None);
+    let mut reader = LineReader::new(file);
+    reader.next_line(path, run, 1)
+}
+
+/// A line reader: it reads from its reader in pieces of [`PIECE`] and
+/// hands out one complete line at a time. The bytes of a piece that no
+/// line has used yet are kept between calls, so nothing read is lost.
+struct LineReader<'reader, R: Read> {
+    reader: &'reader mut R,
+    piece: Vec<u8>,
+    /// Where the bytes no line has used yet start in the piece.
+    from: usize,
+    /// Where they end.
+    to: usize,
+}
+
+impl<'reader, R: Read> LineReader<'reader, R> {
+    fn new(reader: &'reader mut R) -> Self {
+        Self {
+            reader,
+            piece: vec![0u8; PIECE],
+            from: 0,
+            to: 0,
+        }
     }
-    if bytes.last() != Some(&b'\n') {
-        // Only a fragment: the file holds no complete line.
-        return Ok(None);
+
+    /// The next complete line, without its newline. None when the reader
+    /// ends before a newline: the bytes after the final newline are half
+    /// a line, left by a crash, and are dropped whatever their length. A
+    /// complete line longer than [`LINE_CAP`] is refused as line
+    /// `number`, and the refusal is made while at most the cap plus one
+    /// piece is held.
+    fn next_line(
+        &mut self,
+        path: &Path,
+        run: &str,
+        number: u64,
+    ) -> Result<Option<String>, StoreError> {
+        let mut bytes: Vec<u8> = Vec::new();
+        loop {
+            if self.from == self.to {
+                self.from = 0;
+                let read = self
+                    .reader
+                    .read(&mut self.piece)
+                    .map_err(|source| StoreError::Io {
+                        path: path.to_owned(),
+                        source,
+                    })?;
+                if read == 0 {
+                    // The reader ends with no newline: everything gathered
+                    // here is half a line and is dropped.
+                    return Ok(None);
+                }
+                self.to = read;
+            }
+            let newline = self
+                .piece
+                .iter()
+                .skip(self.from)
+                .take(self.to.saturating_sub(self.from))
+                .position(|byte| *byte == b'\n');
+            if let Some(at) = newline {
+                // The line is whole: everything before the newline.
+                for byte in self.piece.iter().skip(self.from).take(at) {
+                    bytes.push(*byte);
+                }
+                self.from = self.from.saturating_add(at).saturating_add(1);
+                if bytes.len() > LINE_CAP {
+                    return Err(StoreError::LineTooLong {
+                        run: run.to_owned(),
+                        line: number,
+                    });
+                }
+                return String::from_utf8(bytes)
+                    .map(Some)
+                    .map_err(|_| StoreError::BadLine {
+                        run: run.to_owned(),
+                        line: number,
+                        reason: "the line is not UTF-8".to_owned(),
+                    });
+            }
+            // No newline in the piece. Hold at most the cap plus one
+            // byte: past that the line is certainly over the cap,
+            // whatever follows.
+            let span = self.to.saturating_sub(self.from);
+            let room = (LINE_CAP + 1).saturating_sub(bytes.len());
+            let keep = span.min(room);
+            for byte in self.piece.iter().skip(self.from).take(keep) {
+                bytes.push(*byte);
+            }
+            self.from = self.from.saturating_add(keep);
+            if bytes.len() > LINE_CAP && self.rest_holds_newline(path)? {
+                // The line is whole and over the cap; the rest of it was
+                // scanned, never held.
+                return Err(StoreError::LineTooLong {
+                    run: run.to_owned(),
+                    line: number,
+                });
+            }
+        }
     }
-    bytes.pop();
-    if bytes.len() > LINE_CAP {
-        return Err(StoreError::LineTooLong {
-            run: run.to_owned(),
-            line: 1,
-        });
+
+    /// Scans for a newline the piece's bytes no line has used yet, then
+    /// every later piece, holding nothing: past the cap the line's body
+    /// is not wanted, only whether a newline ever comes. True when a
+    /// newline is found; false when the reader ends first, and the bytes
+    /// are half a line to be dropped.
+    fn rest_holds_newline(&mut self, path: &Path) -> Result<bool, StoreError> {
+        if self
+            .piece
+            .iter()
+            .skip(self.from)
+            .take(self.to.saturating_sub(self.from))
+            .any(|byte| *byte == b'\n')
+        {
+            return Ok(true);
+        }
+        self.from = self.to;
+        loop {
+            let read = self
+                .reader
+                .read(&mut self.piece)
+                .map_err(|source| StoreError::Io {
+                    path: path.to_owned(),
+                    source,
+                })?;
+            if read == 0 {
+                return Ok(false);
+            }
+            if self.piece.iter().take(read).any(|byte| *byte == b'\n') {
+                return Ok(true);
+            }
+            self.from = read;
+            self.to = read;
+        }
     }
-    String::from_utf8(bytes)
-        .map(Some)
-        .map_err(|_| StoreError::BadLine {
-            run: run.to_owned(),
-            line: 1,
-            reason: "the line is not UTF-8".to_owned(),
-        })
 }
 
 /// The file's last complete line: the bytes between its last two
@@ -313,30 +426,33 @@ fn last_complete_line(
     })
 }
 
-/// The file's complete lines, counted: one per newline. The bytes after
-/// the final newline are half a line and are not counted.
+/// The file's complete lines, counted: one per newline, in pieces of
+/// [`PIECE`] that hold nothing of any line. The bytes after the final
+/// newline are half a line and are not counted.
 fn count_lines(file: &mut File, path: &Path) -> Result<u64, StoreError> {
     file.seek(SeekFrom::Start(0))
         .map_err(|source| StoreError::Io {
             path: path.to_owned(),
             source,
         })?;
-    let mut reader = BufReader::new(&mut *file);
+    let mut piece = vec![0u8; PIECE];
     let mut count: u64 = 0;
     loop {
-        let mut bytes = Vec::new();
-        let read = reader
-            .read_until(b'\n', &mut bytes)
-            .map_err(|source| StoreError::Io {
-                path: path.to_owned(),
-                source,
-            })?;
+        let read = file.read(&mut piece).map_err(|source| StoreError::Io {
+            path: path.to_owned(),
+            source,
+        })?;
         if read == 0 {
             return Ok(count);
         }
-        if bytes.last() == Some(&b'\n') {
-            count = count.saturating_add(1);
-        }
+        let newlines = piece
+            .iter()
+            .take(read)
+            .filter(|byte| **byte == b'\n')
+            .count();
+        count = count.saturating_add(
+            u64::try_from(newlines).expect("a piece holds fewer newlines than a u64 counts"),
+        );
     }
 }
 
@@ -371,44 +487,18 @@ impl SessionStore {
     /// When the run has no file, or a line cannot be read from it.
     pub(crate) fn read_lines(&self, run: &str) -> Result<Vec<String>, StoreError> {
         let path = session_path(&self.root, run)?;
-        let file = File::open(&path).map_err(|source| StoreError::Io {
+        let mut file = File::open(&path).map_err(|source| StoreError::Io {
             path: path.clone(),
             source,
         })?;
-        let mut reader = BufReader::new(file);
         let mut lines = Vec::new();
         let mut number: u64 = 0;
-        loop {
-            let mut bytes = Vec::new();
-            let read = reader
-                .read_until(b'\n', &mut bytes)
-                .map_err(|source| StoreError::Io {
-                    path: path.clone(),
-                    source,
-                })?;
-            if read == 0 {
-                return Ok(lines);
-            }
-            if bytes.last() != Some(&b'\n') {
-                // The bytes after the final newline are half a line, left
-                // by a crash: dropped without a word.
-                return Ok(lines);
-            }
-            bytes.pop();
+        let mut reader = LineReader::new(&mut file);
+        while let Some(line) = reader.next_line(&path, run, number.saturating_add(1))? {
             number = number.saturating_add(1);
-            if bytes.len() > LINE_CAP {
-                return Err(StoreError::LineTooLong {
-                    run: run.to_owned(),
-                    line: number,
-                });
-            }
-            let text = String::from_utf8(bytes).map_err(|_| StoreError::BadLine {
-                run: run.to_owned(),
-                line: number,
-                reason: "the line is not UTF-8".to_owned(),
-            })?;
-            lines.push(text);
+            lines.push(line);
         }
+        Ok(lines)
     }
 }
 
@@ -682,6 +772,93 @@ mod tests {
         let error = store.read(&run).unwrap_err();
         assert!(matches!(error, StoreError::LineTooLong { line: 2, .. }));
         assert!(error.to_string().contains("line 2"));
+    }
+
+    #[test]
+    fn a_line_over_the_cap_is_refused_while_at_most_the_cap_plus_one_piece_is_held() {
+        use std::collections::VecDeque;
+        use std::path::Path;
+
+        /// A reader that yields a line of more than the cap with no
+        /// newline in it, then the newline, and counts how many bytes
+        /// were taken from it.
+        struct OverTheCap {
+            left: VecDeque<u8>,
+            taken: usize,
+        }
+        impl std::io::Read for OverTheCap {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let mut given: usize = 0;
+                for slot in buf.iter_mut() {
+                    let Some(byte) = self.left.pop_front() else {
+                        break;
+                    };
+                    *slot = byte;
+                    given = given.saturating_add(1);
+                }
+                self.taken = self.taken.saturating_add(given);
+                Ok(given)
+            }
+        }
+        let mut payload = VecDeque::new();
+        payload.extend(std::iter::repeat_n(b'x', super::LINE_CAP + 1));
+        payload.push_back(b'\n');
+        let mut reader = OverTheCap {
+            left: payload,
+            taken: 0,
+        };
+        let run = "e".repeat(32);
+        let mut lines = super::LineReader::new(&mut reader);
+        let error = lines.next_line(Path::new("nowhere"), &run, 1).unwrap_err();
+        assert!(matches!(error, StoreError::LineTooLong { line: 1, .. }));
+        assert!(
+            reader.taken <= super::LINE_CAP + super::PIECE,
+            "the refusal came after {} bytes were taken from the reader, more than the cap plus one piece",
+            reader.taken
+        );
+    }
+
+    #[test]
+    fn a_half_line_longer_than_the_cap_at_the_end_is_dropped_without_a_word() {
+        let dir = TestDir::new();
+        let store = SessionStore::open(dir.path()).unwrap();
+        let events = example_events();
+        let run = events.first().unwrap().run().to_owned();
+        store.append(events.first().unwrap()).unwrap();
+        let mut file = fs::OpenOptions::new()
+            .append(true)
+            .open(session_file(&dir, &run))
+            .unwrap();
+        // More than the cap, with no newline: half a line, dropped
+        // whatever its length.
+        file.write_all("x".repeat(16 * 1024 * 1024 + 1).as_bytes())
+            .unwrap();
+        assert_eq!(store.read(&run).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_first_line_longer_than_the_cap_is_refused_when_a_listing_summarizes_it() {
+        let dir = TestDir::new();
+        let store = SessionStore::open(dir.path()).unwrap();
+        let run = "f".repeat(32);
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(session_file(&dir, &run))
+            .unwrap();
+        file.write_all("x".repeat(16 * 1024 * 1024 + 1).as_bytes())
+            .unwrap();
+        file.write_all(b"\n").unwrap();
+        file.write_all(
+            started(&run, 10, "/home/me/app")
+                .to_line()
+                .unwrap()
+                .as_bytes(),
+        )
+        .unwrap();
+        file.write_all(b"\n").unwrap();
+        let error = store.list().unwrap_err();
+        assert!(matches!(error, StoreError::LineTooLong { line: 1, .. }));
     }
 
     #[test]
