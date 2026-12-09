@@ -104,6 +104,25 @@ fn replace_text(
             name: "old_string",
         });
     }
+    // A path that exists and is not a regular file, links followed, is
+    // refused before anything is opened: a fifo would be read and wait
+    // for a writer forever, and a device would be read.
+    if let Ok(metadata) = std::fs::metadata(full) {
+        if metadata.is_dir() {
+            return Err(ToolError::File {
+                tool: NAME,
+                path: shown_path.to_owned(),
+                cause: "it is a directory, not a file".to_owned(),
+            });
+        }
+        if !metadata.is_file() {
+            return Err(ToolError::File {
+                tool: NAME,
+                path: shown_path.to_owned(),
+                cause: "it is not a regular file".to_owned(),
+            });
+        }
+    }
     let bytes = std::fs::read(full).map_err(|cause| ToolError::File {
         tool: NAME,
         path: shown_path.to_owned(),
@@ -158,6 +177,7 @@ fn replace_text(
 mod tests {
     use super::*;
     use crate::testdir::{TestDir, block_on};
+    use std::time::Duration;
 
     fn as_map(arguments: serde_json::Value) -> serde_json::Map<String, Value> {
         arguments
@@ -284,6 +304,45 @@ mod tests {
             std::fs::read_to_string(dir.file("notes.txt")).expect("the file exists"),
             "alpha\n"
         );
+    }
+
+    /// A path that exists and is not a regular file is refused without
+    /// being opened: reading a fifo with no writer would wait forever,
+    /// so the edit runs on its own thread with a time limit.
+    #[test]
+    fn a_path_that_is_not_a_regular_file_is_refused() {
+        let dir = TestDir::new();
+        make_fifo(&dir.file("pipe.fifo"));
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let answer = edit(
+                &dir,
+                serde_json::json!({
+                    "path": "pipe.fifo",
+                    "old_string": "a",
+                    "new_string": "b"
+                }),
+            );
+            let _ = sender.send(answer);
+        });
+        let answer = receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the fifo is answered at once, not waited on");
+        let error = answer.expect_err("a fifo is not edited");
+        let shown = error.to_string();
+        assert!(shown.contains("edit_file"), "{shown}");
+        assert!(shown.contains("not a regular file"), "{shown}");
+        assert!(shown.contains("pipe.fifo"), "the path is named: {shown}");
+    }
+
+    /// Makes a first-in-first-out file at the path.
+    fn make_fifo(path: &Path) {
+        let named = std::ffi::CString::new(path.to_string_lossy().as_bytes())
+            .expect("the test path has no NUL byte");
+        // SAFETY: makes the fifo node at the test's own path; nothing
+        // is read or written through the call.
+        let made = unsafe { libc::mkfifo(named.as_ptr(), 0o600) };
+        assert_eq!(made, 0, "the fifo is made");
     }
 
     /// The schema names exactly `path`, `old_string`, `new_string` and
