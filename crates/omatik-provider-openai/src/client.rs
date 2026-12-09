@@ -115,13 +115,17 @@ impl OpenAiProvider {
     ) -> Self {
         // Error statuses come back as responses: this crate reads their
         // bodies itself and decides what to say about them. The limits
-        // are ureq's `timeout_connect` and `timeout_per_read`
-        // (src/config.rs of ureq 3.6.0).
+        // are ureq's `timeout_connect`, `timeout_per_read` and
+        // `timeout_per_write` (src/config.rs of ureq 3.6.0). The write
+        // limit is per write, not a total for the body: a large
+        // conversation on a slow link is not cut, but a write that makes
+        // no progress for as long as the read limit ends the attempt.
         let agent = ureq::Agent::new_with_config(
             ureq::Agent::config_builder()
                 .http_status_as_error(false)
                 .timeout_connect(Some(connect_limit))
                 .timeout_per_read(Some(read_limit))
+                .timeout_per_write(Some(read_limit))
                 .build(),
         );
         Self {
@@ -333,6 +337,11 @@ fn map_send_error(
             // ureq raises it as `Timeout::Connect` or `Timeout::Resolve`.
             ureq::Timeout::Connect | ureq::Timeout::Resolve => ProviderError::Timeout(format!(
                 "no connection came inside the connect limit of {connect_limit:?}"
+            )),
+            // One write made no progress for as long as the read limit:
+            // the request could not be sent.
+            ureq::Timeout::PerWrite => ProviderError::Timeout(format!(
+                "the request could not be sent inside the limit of {read_limit:?}"
             )),
             // Every other limit that can fire here is the read limit on an
             // idle socket.
@@ -1110,6 +1119,47 @@ mod tests {
         assert!(
             turn.next().await.is_none(),
             "nothing comes after the usage"
+        );
+    }
+
+    /// A request the endpoint never reads cannot be sent forever: the
+    /// attempt ends with `Timeout`, naming the sending. The listener
+    /// holds the connection and reads nothing; the conversation is large
+    /// enough that the send cannot finish inside the kernel's buffers.
+    #[test]
+    fn a_request_that_is_never_read_times_out_naming_the_sending() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("it binds");
+        let address = listener.local_addr().expect("the address is known");
+        let provider = OpenAiProvider::with_time_limits(
+            Settings {
+                base_url: format!("http://{address}"),
+                model: "test-model".to_owned(),
+                api_key: None,
+            },
+            Duration::from_secs(5),
+            Duration::from_millis(500),
+        );
+        let body = "x".repeat(4 * 1024 * 1024);
+        let (outcome, ended) = on_own_runtime(async move {
+            let conversation = vec![Message {
+                role: omatik_core::conversation::Role::User,
+                parts: vec![omatik_core::conversation::Part::Text { text: body }],
+            }];
+            let attempt = tokio::spawn(provider.turn(&conversation, &[], Cancel::new()));
+            match tokio::time::timeout(Duration::from_secs(5), attempt).await {
+                Ok(joined) => (joined.expect("the turn's task holds"), true),
+                Err(_) => (Err(AdapterError::new("the send never ended")), false),
+            }
+        });
+        drop(listener);
+        assert!(ended, "the send ends inside the bound");
+        let AdapterError { message } = match outcome {
+            Ok(_) => panic!("the turn did not fail"),
+            Err(error) => error,
+        };
+        assert!(
+            message.contains("could not be sent"),
+            "names the sending: {message}"
         );
     }
 
