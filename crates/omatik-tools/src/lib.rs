@@ -1,2 +1,352 @@
 //! The tools every install has: read a file, write or edit a file, run a
-//! shell command. They fill the core's `Tools` slot.
+//! shell command. They fill the core's `Tools` slot
+//! (`omatik_core::adapter::Tools`), so a run gets them by handing one
+//! [`Builtin`] in as its tools.
+//!
+//! Every tool takes its arguments as JSON and answers with plain text
+//! and an error flag. The arguments come from the model, so they are
+//! untrusted input: no file in this crate indexes or unwraps on them,
+//! and its arithmetic is checked.
+//!
+//! A relative path is taken from the run's working directory, which the
+//! [`Builtin`] is handed. A cap sits on everything a tool returns.
+#![warn(missing_docs)]
+#![warn(clippy::indexing_slicing, clippy::arithmetic_side_effects)]
+
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use omatik_core::adapter::{CallRequest, Cancel, ToolOutcome, ToolSpec, Tools, ToolsReady};
+use serde_json::Value;
+
+mod read_file;
+
+#[cfg(test)]
+mod testdir;
+
+pub mod prelude {
+    //! The items a user of `omatik-tools` almost always names.
+
+    pub use crate::{Builtin, ToolError};
+}
+
+/// How many lines one `read_file` call returns at most.
+pub(crate) const MAX_LINES: u32 = 2_000;
+
+/// How many bytes one `read_file` answer holds at most.
+pub(crate) const BYTE_CAP: usize = 64 * 1024;
+
+/// How many bytes of a file are scanned for a NUL byte before the file
+/// is called binary.
+pub(crate) const BINARY_SCAN_BYTES: usize = 8 * 1024;
+
+/// Everything a built-in tool can say went wrong.
+///
+/// The text goes to the model as the tool result's error: it says what
+/// was tried and what went wrong, in one sentence, because the model is
+/// the one who reads it.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum ToolError {
+    /// A required argument is missing, or is not of the type the tool
+    /// reads.
+    #[error("{tool}: the argument `{name}` is missing or has the wrong type")]
+    MissingArgument {
+        /// The tool that missed it.
+        tool: &'static str,
+        /// The argument's name.
+        name: &'static str,
+    },
+    /// A number the call gave is not a whole number from 1 to the
+    /// tool's cap.
+    #[error("{tool}: `{name}` must be a whole number from 1 to {max}")]
+    Limit {
+        /// The tool that read it.
+        tool: &'static str,
+        /// The argument's name.
+        name: &'static str,
+        /// The largest value the tool takes.
+        max: u64,
+    },
+    /// A number the call gave is below 1.
+    #[error("{tool}: `{name}` must be a whole number of 1 or more")]
+    Minimum {
+        /// The tool that read it.
+        tool: &'static str,
+        /// The argument's name.
+        name: &'static str,
+    },
+    /// A path could not be used: what was tried, and what the system
+    /// said.
+    #[error("{tool}: `{path}`: {cause}")]
+    File {
+        /// The tool that used the path.
+        tool: &'static str,
+        /// The path as the call gave it.
+        path: String,
+        /// What the system said.
+        cause: String,
+    },
+    /// A file holds bytes that are not text: a NUL byte in its first
+    /// 8 KiB.
+    #[error("{tool}: `{path}` looks like a binary file: there is a NUL byte in its first 8 KiB")]
+    BinaryFile {
+        /// The tool that read the file.
+        tool: &'static str,
+        /// The path as the call gave it.
+        path: String,
+    },
+    /// A file is text to look at but is not UTF-8.
+    #[error("{tool}: `{path}` is not UTF-8 text")]
+    NotUtf8 {
+        /// The tool that read the file.
+        tool: &'static str,
+        /// The path as the call gave it.
+        path: String,
+    },
+    /// The run asked for a tool this crate does not have.
+    #[error("no built-in tool is named `{name}`")]
+    UnknownTool {
+        /// The name as the call gave it.
+        name: String,
+    },
+}
+
+/// What one tool answered, before the wrapper times it and hands it to
+/// the run as a [`ToolOutcome`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Answer {
+    /// What the tool wrote.
+    pub(crate) output: String,
+    /// What the tool said went wrong while it still has an answer, or
+    /// none.
+    pub(crate) error: Option<String>,
+    /// Whether a cap cut the answer short.
+    pub(crate) truncated: bool,
+}
+
+impl Answer {
+    /// An answer with text, no error and nothing cut.
+    pub(crate) fn plain(output: String) -> Self {
+        Self {
+            output,
+            error: None,
+            truncated: false,
+        }
+    }
+}
+
+/// The built-in tools. They fill the core's `Tools` slot.
+pub struct Builtin {
+    /// The run's working directory: where a relative path is taken
+    /// from.
+    cwd: PathBuf,
+}
+
+impl Builtin {
+    /// The built-in tools working in `cwd`, the run's working
+    /// directory.
+    pub fn new(cwd: impl Into<PathBuf>) -> Self {
+        Self { cwd: cwd.into() }
+    }
+
+    /// The specs of the tools built so far.
+    fn specs(&self) -> Vec<ToolSpec> {
+        vec![read_file::spec()]
+    }
+}
+
+impl Tools for Builtin {
+    fn ready(&self) -> omatik_core::adapter::BoxFut<'static, ToolsReady> {
+        let tools = self.specs();
+        Box::pin(std::future::ready(ToolsReady {
+            tools,
+            problems: Vec::new(),
+        }))
+    }
+
+    fn read_only(&self, name: &str) -> bool {
+        name == read_file::NAME
+    }
+
+    fn run(
+        &self,
+        request: &CallRequest,
+        _cancel: Cancel,
+    ) -> omatik_core::adapter::BoxFut<'static, ToolOutcome> {
+        let started = Instant::now();
+        let cwd = self.cwd.clone();
+        let name = request.tool.clone();
+        let arguments = request.arguments.clone();
+        Box::pin(async move {
+            let answer = run_one(&name, &arguments, &cwd).await;
+            let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            match answer {
+                Ok(answer) => ToolOutcome {
+                    output: answer.output,
+                    error: answer.error,
+                    duration_ms,
+                    truncated: answer.truncated,
+                },
+                Err(error) => ToolOutcome {
+                    output: String::new(),
+                    error: Some(error.to_string()),
+                    duration_ms,
+                    truncated: false,
+                },
+            }
+        })
+    }
+}
+
+/// Runs one call by name. An unknown name is an error.
+async fn run_one(
+    name: &str,
+    arguments: &serde_json::Map<String, Value>,
+    cwd: &Path,
+) -> Result<Answer, ToolError> {
+    match name {
+        read_file::NAME => read_file::run(arguments, cwd).await,
+        other => Err(ToolError::UnknownTool {
+            name: other.to_owned(),
+        }),
+    }
+}
+
+/// One string argument out of the call's arguments.
+pub(crate) fn string_arg<'a>(
+    arguments: &'a serde_json::Map<String, Value>,
+    tool: &'static str,
+    name: &'static str,
+) -> Result<&'a str, ToolError> {
+    arguments
+        .get(name)
+        .and_then(Value::as_str)
+        .ok_or(ToolError::MissingArgument { tool, name })
+}
+
+/// A number the call gave, or the default: a whole number from 1 to
+/// `max`. A value of 0 is refused: a limit of nothing is a mistake,
+/// never a wish.
+pub(crate) fn limit_from(
+    value: Option<&Value>,
+    default: u32,
+    max: u32,
+    tool: &'static str,
+    name: &'static str,
+) -> Result<u32, ToolError> {
+    match value {
+        None => Ok(default),
+        Some(value) => value
+            .as_u64()
+            .and_then(|number| u32::try_from(number).ok())
+            .filter(|number| (1..=max).contains(number))
+            .ok_or(ToolError::Limit {
+                tool,
+                name,
+                max: u64::from(max),
+            }),
+    }
+}
+
+/// A whole number of 1 or more the call gave, or the default.
+pub(crate) fn offset_from(
+    value: Option<&Value>,
+    default: u64,
+    tool: &'static str,
+    name: &'static str,
+) -> Result<u64, ToolError> {
+    match value {
+        None => Ok(default),
+        Some(value) => value
+            .as_u64()
+            .filter(|number| *number >= 1)
+            .ok_or(ToolError::Minimum { tool, name }),
+    }
+}
+
+/// A path as the call gave it, taken from the run's working directory
+/// when it is relative. An absolute path is used as it is.
+pub(crate) fn resolve(cwd: &Path, path: &str) -> PathBuf {
+    let given = Path::new(path);
+    if given.is_absolute() {
+        given.to_path_buf()
+    } else {
+        cwd.join(given)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testdir::{TestDir, block_on};
+    use std::future::Future;
+
+    /// Runs one future of a test that brings no runtime of its own.
+    pub fn wait<T>(future: impl Future<Output = T>) -> T {
+        block_on(future)
+    }
+
+    fn a_call(tool: &str, arguments: serde_json::Value) -> CallRequest {
+        CallRequest {
+            call: "call_1".to_owned(),
+            tool: tool.to_owned(),
+            arguments: arguments.as_object().cloned().unwrap_or_default(),
+        }
+    }
+
+    fn run_tool(builtin: &Builtin, call: &CallRequest) -> ToolOutcome {
+        wait(builtin.run(call, Cancel::new()))
+    }
+
+    /// Getting ready lists the one tool built so far, read-only, and no
+    /// problem.
+    #[test]
+    fn getting_ready_lists_read_file_and_no_problem() {
+        let builtin = Builtin::new("/tmp");
+        let ready = wait(builtin.ready());
+        assert_eq!(ready.problems, Vec::<String>::new());
+        assert_eq!(ready.tools.len(), 1);
+        let spec = ready.tools.first().expect("one tool");
+        assert_eq!(spec.name, "read_file");
+        assert!(spec.read_only, "read_file changes nothing it works on");
+        assert!(spec.schema.is_object(), "the schema is a JSON object");
+    }
+
+    /// `read_file` is the only read-only tool; every other name reads
+    /// as one that changes things.
+    #[test]
+    fn read_file_is_the_only_read_only_tool() {
+        let builtin = Builtin::new("/tmp");
+        assert!(builtin.read_only("read_file"));
+        assert!(!builtin.read_only("write_file"));
+        assert!(!builtin.read_only("nope"));
+    }
+
+    /// An unknown tool name is an error, and the error names it.
+    #[test]
+    fn an_unknown_tool_name_is_an_error() {
+        let builtin = Builtin::new("/tmp");
+        let outcome = run_tool(&builtin, &a_call("nope", serde_json::json!({})));
+        let error = outcome.error.expect("an unknown name is an error");
+        assert!(error.contains("nope"), "the name is named: {error}");
+        assert_eq!(outcome.output, "");
+        assert!(!outcome.truncated);
+    }
+
+    /// A `read_file` call runs through the dispatch: the file's lines
+    /// come back numbered, with no error.
+    #[test]
+    fn read_file_runs_through_the_dispatch() {
+        let dir = TestDir::new();
+        dir.write("notes.txt", "alpha\nbeta\n");
+        let builtin = Builtin::new(dir.path());
+        let outcome = run_tool(
+            &builtin,
+            &a_call("read_file", serde_json::json!({ "path": "notes.txt" })),
+        );
+        assert_eq!(outcome.error, None);
+        assert_eq!(outcome.output, "1: alpha\n2: beta\n");
+        assert!(!outcome.truncated);
+    }
+}
