@@ -34,9 +34,11 @@ the secrets already replaced by `***`, and nobody else is meant to read
 them.
 
 If a run was killed mid-write, the file can end with half a line. A reader
-drops that half line and reads the events before it; nothing else in the
-file is treated leniently. A reader refuses a line longer than 16 MiB, and
-a line it cannot read names its line number.
+drops that half line and reads the events before it; a line it cannot read
+names its line number, and nothing else in the file is treated leniently.
+A reader refuses a line longer than 16 MiB. A listing is kinder about the
+last line: if it is text but not a readable event, the run is listed as
+`incomplete`.
 
 A half line can also end up with lines after it: a write that stopped part
 way (a full disk, say) left half a line, and the run went on writing
