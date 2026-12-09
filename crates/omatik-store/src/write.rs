@@ -128,7 +128,7 @@ mod tests {
     }
 
     #[test]
-    fn a_new_file_has_mode_0600_and_each_line_is_on_disk_after_its_event() {
+    fn a_new_file_has_mode_0600_and_each_line_can_be_read_back_after_its_event() {
         let dir = TestDir::new();
         let store = SessionStore::open(dir.path()).unwrap();
         let events = example_events();
@@ -137,7 +137,7 @@ mod tests {
         for (index, event) in events.iter().enumerate() {
             store.append(event).unwrap();
             // The file is read back while the run is still open: every
-            // line written so far is on disk, the new one last.
+            // line written so far can be read, the new one last.
             let on_disk = fs::read_to_string(&path).unwrap();
             let lines: Vec<&str> = on_disk.lines().collect();
             assert_eq!(lines.len(), index + 1);
