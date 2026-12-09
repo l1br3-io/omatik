@@ -674,21 +674,26 @@ impl Run {
     }
 
     /// Something could not be saved, or the model stopped answering: the
-    /// run stops there. The audit keeps its last word: the error, then the
-    /// end. If even these cannot be written, the run hands itself back
-    /// with the status it holds.
+    /// run stops there. The last two events, the error and the end, are
+    /// handed to the store and then to every sink, each on its own: one
+    /// that cannot take one of them stops none of the others, so a store
+    /// that keeps failing still tells every sink why the run ended, and a
+    /// sink that failed once is handed the pair after it. The store is
+    /// handed them only when it already holds an event of the run: a run
+    /// the store took nothing of gets nothing stored, so a stored run
+    /// always starts with `run.started`. Both numbers are taken even when
+    /// the store could not take the event, so the pair counts on without
+    /// a gap.
     async fn fail_with(&mut self, error: AdapterError) {
         self.status = RunStatus::Failed;
-        let text = error.to_string();
-        let _ = self
-            .emit(Kind::Error(ErrorEvent {
-                message: text.clone(),
-                fatal: true,
-            }))
-            .await;
+        let store_holds_the_run = self.seq > 0;
         let totals = self.totals.clone();
-        let _ = self
-            .emit(Kind::RunCompleted(RunCompleted {
+        let ends = [
+            Kind::Error(ErrorEvent {
+                message: error.to_string(),
+                fatal: true,
+            }),
+            Kind::RunCompleted(RunCompleted {
                 status: RunStatus::Failed,
                 reason: None,
                 turns: totals.turns,
@@ -697,27 +702,43 @@ impl Run {
                 input: totals.input,
                 output: totals.output,
                 cost_micros: totals.cost_micros,
-            }))
-            .await;
+            }),
+        ];
+        for kind in ends {
+            let event = self.event(kind);
+            if store_holds_the_run {
+                let _ = self.adapters.store.save(&event).await;
+            }
+            self.seq = event.seq();
+            for sink in &self.adapters.sinks {
+                let _ = sink.sink(&event).await;
+            }
+        }
     }
 
     /// Emits one event: the store first, then every sink, and the next
     /// step waits until all of them have taken it. So a saved run is
     /// always a complete run up to its last step.
     async fn emit(&mut self, kind: Kind) -> Result<(), AdapterError> {
-        let kind = self.secrets.mask_kind(kind);
-        let seq = self.seq + 1;
-        let at = self.clock.now_ms();
-        let event = Event::new(self.run_id.as_str(), seq, at, kind);
+        let event = self.event(kind);
         self.adapters.store.save(&event).await?;
         // The store has the event, so the number is taken: a step that
         // could not be saved leaves no gap in the run's numbering, and a
         // sink that failed after the save leaves no duplicate.
-        self.seq = seq;
+        self.seq = event.seq();
         for sink in &self.adapters.sinks {
             sink.sink(&event).await?;
         }
         Ok(())
+    }
+
+    /// Builds one event of this run: the kind masked, the next number,
+    /// and the moment the clock holds now.
+    fn event(&self, kind: Kind) -> Event {
+        let kind = self.secrets.mask_kind(kind);
+        let seq = self.seq + 1;
+        let at = self.clock.now_ms();
+        Event::new(self.run_id.as_str(), seq, at, kind)
     }
 
     /// The conversation the model is asked with: the system text in front

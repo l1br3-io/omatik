@@ -90,8 +90,13 @@ Any adapter except the provider, the tools and the store can be left out.
 Every event goes to the store first, then to every sink, and the next step
 waits until all of them have taken it. A store that cannot write stops the
 run — the audit is a requirement — and a sink that fails stops it the same
-way. A secret on the list is replaced by `***` before any sink sees an
-event, and before the model is given a tool's output.
+way. When a run fails, its last two events, the `error` and the
+`run.completed`, go to the store and then to every sink, each on its own:
+one that cannot take one of them stops none of the others. The store is
+handed them only when it already holds an event of the run, so a stored
+run always starts with `run.started`. A secret on the list is replaced by
+`***` before any sink sees an event, and before the model is given a
+tool's output.
 
 ## Reading a run back
 

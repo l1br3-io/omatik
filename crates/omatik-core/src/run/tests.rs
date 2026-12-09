@@ -129,8 +129,12 @@ fn plain_request(
 
 /// The store holds the golden file's events, line for line.
 fn assert_events_match(store: &FakeStore, golden: &str) {
-    let written: Vec<String> = store
-        .events()
+    assert_lines_match(&store.events(), golden);
+}
+
+/// The events hold the golden file's lines, in order.
+fn assert_lines_match(events: &[Event], golden: &str) {
+    let written: Vec<String> = events
         .iter()
         .map(|event| event.to_line().expect("a stored event writes back"))
         .collect();
@@ -1097,6 +1101,145 @@ fn case_9_the_store_fails_on_the_third_event() {
     assert_events_match(&store, include_str!("golden/store-failed.jsonl"));
     assert_eq!(output.status, RunStatus::Failed);
     assert!(tools.ran().is_empty(), "no tool runs after the failed step");
+}
+
+/// The last two events of a failed run reach a sink even when the store
+/// keeps failing: the store holds the first two lines of the golden, the
+/// sink holds all four, and no tool ran.
+#[test]
+fn a_store_that_keeps_failing_leaves_the_reason_in_the_sinks() {
+    let store = FakeStore::new().failing_from(3);
+    let sink = RecordingSink::new("stdout");
+    let sinks: Vec<Box<dyn EventSink>> = vec![Box::new(sink.clone())];
+    let tools = FakeTools::new(vec![shell_spec()]);
+    let policy = FakePolicy::new().with_rule(
+        "shell",
+        Decision::Allow {
+            allowed_by: AllowedBy::Rule,
+        },
+    );
+    let request = request_with(
+        vec![ScriptedTurn::Items(vec![
+            a_tool_call("call_1", "shell", "ls"),
+            TurnItem::Usage {
+                input: 600,
+                output: 8,
+                total: 608,
+                cost_micros: None,
+            },
+        ])],
+        &store,
+        sinks,
+        None,
+        tools.clone(),
+        Some(Box::new(policy)),
+        None,
+    );
+    block_on(run(request));
+
+    let golden = include_str!("golden/store-failed.jsonl");
+    let stored = store.events();
+    assert_eq!(stored.len(), 2, "the store holds the first two events");
+    assert_lines_match(
+        &stored,
+        &golden.lines().take(2).collect::<Vec<_>>().join("\n"),
+    );
+    assert_lines_match(&sink.events(), golden);
+    assert!(tools.ran().is_empty(), "no tool runs after the failed step");
+}
+
+/// The last two events of a failed run are stored by no store that took
+/// nothing of the run, and reach the sink with the numbers they count:
+/// the `error` with seq 1 and the `run.completed` with seq 2.
+#[test]
+fn a_store_that_fails_on_its_first_save_stores_nothing() {
+    let store = FakeStore::new().failing_on(1);
+    let sink = RecordingSink::new("stdout");
+    let sinks: Vec<Box<dyn EventSink>> = vec![Box::new(sink.clone())];
+    let request = plain_request(
+        ScriptedTurn::Fails(AdapterError::new("the endpoint did not answer")),
+        &store,
+        sinks,
+        None,
+    );
+    block_on(run(request));
+
+    assert!(
+        store.events().is_empty(),
+        "the store took nothing of the run"
+    );
+    let sunk = sink.events();
+    assert_eq!(sunk.len(), 2, "the sink holds the pair");
+    match sunk.first().expect("the first event").kind() {
+        Kind::Error(error) => assert!(error.fatal),
+        other => panic!("the first event is {other:?}"),
+    }
+    match sunk.last().expect("the last event").kind() {
+        Kind::RunCompleted(completed) => assert_eq!(completed.status, RunStatus::Failed),
+        other => panic!("the last event is {other:?}"),
+    }
+    let seqs: Vec<u64> = sunk.iter().map(|event| event.seq()).collect();
+    assert_eq!(seqs, [1, 2], "the pair counts on from the start");
+}
+
+/// With two sinks and the first failing from its second event on, the
+/// second sink still holds the run's reason and its end: the `error`
+/// where the golden holds it, with the same number, and the
+/// `run.completed` line for line. The prompt of the golden's second line
+/// never reaches it, because the first sink failed on it, and the error
+/// names the sink that could not take its event where the golden names
+/// the store's write.
+#[test]
+fn a_failing_sink_leaves_the_reason_in_the_other_sinks() {
+    let store = FakeStore::new();
+    let first = RecordingSink::new("a").failing_from(2);
+    let second = RecordingSink::new("b");
+    let sinks: Vec<Box<dyn EventSink>> = vec![Box::new(first.clone()), Box::new(second.clone())];
+    let request = plain_request(plain_turn(), &store, sinks, None);
+    block_on(run(request));
+
+    assert_eq!(first.events().len(), 1, "the first sink stopped early");
+    let sunk = second.events();
+    let seqs: Vec<u64> = sunk.iter().map(|event| event.seq()).collect();
+    assert_eq!(seqs, [1, 3, 4], "the reason and the end, in the numbering");
+    match sunk.get(1).expect("the second event taken").kind() {
+        Kind::Error(_) => {}
+        other => panic!("the second event taken is {other:?}"),
+    }
+    let golden = include_str!("golden/store-failed.jsonl");
+    let completed_line = sunk
+        .last()
+        .expect("the last event taken")
+        .to_line()
+        .expect("a sunk event writes back");
+    assert_eq!(
+        completed_line,
+        golden.lines().last().expect("the golden's last line"),
+        "the end, line for line"
+    );
+}
+
+/// A sink that fails on its second event, once, is handed the `error`
+/// and the `run.completed` after that.
+#[test]
+fn a_sink_that_fails_once_is_handed_the_two_events_after_it() {
+    let store = FakeStore::new();
+    let sink = RecordingSink::new("stdout").failing_on(2);
+    let sinks: Vec<Box<dyn EventSink>> = vec![Box::new(sink.clone())];
+    let request = plain_request(plain_turn(), &store, sinks, None);
+    block_on(run(request));
+
+    let sunk = sink.events();
+    let seqs: Vec<u64> = sunk.iter().map(|event| event.seq()).collect();
+    assert_eq!(seqs, [1, 3, 4], "the failed take left no gap");
+    match sunk.get(1).expect("the second event taken").kind() {
+        Kind::Error(_) => {}
+        other => panic!("the second event taken is {other:?}"),
+    }
+    match sunk.last().expect("the last event taken").kind() {
+        Kind::RunCompleted(_) => {}
+        other => panic!("the last event taken is {other:?}"),
+    }
 }
 
 /// A sink other than the store that fails stops the run the same way: the
