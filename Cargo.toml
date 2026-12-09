@@ -10,6 +10,9 @@ rust-version = "1.100"
 license = "Apache-2.0"
 
 [workspace.dependencies]
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
+thiserror = "2.0.21"
 
 [profile.release]
 opt-level = "z"
