@@ -1174,7 +1174,9 @@ mod tests {
         let scripted = server.clone();
         let provider = a_quick_provider(&server).with_sleeper(Arc::new(move |duration| {
             let seen = scripted.requests().len();
-            sink.lock().expect("the slices lock holds").push((seen, duration));
+            sink.lock()
+                .expect("the slices lock holds")
+                .push((seen, duration));
         }));
 
         let mut turn = provider
