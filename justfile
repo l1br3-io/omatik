@@ -50,3 +50,8 @@ test path='':
 # Every local link in README.md and docs/*.md resolves?
 docs-check:
     @scripts/check_docs_links.sh
+
+# Build one shape and print bytes and packages beside the caps. A slow
+# release build, so it is not part of `just check`.
+binary-size shape='default':
+    @scripts/check_binary_size.sh {{shape}}
