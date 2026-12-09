@@ -942,6 +942,65 @@ mod tests {
     }
 
     #[test]
+    fn a_last_complete_line_that_is_not_utf8_makes_the_listing_fail_naming_its_line() {
+        let dir = TestDir::new();
+        let store = SessionStore::open(dir.path()).unwrap();
+        let run = "1".repeat(32);
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(session_file(&dir, &run))
+            .unwrap();
+        file.write_all(
+            started(&run, 10, "/home/me/app")
+                .to_line()
+                .unwrap()
+                .as_bytes(),
+        )
+        .unwrap();
+        file.write_all(b"\n").unwrap();
+        // The last complete line is not UTF-8. Pinned: today this fails
+        // the whole listing; whether it should is the owner's decision.
+        file.write_all(&[0xff, 0xfe]).unwrap();
+        file.write_all(b"\n").unwrap();
+        let error = store.list().unwrap_err();
+        assert!(
+            matches!(error, StoreError::BadLine { line: 2, .. }),
+            "the listing gave {error}"
+        );
+    }
+
+    #[test]
+    fn a_last_complete_line_that_is_text_but_not_an_event_lists_the_run_as_incomplete() {
+        let dir = TestDir::new();
+        let store = SessionStore::open(dir.path()).unwrap();
+        let run = "2".repeat(32);
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(session_file(&dir, &run))
+            .unwrap();
+        file.write_all(
+            started(&run, 10, "/home/me/app")
+                .to_line()
+                .unwrap()
+                .as_bytes(),
+        )
+        .unwrap();
+        file.write_all(b"\n").unwrap();
+        // The last complete line is text a reader can hold but not read
+        // as an event. Pinned: today the run is listed as incomplete;
+        // whether it should be an error is the owner's decision.
+        file.write_all(b"not json\n").unwrap();
+        let runs = store.list().unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(
+            runs.first().unwrap().status,
+            crate::read::SummaryStatus::Incomplete
+        );
+    }
+
+    #[test]
     fn a_file_with_no_complete_line_is_not_a_run_and_the_listing_skips_it() {
         let dir = TestDir::new();
         let store = SessionStore::open(dir.path()).unwrap();
