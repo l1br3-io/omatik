@@ -3,8 +3,9 @@
 # A file that was over the cap when the gate arrived stays pinned at its
 # then-current length in scripts/file-size-allowlist.txt, one row per file
 # as "path lines"; a pinned file fails when it grows past its pin. The
-# list can only shrink. A row that is not a path and a number of digits
-# fails the gate naming the row. Silent when it passes; names the file when not.
+# list can only shrink. A row that is not a path and a number of digits,
+# or a pin of more than 18 digits, fails the gate naming the row. Silent
+# when it passes; names the file when not.
 set -euo pipefail
 
 CAP=3000
@@ -12,14 +13,15 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 ALLOWLIST="$ROOT/scripts/file-size-allowlist.txt"
 tmp="" # the selftest's throwaway tree; cleaned by the EXIT trap
 
-# $1 allowlist file. Every non-blank row is a path and a pin of digits;
-# a malformed row is named and fails the gate, whatever the files hold.
+# $1 allowlist file. Every non-blank row is a path and a pin of at most
+# 18 digits, which always fits the 64-bit signed integer [ compares; a
+# malformed row is named and fails the gate, whatever the files hold.
 check_rows() {
     awk -v list="$1" '
         {
             n++
             if ($0 ~ /^[ \t]*$/) next
-            if (NF != 2 || $2 !~ /^[0-9]+$/) {
+            if (NF != 2 || $2 !~ /^[0-9]+$/ || length($2) > 18) {
                 printf "malformed row in %s, line %d: %s\n", list, n, $0
                 bad = 1
             }
@@ -100,6 +102,14 @@ selftest() {
     out=$(run_gate "$tmp" "$allow") && st=0 || st=$?
     if [ "$st" -eq 0 ] || ! printf '%s' "$out" | grep -q 'crates/fake/src/over.rs abc'; then
         echo "selftest case 5 failed: a malformed row should fail the gate naming it (exit $st): $out"
+        ok=1
+    fi
+
+    # A pin of digits too long for bash to compare is a malformed row.
+    printf '%s\n' 'crates/fake/src/over.rs 99999999999999999999999' > "$allow"
+    out=$(run_gate "$tmp" "$allow") && st=0 || st=$?
+    if [ "$st" -eq 0 ] || ! printf '%s' "$out" | grep -q 'crates/fake/src/over.rs 99999999999999999999999'; then
+        echo "selftest case 6 failed: an over-long pin should fail the gate naming it (exit $st): $out"
         ok=1
     fi
 
