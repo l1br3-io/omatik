@@ -103,12 +103,15 @@ numbers, and the gap shows that a line was lost. In the rest of a run an
 event the store refuses is not counted, and the `error` takes its
 number. A secret on the list is replaced by
 `***` before any sink sees an event, and before the model is given a
-tool's output. Everything that enters the conversation is masked too: a
+tool's output. The run masks what it writes into the conversation: a
 denial's reason, the model's own text, and the JSON of its calls'
 arguments are replaced before they are stored in the conversation and
-handed back, so nothing a secret is in goes back to the model or leaves
-with the conversation, and the tool still runs with the arguments as the
-model wrote them. The mask runs inside an event of an unknown kind too,
+handed back, so nothing it adds carries a secret back to the model, and
+the tool still runs with the arguments as the model wrote them. What the
+host hands in reaches the model as it was given, the conversation of a
+continued run and the answer of a `Context` adapter included, so the
+host masks what it hands in if it can hold a secret. The mask runs
+inside an event of an unknown kind too,
 where such an event is otherwise passed through untouched: the mask
 wins, because the event reaches sinks. One limit stays: a secret the
 model writes, split over two `message.delta` pieces, is in no piece
