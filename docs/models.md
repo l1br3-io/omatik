@@ -18,6 +18,10 @@ Each setting is resolved on its own: a flag for the model does not stop the
 file from supplying the base url. A value that is there but empty counts as
 no value, and the next place is read.
 
+The proxy variables of the shell have no effect: `HTTP_PROXY`, `HTTPS_PROXY`,
+`ALL_PROXY`, and their lower-case names are not read. The client is built
+with no proxy, and omatik always talks to the base url directly.
+
 The key is an exception: it has no flag and no place in `omatik.toml`,
 because the agent can read that file. It comes from the environment alone,
 and it is never printed — not in an error, not in an event. Put it in
