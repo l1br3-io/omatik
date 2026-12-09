@@ -199,13 +199,15 @@ impl Turn for FakeTurn {
 }
 
 /// Tools that are already up: a fixed list, a fixed read-only set, and a
-/// fixed outcome per run. Every call that ran is kept.
+/// fixed outcome per run. Every call that ran is kept. A clone shares the
+/// state, so a test can read what ran after the tools were handed over.
+#[derive(Debug, Clone)]
 pub struct FakeTools {
     tools: Vec<ToolSpec>,
     problems: Vec<String>,
     read_only: Vec<String>,
     outcome: ToolOutcome,
-    ran: Mutex<Vec<CallRequest>>,
+    ran: Arc<Mutex<Vec<CallRequest>>>,
 }
 
 impl FakeTools {
@@ -221,7 +223,7 @@ impl FakeTools {
                 duration_ms: 1,
                 truncated: false,
             },
-            ran: Mutex::new(Vec::new()),
+            ran: Arc::new(Mutex::new(Vec::new())),
         }
     }
 

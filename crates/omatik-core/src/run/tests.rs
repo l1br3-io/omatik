@@ -1,12 +1,15 @@
 //! The cases of the run loop, each against its golden file. The tests are
 //! named `case_<number>_<name>`, as the chunk numbers them.
 
-use crate::adapter::{Cancel, EventSink, Instructions, TurnItem};
+use crate::adapter::{
+    CallRequest, Cancel, Decision, EventSink, Instructions, Policy, ToolSpec, TurnItem,
+};
 use crate::conversation::{Message, Part, Role as MessageRole};
+use crate::event::AllowedBy;
 use crate::event::{Kind, Role as PromptRole, RunStatus};
 use crate::fakes::{
-    FakeClock, FakeInstructions, FakeStore, FakeTools, Journal, RecordingSink, ScriptedProvider,
-    ScriptedTurn, block_on,
+    FakeClock, FakeInstructions, FakePolicy, FakeStore, FakeTools, Journal, RecordingSink,
+    ScriptedProvider, ScriptedTurn, block_on,
 };
 use crate::run::{Adapters, RunId, RunInput, run};
 
@@ -35,21 +38,51 @@ fn plain_turn() -> ScriptedTurn {
     ])
 }
 
-/// A run request for the plain-answer setup: the scripted turn, the store,
-/// the optional system text, and any sinks beside the store.
-fn plain_request(
-    turn: ScriptedTurn,
+fn shell_spec() -> ToolSpec {
+    ToolSpec {
+        name: "shell".to_owned(),
+        description: "Run a shell command.".to_owned(),
+        schema: serde_json::json!({ "type": "object" }),
+        read_only: false,
+    }
+}
+
+fn read_file_spec() -> ToolSpec {
+    ToolSpec {
+        name: "read_file".to_owned(),
+        description: "Read a file.".to_owned(),
+        schema: serde_json::json!({ "type": "object" }),
+        read_only: true,
+    }
+}
+
+fn a_tool_call(call: &str, tool: &str, command: &str) -> TurnItem {
+    TurnItem::ToolCall(CallRequest {
+        call: call.to_owned(),
+        tool: tool.to_owned(),
+        arguments: [("command".to_owned(), serde_json::json!(command))]
+            .into_iter()
+            .collect(),
+    })
+}
+
+/// A run request with the given turns, tools and policy: the plain-answer
+/// setup passes no tools and no policy.
+fn request_with(
+    turns: Vec<ScriptedTurn>,
     store: &FakeStore,
     sinks: Vec<Box<dyn EventSink>>,
     system_text: Option<&str>,
+    tools: FakeTools,
+    policy: Option<Box<dyn Policy>>,
 ) -> RunInput {
     RunInput {
         adapters: Adapters {
-            provider: Box::new(ScriptedProvider::new(vec![turn])),
-            tools: Box::new(FakeTools::new(vec![])),
+            provider: Box::new(ScriptedProvider::new(turns)),
+            tools: Box::new(tools),
             store: Box::new(store.clone()),
             sinks,
-            policy: None,
+            policy,
             ask: None,
             hooks: None,
             instructions: system_text
@@ -66,6 +99,41 @@ fn plain_request(
     }
 }
 
+/// A run request for the plain-answer setup: the scripted turn, the store,
+/// the optional system text, and any sinks beside the store.
+fn plain_request(
+    turn: ScriptedTurn,
+    store: &FakeStore,
+    sinks: Vec<Box<dyn EventSink>>,
+    system_text: Option<&str>,
+) -> RunInput {
+    request_with(
+        vec![turn],
+        store,
+        sinks,
+        system_text,
+        FakeTools::new(vec![]),
+        None,
+    )
+}
+
+/// The store holds the golden file's events, line for line.
+fn assert_events_match(store: &FakeStore, golden: &str) {
+    let written: Vec<String> = store
+        .events()
+        .iter()
+        .map(|event| event.to_line().expect("a stored event writes back"))
+        .collect();
+    for (ordinal, (expected_line, written_line)) in golden.lines().zip(written.iter()).enumerate() {
+        assert_eq!(written_line, expected_line, "line {}", ordinal + 1);
+    }
+    assert_eq!(
+        written.len(),
+        golden.lines().count(),
+        "the run wrote a different number of events"
+    );
+}
+
 /// Case 1, a plain answer: the events equal the golden file, line for
 /// line.
 #[test]
@@ -74,26 +142,7 @@ fn case_1_plain_answer() {
     let request = plain_request(plain_turn(), &store, Vec::new(), Some("You fix tests."));
     block_on(run(request));
 
-    let expected = include_str!("golden/plain.jsonl");
-    let written: Vec<String> = store
-        .events()
-        .iter()
-        .map(|event| event.to_line().expect("a stored event writes back"))
-        .collect();
-    for (ordinal, (expected_line, written_line)) in expected.lines().zip(written.iter()).enumerate()
-    {
-        assert_eq!(
-            written_line,
-            expected_line,
-            "line {} of the golden file",
-            ordinal.checked_add(1).expect("a few lines")
-        );
-    }
-    assert_eq!(
-        written.len(),
-        expected.lines().count(),
-        "the run wrote a different number of events"
-    );
+    assert_events_match(&store, include_str!("golden/plain.jsonl"));
 }
 
 /// With two sinks, both hold every event in the same order, and the store
@@ -173,4 +222,281 @@ fn a_run_with_no_instructions_emits_no_system_prompt() {
     }
     let second = events.get(1).expect("the run wrote a second event");
     assert!(matches!(second.kind(), Kind::Prompt(_)));
+}
+
+/// Case 2, one call allowed by a rule: the events equal the golden file,
+/// and the tool ran once.
+#[test]
+fn case_2_tool_call_allowed_by_a_rule() {
+    let store = FakeStore::new();
+    let tools = FakeTools::new(vec![shell_spec()]).with_outcome(crate::adapter::ToolOutcome {
+        output: "test result: ok. 5 passed".to_owned(),
+        error: None,
+        duration_ms: 2190,
+        truncated: false,
+    });
+    let policy = FakePolicy::new().with_rule(
+        "shell",
+        Decision::Allow {
+            allowed_by: AllowedBy::Rule,
+        },
+    );
+    let request = request_with(
+        vec![
+            ScriptedTurn::Items(vec![
+                a_tool_call("call_1", "shell", "cargo test"),
+                TurnItem::Usage {
+                    input: 812,
+                    output: 10,
+                    total: 822,
+                    cost_micros: None,
+                },
+            ]),
+            ScriptedTurn::Items(vec![
+                TurnItem::Text {
+                    text: "Done.".to_owned(),
+                },
+                TurnItem::Usage {
+                    input: 492,
+                    output: 8,
+                    total: 500,
+                    cost_micros: None,
+                },
+            ]),
+        ],
+        &store,
+        Vec::new(),
+        None,
+        tools.clone(),
+        Some(Box::new(policy)),
+    );
+    let output = block_on(run(request));
+
+    assert_events_match(&store, include_str!("golden/allowed.jsonl"));
+    let ran = tools.ran();
+    assert_eq!(ran.len(), 1, "the tool ran once");
+    assert_eq!(ran.first().expect("one call ran").call, "call_1");
+    assert_eq!(output.totals.calls, 1);
+}
+
+/// Case 6, two calls in one turn: they run one after the other, in the
+/// order the model gave them.
+#[test]
+fn case_6_two_calls_in_one_turn_in_order() {
+    let store = FakeStore::new();
+    let tools = FakeTools::new(vec![shell_spec()]);
+    let policy = FakePolicy::new().with_rule(
+        "shell",
+        Decision::Allow {
+            allowed_by: AllowedBy::Rule,
+        },
+    );
+    let request = request_with(
+        vec![
+            ScriptedTurn::Items(vec![
+                a_tool_call("call_1", "shell", "ls"),
+                a_tool_call("call_2", "shell", "cargo test"),
+                TurnItem::Usage {
+                    input: 712,
+                    output: 12,
+                    total: 724,
+                    cost_micros: None,
+                },
+            ]),
+            ScriptedTurn::Items(vec![
+                TurnItem::Text {
+                    text: "Both done.".to_owned(),
+                },
+                TurnItem::Usage {
+                    input: 610,
+                    output: 9,
+                    total: 619,
+                    cost_micros: None,
+                },
+            ]),
+        ],
+        &store,
+        Vec::new(),
+        None,
+        tools.clone(),
+        Some(Box::new(policy)),
+    );
+    block_on(run(request));
+
+    assert_events_match(&store, include_str!("golden/two-calls.jsonl"));
+    let ran = tools.ran();
+    let ran_calls: Vec<&str> = ran.iter().map(|call| call.call.as_str()).collect();
+    assert_eq!(ran_calls, ["call_1", "call_2"], "one after the other");
+}
+
+/// Case 18, a tool source that would not start: an `error` event with
+/// `fatal: false`, and the run goes on.
+#[test]
+fn case_18_a_tool_problem_is_reported_and_the_run_goes_on() {
+    let store = FakeStore::new();
+    let tools = FakeTools::new(vec![shell_spec()])
+        .with_problems(vec!["the notes server would not start".to_owned()]);
+    let request = request_with(
+        vec![ScriptedTurn::Items(vec![
+            TurnItem::Text {
+                text: "Noted.".to_owned(),
+            },
+            TurnItem::Usage {
+                input: 300,
+                output: 5,
+                total: 305,
+                cost_micros: None,
+            },
+        ])],
+        &store,
+        Vec::new(),
+        None,
+        tools,
+        None,
+    );
+    let output = block_on(run(request));
+
+    assert_events_match(&store, include_str!("golden/tool-problem.jsonl"));
+    assert_eq!(output.status, RunStatus::Completed);
+}
+
+/// A read-only tool with no rule at all runs with `allowed_by: "default"`:
+/// the built-in default applies when there is no policy adapter.
+#[test]
+fn a_read_only_tool_with_no_rule_runs_with_allowed_by_default() {
+    let store = FakeStore::new();
+    let tools = FakeTools::new(vec![read_file_spec()]).with_read_only(&["read_file"]);
+    let request = request_with(
+        vec![
+            ScriptedTurn::Items(vec![
+                a_tool_call("call_1", "read_file", "notes.txt"),
+                TurnItem::Usage {
+                    input: 100,
+                    output: 4,
+                    total: 104,
+                    cost_micros: None,
+                },
+            ]),
+            ScriptedTurn::Items(vec![
+                TurnItem::Text {
+                    text: "ok.".to_owned(),
+                },
+                TurnItem::Usage {
+                    input: 50,
+                    output: 2,
+                    total: 52,
+                    cost_micros: None,
+                },
+            ]),
+        ],
+        &store,
+        Vec::new(),
+        None,
+        tools,
+        None,
+    );
+    let output = block_on(run(request));
+
+    let allowed = store.events().iter().find_map(|event| match event.kind() {
+        Kind::ToolResult(result) => Some(result.allowed_by),
+        _ => None,
+    });
+    assert_eq!(allowed, Some(AllowedBy::Default));
+    assert_eq!(output.totals.calls, 1);
+    assert_eq!(output.totals.denied, 0);
+    // The turn was added to the conversation: the call, and what came of
+    // it.
+    assert_eq!(
+        output.conversation,
+        vec![
+            Message {
+                role: MessageRole::User,
+                parts: vec![Part::Text {
+                    text: "Fix the failing test".to_owned(),
+                }],
+            },
+            Message {
+                role: MessageRole::Assistant,
+                parts: vec![Part::ToolCall {
+                    call: "call_1".to_owned(),
+                    tool: "read_file".to_owned(),
+                    arguments: [("command".to_owned(), serde_json::json!("notes.txt"))]
+                        .into_iter()
+                        .collect(),
+                }],
+            },
+            Message {
+                role: MessageRole::Tool,
+                parts: vec![Part::ToolResult {
+                    call: "call_1".to_owned(),
+                    output: "ok".to_owned(),
+                    error: None,
+                }],
+            },
+            Message {
+                role: MessageRole::Assistant,
+                parts: vec![Part::Text {
+                    text: "ok.".to_owned(),
+                }],
+            },
+        ]
+    );
+}
+
+/// A policy that allows with the origin `ask` runs the call with
+/// `allowed_by: "ask"`, and no question is written.
+#[test]
+fn a_policy_allow_with_the_origin_ask_runs_with_no_question() {
+    let store = FakeStore::new();
+    let tools = FakeTools::new(vec![shell_spec()]);
+    let policy = FakePolicy::new().with_rule(
+        "shell",
+        Decision::Allow {
+            allowed_by: AllowedBy::Ask,
+        },
+    );
+    let request = request_with(
+        vec![
+            ScriptedTurn::Items(vec![
+                a_tool_call("call_1", "shell", "ls"),
+                TurnItem::Usage {
+                    input: 100,
+                    output: 4,
+                    total: 104,
+                    cost_micros: None,
+                },
+            ]),
+            ScriptedTurn::Items(vec![
+                TurnItem::Text {
+                    text: "ok.".to_owned(),
+                },
+                TurnItem::Usage {
+                    input: 50,
+                    output: 2,
+                    total: 52,
+                    cost_micros: None,
+                },
+            ]),
+        ],
+        &store,
+        Vec::new(),
+        None,
+        tools,
+        Some(Box::new(policy)),
+    );
+    let output = block_on(run(request));
+
+    for event in store.events() {
+        assert!(
+            !matches!(event.kind(), Kind::PermissionAsked(_)),
+            "no question was written: {}",
+            event.to_line().expect("a stored event writes back")
+        );
+    }
+    let allowed = store.events().iter().find_map(|event| match event.kind() {
+        Kind::ToolResult(result) => Some(result.allowed_by),
+        _ => None,
+    });
+    assert_eq!(allowed, Some(AllowedBy::Ask));
+    assert_eq!(output.totals.calls, 1);
 }

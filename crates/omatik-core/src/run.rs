@@ -6,12 +6,14 @@
 //! through an adapter. One function per step of the spec's order.
 
 use crate::adapter::{
-    AdapterError, Ask, Cancel, Clock, Context, EventSink, Hooks, Instructions, Policy, Provider,
-    Store, ToolSpec, Tools, TurnItem,
+    AdapterError, Ask, CallRequest, Cancel, Clock, Context, Decision, EventSink, Hooks,
+    Instructions, Policy, Provider, Store, ToolOutcome, ToolSpec, Tools, TurnItem,
 };
 use crate::conversation::{Message, Part, Role};
 use crate::event::{
-    ErrorEvent, Event, Kind, Prompt, Role as PromptRole, RunCompleted, RunStarted, RunStatus, Usage,
+    AllowedBy, DeniedBy, ErrorEvent, Event, Kind, MessageCompleted, MessageDelta, Prompt,
+    Role as PromptRole, Rule, RunCompleted, RunStarted, RunStatus, ToolCall, ToolDenied,
+    ToolResult, Usage,
 };
 
 /// The id of a run: 16 bytes written as 32 hex characters.
@@ -44,15 +46,14 @@ impl RunId {
     /// A run id from its 32 lower-case hex characters, or none when the
     /// text is not one.
     pub fn from_text(text: &str) -> Option<Self> {
-        let hex: &str = text;
-        if hex.len() != 32
-            || !hex
+        if text.len() != 32
+            || !text
                 .bytes()
                 .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
         {
             return None;
         }
-        Some(Self(hex.to_owned()))
+        Some(Self(text.to_owned()))
     }
 
     /// The id, as its 32 hex characters.
@@ -168,6 +169,7 @@ struct Run {
     status: RunStatus,
     conversation: Vec<Message>,
     totals: Totals,
+    tools: Vec<ToolSpec>,
 }
 
 /// Runs one run, in an order nobody can change.
@@ -185,6 +187,7 @@ pub async fn run(input: RunInput) -> RunOutput {
         status: RunStatus::Failed,
         conversation: Vec::new(),
         totals: Totals::default(),
+        tools: Vec::new(),
     };
     if let Err(error) = run.execute().await {
         run.fail_with(error).await;
@@ -200,7 +203,8 @@ impl Run {
     /// The steps of the order, for the turns this run takes.
     async fn execute(&mut self) -> Result<(), AdapterError> {
         self.start().await?;
-        self.turns().await?;
+        self.ready().await?;
+        while self.next_turn().await? {}
         self.finish().await
     }
 
@@ -236,36 +240,58 @@ impl Run {
         Ok(())
     }
 
-    /// Steps 3 to 5: hand the conversation to the context, ask the model,
-    /// and take one plain turn apart. A turn with no tool call is the
-    /// run's last; the steps that run a call come with the tool call
-    /// tasks.
-    async fn turns(&mut self) -> Result<(), AdapterError> {
+    /// Step 2: the tools get ready. The list this run has, and any
+    /// problem: a tool source that would not start. Each problem is an
+    /// `error` event with `fatal: false`, and the run goes on with the
+    /// tools that did come up.
+    async fn ready(&mut self) -> Result<(), AdapterError> {
+        let ready = self.adapters.tools.ready().await;
+        self.tools = ready.tools;
+        for problem in ready.problems {
+            self.emit(Kind::Error(ErrorEvent {
+                message: problem,
+                fatal: false,
+            }))
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// Steps 3 to 7: hand the conversation to the context, ask the model,
+    /// take the turn apart, and run what it asked for. True when the run
+    /// goes around again for the next turn.
+    async fn next_turn(&mut self) -> Result<bool, AdapterError> {
         // Step 3: what the context hands back is what the model gets; the
         // stored conversation is unchanged.
         let asked = match &self.adapters.context {
             Some(context) => context.prepare(&self.model_conversation()).await,
             None => self.model_conversation(),
         };
-        // Step 4: the provider streams one turn.
+        // Step 4: the provider streams one turn. Each piece of text is a
+        // `message.delta`; when the turn ends, `message.completed`, then
+        // one `tool.call` for each call the model made.
         let mut turn = self
             .adapters
             .provider
-            .turn(&asked, &self.tools(), self.cancel.clone())
+            .turn(&asked, &self.tools, self.cancel.clone())
             .await?;
         let mut text = String::new();
         let mut usage: Option<TurnUsage> = None;
+        let mut calls = Vec::new();
         while let Some(item) = turn.next().await {
             match item? {
                 TurnItem::Text { text: piece } => {
-                    self.emit(Kind::MessageDelta(crate::event::MessageDelta {
+                    self.emit(Kind::MessageDelta(MessageDelta {
                         text: piece.clone(),
                     }))
                     .await?;
                     text.push_str(&piece);
                 }
-                TurnItem::ToolCall(_) => {
-                    // The calls run at step 6, with the tool call tasks.
+                TurnItem::ToolCall(call) => {
+                    // The `tool.call` events come after
+                    // `message.completed`, one for each call the model
+                    // made.
+                    calls.push(call);
                 }
                 TurnItem::Usage {
                     input,
@@ -282,13 +308,151 @@ impl Run {
                 }
             }
         }
-        self.emit(Kind::MessageCompleted(crate::event::MessageCompleted {
+        self.emit(Kind::MessageCompleted(MessageCompleted {
             text: text.clone(),
         }))
         .await?;
-        // Step 5: no tool call in the turn, so the run is over.
+        for call in &calls {
+            self.emit(Kind::ToolCall(ToolCall {
+                call: call.call.clone(),
+                tool: call.tool.clone(),
+                arguments: call.arguments.clone(),
+            }))
+            .await?;
+        }
+
+        // Step 6, then step 7, when the model asked for calls; step 5,
+        // when it did not.
+        let mut results = Vec::new();
+        let mut another = false;
+        if calls.is_empty() {
+            self.emit_usage(usage).await?;
+            let mut parts = Vec::new();
+            if !text.is_empty() {
+                parts.push(Part::Text { text });
+            }
+            self.conversation.push(Message {
+                role: Role::Assistant,
+                parts,
+            });
+        } else {
+            another = true;
+            for request in calls {
+                results.push(self.one_call(request).await?);
+            }
+            self.emit_usage(usage).await?;
+            // Step 7: add the turn to the conversation: the model's text,
+            // its calls, and what came of them.
+            let mut parts = Vec::new();
+            if !text.is_empty() {
+                parts.push(Part::Text { text });
+            }
+            for (request, _) in &results {
+                parts.push(Part::ToolCall {
+                    call: request.call.clone(),
+                    tool: request.tool.clone(),
+                    arguments: request.arguments.clone(),
+                });
+            }
+            self.conversation.push(Message {
+                role: Role::Assistant,
+                parts,
+            });
+            for (request, outcome) in results {
+                self.conversation.push(Message {
+                    role: Role::Tool,
+                    parts: vec![Part::ToolResult {
+                        call: request.call.clone(),
+                        output: outcome.output.clone(),
+                        error: outcome.error.clone(),
+                    }],
+                });
+            }
+        }
+        self.totals.turns += 1;
+        Ok(another)
+    }
+
+    /// Step 6, for one call, one at a time: the permission check, the
+    /// hooks, the run, and the result. Hands back the call and the outcome
+    /// the model is given, whatever the permission said.
+    async fn one_call(
+        &mut self,
+        request: CallRequest,
+    ) -> Result<(CallRequest, ToolOutcome), AdapterError> {
+        // Permission check. The policy says allow, ask or deny; with no
+        // policy, or when no rule matched, the built-in default applies.
+        let read_only = self.adapters.tools.read_only(&request.tool);
+        let decision = match &self.adapters.policy {
+            Some(policy) => policy.decide(&request, read_only).await,
+            None => None,
+        };
+        let decision = decision.unwrap_or_else(|| built_in_default(read_only));
+        match decision {
+            Decision::Allow { allowed_by } => {
+                // The hooks are asked at before_tool (they arrive with the
+                // hooks task). The tool runs, inside its time limit.
+                let outcome = self.adapters.tools.run(&request, self.cancel.clone()).await;
+                self.totals.calls += 1;
+                self.emit(Kind::ToolResult(ToolResult {
+                    call: request.call.clone(),
+                    tool: request.tool.clone(),
+                    output: outcome.output.clone(),
+                    error: outcome.error.clone(),
+                    duration_ms: outcome.duration_ms,
+                    truncated: outcome.truncated,
+                    allowed_by,
+                }))
+                .await?;
+                Ok((request, outcome))
+            }
+            Decision::Ask { .. } => {
+                // An ask is a deny when nobody can answer (P14): this run
+                // has no asker yet. The asker's own flow arrives with the
+                // ask task.
+                let outcome = self
+                    .deny(
+                        &request,
+                        DeniedBy::Ask,
+                        "nobody is there to answer".to_owned(),
+                    )
+                    .await?;
+                Ok((request, outcome))
+            }
+            Decision::Deny { reason } => {
+                let outcome = self.deny(&request, DeniedBy::Policy, reason).await?;
+                Ok((request, outcome))
+            }
+        }
+    }
+
+    /// The call was not run: `tool.denied`, and the model gets a result
+    /// that says it was denied and why. The run goes on.
+    async fn deny(
+        &mut self,
+        request: &CallRequest,
+        by: DeniedBy,
+        reason: String,
+    ) -> Result<ToolOutcome, AdapterError> {
+        self.totals.denied += 1;
+        self.emit(Kind::ToolDenied(ToolDenied {
+            call: request.call.clone(),
+            tool: request.tool.clone(),
+            by,
+            reason: reason.clone(),
+        }))
+        .await?;
+        Ok(ToolOutcome {
+            output: reason,
+            error: None,
+            duration_ms: 0,
+            truncated: false,
+        })
+    }
+
+    /// The usage event of a turn, and the totals it adds.
+    async fn emit_usage(&mut self, usage: Option<TurnUsage>) -> Result<(), AdapterError> {
         if let Some(usage) = usage {
-            self.totals.turns += 1;
             self.totals.input += usage.input;
             self.totals.output += usage.output;
             self.totals.cost_micros = add_costs(self.totals.cost_micros, usage.cost_micros);
@@ -300,10 +464,6 @@ impl Run {
             }))
             .await?;
         }
-        self.conversation.push(Message {
-            role: Role::Assistant,
-            parts: vec![Part::Text { text }],
-        });
         Ok(())
     }
 
@@ -370,11 +530,20 @@ impl Run {
     fn model_conversation(&self) -> Vec<Message> {
         self.conversation.clone()
     }
+}
 
-    /// The tools of the run. They get ready at step 2, with the tool call
-    /// tasks; a plain run has none to name to the model yet.
-    fn tools(&self) -> Vec<ToolSpec> {
-        Vec::new()
+/// The built-in default of P12: a read-only tool is allowed, every other
+/// tool asks. It applies when there is no policy, and when no rule
+/// matched.
+fn built_in_default(read_only: bool) -> Decision {
+    if read_only {
+        Decision::Allow {
+            allowed_by: AllowedBy::Default,
+        }
+    } else {
+        Decision::Ask {
+            rule: Rule::Default,
+        }
     }
 }
 
