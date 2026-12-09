@@ -205,6 +205,7 @@ async fn execute(
     let buffer = Arc::clone(&kept);
     let thread_stop = Arc::clone(&stop);
     std::thread::spawn(move || {
+        LIVE_READERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut chunk = [0u8; 8 * 1024];
         let mut keeper = OutputKeeper::new();
         let mut pending: Vec<u8> = Vec::new();
@@ -240,6 +241,7 @@ async fn execute(
         drop(taken);
         drop(pipe);
         let _ = read_done.send(());
+        LIVE_READERS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
     });
 
     // The time limit is around the command, and the run's cancel flag
@@ -393,6 +395,21 @@ fn set_nonblocking(file: &std::fs::File, on: bool) -> std::io::Result<()> {
         return Err(std::io::Error::last_os_error());
     }
     Ok(())
+}
+
+/// How many reader threads of shell calls are alive now. Built only
+/// for tests: the claim that a call leaves no reader behind needs a
+/// count every platform answers the same way, and `ps -M` is a BSD
+/// option a Linux `ps` rejects — its output would be empty, the count
+/// zero, and the claim would pass unchecked.
+#[cfg(test)]
+static LIVE_READERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// How many reader threads of shell calls are alive now. Built only
+/// for tests.
+#[cfg(test)]
+fn live_readers() -> usize {
+    LIVE_READERS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// How many bytes the tail keeps at most: ten thousand characters
@@ -912,11 +929,15 @@ mod tests {
 
     /// A command that leaves a child behind holding the pipe is
     /// answered quickly, and the call leaves no reader thread behind
-    /// once it has answered: the thread count is what it was.
+    /// once it has answered: the crate's own count of live readers is
+    /// what it was. The count is an atomic in the crate, so the claim
+    /// is checked the same way on every platform (`ps -M` is BSD-only;
+    /// a Linux `ps` would come back empty and the claim would pass
+    /// unchecked).
     #[test]
     fn a_call_answers_even_when_a_child_holds_the_pipe() {
         let dir = TestDir::new();
-        let threads_before = count_threads();
+        let readers_before = live_readers();
         let started = std::time::Instant::now();
         let answer = run(
             dir.path(),
@@ -937,10 +958,10 @@ mod tests {
             .expect("the background sleep's pid is in the output");
         let ends_the_sleep = EndByPid(sleep_pid);
         // The reader stopped when the call was answered: within a few
-        // seconds the thread count is what it was.
+        // seconds the count of live readers is what it was.
         let mut no_thread_left = false;
         for _ in 0..30 {
-            if count_threads() <= threads_before {
+            if live_readers() <= readers_before {
                 no_thread_left = true;
                 break;
             }
@@ -961,22 +982,6 @@ mod tests {
                 libc::kill(self.0, libc::SIGKILL);
             }
         }
-    }
-
-    /// How many threads this process runs, as `ps -M` lists them.
-    fn count_threads() -> usize {
-        let pid = std::process::id().to_string();
-        let listed = std::process::Command::new("/bin/ps")
-            .arg("-M")
-            .arg("-p")
-            .arg(&pid)
-            .output()
-            .expect("ps lists the threads of this process");
-        let text = String::from_utf8_lossy(&listed.stdout);
-        text.lines()
-            .skip(1)
-            .filter(|row| row.split_whitespace().nth(1) == Some(pid.as_str()))
-            .count()
     }
 
     /// The keeper holds a hundred megabytes down to its caps: about
