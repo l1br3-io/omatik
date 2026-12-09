@@ -467,11 +467,10 @@ mod tests {
     fn a_dot_dot_beyond_the_start_of_a_relative_path_stays() {
         // With `proj` the working directory, `../../x` walks out of it
         // and stops there: `../x`, not `x`.
-        let policy = Policy::parse(
-            "[[rules]]\ntool = \"write_file\"\npath = \"../x\"\ndecision = \"deny\"",
-        )
-        .expect("a good file")
-        .with_working_directory("proj");
+        let policy =
+            Policy::parse("[[rules]]\ntool = \"write_file\"\npath = \"../x\"\ndecision = \"deny\"")
+                .expect("a good file")
+                .with_working_directory("proj");
         assert_eq!(
             policy.decide(&call("write_file", &[("path", "../../x")]), false),
             Decision::Deny {
