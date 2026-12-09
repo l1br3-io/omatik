@@ -1061,7 +1061,10 @@ mod tests {
             "the handed variable arrives: {}",
             outcome.output
         );
-        let canary_name = canary[0].0.clone();
+        let canary_name = canary
+            .first()
+            .map(|(name, _)| name.clone())
+            .unwrap_or_default();
         assert!(
             !outcome.output.contains(&canary_name),
             "THE CANARY LEAKED INTO THE COMMAND: {} contains {}",
