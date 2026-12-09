@@ -7,6 +7,9 @@ pub mod settings;
 pub mod sse;
 pub mod wire;
 
+#[cfg(feature = "testing")]
+pub mod testing;
+
 pub mod prelude {
     //! The items a user of this crate almost always names.
 

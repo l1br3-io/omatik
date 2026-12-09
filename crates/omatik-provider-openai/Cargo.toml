@@ -13,3 +13,14 @@ path = "../omatik-core"
 
 [dependencies.serde_json]
 workspace = true
+
+[features]
+# The fake model server of `testing.rs`. Off by default, never on in a
+# release build; the tests of this crate and of `cli`, `chat` and `serve`
+# turn it on through their dev-dependency on this crate.
+testing = []
+
+[dev-dependencies]
+# The crate itself, with the `testing` feature on, so the tests of the
+# fake server compile and run. The normal build keeps the feature off.
+omatik-provider-openai = { path = ".", features = ["testing"] }
