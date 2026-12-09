@@ -570,6 +570,38 @@ mod tests {
     }
 
     #[test]
+    fn a_bare_star_names_every_tool_and_a_mid_star_is_ordinary() {
+        // `*` alone: every tool is named, the built-ins included.
+        let policy =
+            Policy::parse("[[rules]]\ntool = \"*\"\ndecision = \"deny\"").expect("a good file");
+        for tool in ["shell", "read_file", "mcp__github__pulls"] {
+            assert_eq!(
+                policy.decide(&call(tool, &[]), false),
+                Decision::Deny {
+                    reason: String::from("denied by rule 1")
+                },
+                "`{tool}` is named by the bare star"
+            );
+        }
+        // A star in the middle of a name is an ordinary character:
+        // only the tool called `a*b` is named.
+        let policy =
+            Policy::parse("[[rules]]\ntool = \"a*b\"\ndecision = \"deny\"").expect("a good file");
+        assert_eq!(
+            policy.decide(&call("a*b", &[]), false),
+            Decision::Deny {
+                reason: String::from("denied by rule 1")
+            }
+        );
+        assert_eq!(
+            policy.decide(&call("axb", &[]), false),
+            Decision::Ask {
+                rule: Rule::Default
+            }
+        );
+    }
+
+    #[test]
     fn the_trait_hands_the_core_the_rule_that_matched() {
         let policy = Policy::parse(
             "[[rules]]\ntool = \"shell\"\ncommand = \"cargo *\"\ndecision = \"allow\"",
