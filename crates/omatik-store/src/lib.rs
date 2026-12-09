@@ -71,7 +71,7 @@ pub enum StoreError {
     /// error shows of the text is cut to 240 characters and has its
     /// control characters written as their escapes, the way the events
     /// module shows text that came from a line.
-    #[error("not a run id: {}", sanitized(&run))]
+    #[error("not a run id: {}", sanitized(run))]
     BadRunId {
         /// The text that is not a run id.
         run: String,
@@ -128,32 +128,6 @@ pub mod prelude {
     pub use crate::{SessionStore, StoreError};
 }
 
-#[cfg(test)]
-mod tests {
-    use crate::StoreError;
-
-    /// A bad run id comes from a caller, and what an error shows of it
-    /// must not carry a terminal escape or 640 bytes of it: the text is
-    /// cut and its control characters are written as their escapes, the
-    /// way the events module shows text that came from a line.
-    #[test]
-    fn a_bad_run_id_is_cut_and_its_control_characters_are_escaped() {
-        let run = format!("{}\u{1b}[31m", "x".repeat(640));
-        let error = StoreError::BadRunId { run };
-        let shown = error.to_string();
-        assert!(
-            !shown.contains('\u{1b}'),
-            "the text holds a raw escape: {shown:?}"
-        );
-        assert!(shown.starts_with("not a run id: "));
-        assert!(shown.ends_with("..."), "the text was not cut: {shown:?}");
-        assert!(
-            shown.chars().count() <= 240 + "not a run id: ".chars().count(),
-            "the text is longer than the cut allows: {shown:?}"
-        );
-    }
-}
-
 /// The longest text an error shows of caller-supplied text, the `...` it
 /// ends with when cut included.
 const ERROR_TEXT_LIMIT: usize = 240;
@@ -199,5 +173,31 @@ impl Store for SessionStore {
             .read_lines(run)
             .map_err(|error| AdapterError::new(error.to_string()));
         Box::pin(std::future::ready(result))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::StoreError;
+
+    /// A bad run id comes from a caller, and what an error shows of it
+    /// must not carry a terminal escape or 640 bytes of it: the text is
+    /// cut and its control characters are written as their escapes, the
+    /// way the events module shows text that came from a line.
+    #[test]
+    fn a_bad_run_id_is_cut_and_its_control_characters_are_escaped() {
+        let run = format!("{}\u{1b}[31m", "x".repeat(640));
+        let error = StoreError::BadRunId { run };
+        let shown = error.to_string();
+        assert!(
+            !shown.contains('\u{1b}'),
+            "the text holds a raw escape: {shown:?}"
+        );
+        assert!(shown.starts_with("not a run id: "));
+        assert!(shown.ends_with("..."), "the text was not cut: {shown:?}");
+        assert!(
+            shown.chars().count() <= 240 + "not a run id: ".chars().count(),
+            "the text is longer than the cut allows: {shown:?}"
+        );
     }
 }
