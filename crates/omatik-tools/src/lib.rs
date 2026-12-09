@@ -224,7 +224,7 @@ impl Tools for Builtin {
     fn run(
         &self,
         request: &CallRequest,
-        _cancel: Cancel,
+        cancel: Cancel,
     ) -> omatik_core::adapter::BoxFut<'static, ToolOutcome> {
         let started = Instant::now();
         let cwd = self.cwd.clone();
@@ -232,7 +232,7 @@ impl Tools for Builtin {
         let name = request.tool.clone();
         let arguments = request.arguments.clone();
         Box::pin(async move {
-            let answer = run_one(&name, &arguments, &cwd, &environment).await;
+            let answer = run_one(&name, &arguments, &cwd, &environment, &cancel).await;
             let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
             match answer {
                 Ok(answer) => ToolOutcome {
@@ -258,11 +258,12 @@ async fn run_one(
     arguments: &serde_json::Map<String, Value>,
     cwd: &Path,
     environment: &[(String, String)],
+    cancel: &Cancel,
 ) -> Result<Answer, ToolError> {
     match name {
         edit_file::NAME => edit_file::run(arguments, cwd).await,
         read_file::NAME => read_file::run(arguments, cwd).await,
-        shell::NAME => shell::run(arguments, cwd, environment).await,
+        shell::NAME => shell::run(arguments, cwd, environment, cancel).await,
         write_file::NAME => write_file::run(arguments, cwd).await,
         other => Err(ToolError::UnknownTool {
             name: other.to_owned(),

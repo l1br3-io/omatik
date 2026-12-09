@@ -15,10 +15,10 @@ use std::io::Read;
 use std::os::unix::io::FromRawFd;
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
-use std::process::Stdio;
+use std::process::{ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
 
-use omatik_core::adapter::ToolSpec;
+use omatik_core::adapter::{Cancel, ToolSpec};
 use serde_json::Value;
 
 use crate::{Answer, ToolError};
@@ -83,6 +83,7 @@ pub(crate) async fn run(
     arguments: &serde_json::Map<String, Value>,
     cwd: &Path,
     environment: &[(String, String)],
+    cancel: &Cancel,
 ) -> Result<Answer, ToolError> {
     let command = crate::string_arg(arguments, NAME, "command")?;
     let dir = match arguments.get("cwd") {
@@ -102,7 +103,7 @@ pub(crate) async fn run(
         NAME,
         "timeout",
     )?;
-    execute(command, &dir, timeout_secs, environment).await
+    execute(command, &dir, timeout_secs, environment, cancel).await
 }
 
 /// Runs one command and collects its output.
@@ -111,6 +112,7 @@ async fn execute(
     dir: &Path,
     timeout_secs: u32,
     environment: &[(String, String)],
+    cancel: &Cancel,
 ) -> Result<Answer, ToolError> {
     let mut shell = tokio::process::Command::new("/bin/sh");
     shell.arg("-c").arg(command).current_dir(dir);
@@ -205,31 +207,40 @@ async fn execute(
         let _ = read_done.send(());
     });
 
-    // The time limit is around the command: when it lapses, the whole
-    // group is killed, and the answer is the output so far.
+    // The time limit is around the command, and the run's cancel flag
+    // is looked at while the command runs: when either one lands, the
+    // whole group is killed and the answer is the output so far. The
+    // wait is cut into short slices; `Child::wait` is cancel safe, so
+    // no exit status is ever lost between them.
+    let limit = std::time::Duration::from_secs(u64::from(timeout_secs));
+    let started_at = std::time::Instant::now();
+    let poll = std::time::Duration::from_millis(50);
     let mut timed_out = false;
-    let wait_result = tokio::time::timeout(
-        std::time::Duration::from_secs(u64::from(timeout_secs)),
-        child.wait(),
-    )
-    .await;
-    let status = match wait_result {
-        Ok(result) => result.map_err(|cause| ToolError::Spawn {
-            tool: NAME,
-            command: command.to_owned(),
-            cause: cause.to_string(),
-        })?,
-        Err(_elapsed) => {
-            timed_out = true;
-            kill_group(&mut child);
-            // The group is gone, so the pipe ends at once and the
-            // reading thread finishes; the child is reaped so no zombie
-            // is left behind.
-            child.wait().await.map_err(|cause| ToolError::Spawn {
-                tool: NAME,
-                command: command.to_owned(),
-                cause: cause.to_string(),
-            })?
+    let mut cancelled = false;
+    let status = loop {
+        let waited = started_at.elapsed();
+        let slice = poll.min(limit.saturating_sub(waited));
+        let slice_result = tokio::time::timeout(slice, child.wait()).await;
+        match slice_result {
+            Ok(result) => {
+                break result.map_err(|cause| ToolError::Spawn {
+                    tool: NAME,
+                    command: command.to_owned(),
+                    cause: cause.to_string(),
+                })?;
+            }
+            Err(_slice_over) => {
+                if cancel.is_cancelled() {
+                    cancelled = true;
+                    kill_group(&mut child);
+                    break reaped(&mut child, command).await?;
+                }
+                if waited >= limit {
+                    timed_out = true;
+                    kill_group(&mut child);
+                    break reaped(&mut child, command).await?;
+                }
+            }
         }
     };
     // The child is reaped: a later drop of the guard must not signal a
@@ -276,12 +287,25 @@ async fn execute(
     output.push('\n');
     let mut answer = Answer::plain(output);
     answer.truncated = truncated;
-    if timed_out {
+    if cancelled {
+        answer.error = Some("the run was cancelled and the command was killed".to_owned());
+    } else if timed_out {
         answer.error = Some(format!(
             "the command timed out after {timeout_secs} seconds and was killed"
         ));
     }
     Ok(answer)
+}
+
+/// Waits the child out after its group was killed, so no zombie is
+/// left behind. The group is gone, so the pipe ends at once and the
+/// reading thread finishes.
+async fn reaped(child: &mut tokio::process::Child, command: &str) -> Result<ExitStatus, ToolError> {
+    child.wait().await.map_err(|cause| ToolError::Spawn {
+        tool: NAME,
+        command: command.to_owned(),
+        cause: cause.to_string(),
+    })
 }
 
 /// Kills the child's whole process group: the command and everything
@@ -333,7 +357,7 @@ mod tests {
     }
 
     fn run(dir: &Path, arguments: serde_json::Value) -> Result<Answer, ToolError> {
-        block_on(super::run(&as_map(arguments), dir, &[]))
+        block_on(super::run(&as_map(arguments), dir, &[], &Cancel::new()))
     }
 
     /// How many descriptors this process holds, as `/dev/fd` lists
@@ -451,6 +475,7 @@ mod tests {
                     &as_map(serde_json::json!({ "command": "/bin/cat" })),
                     dir.path(),
                     &[],
+                    &Cancel::new(),
                 ),
             )
             .await
@@ -502,6 +527,7 @@ mod tests {
                     })),
                     dir.path(),
                     &[],
+                    &Cancel::new(),
                 ),
             )
             .await
@@ -588,6 +614,7 @@ mod tests {
                     &as_map(serde_json::json!({ "command": command })),
                     dir.path(),
                     &[],
+                    &Cancel::new(),
                 ),
             )
             .await
@@ -617,6 +644,70 @@ mod tests {
             }
         }
         assert!(gone, "the sleep died with the dropped call");
+    }
+
+    /// A cancel ends a shell call at once: the call is answered with
+    /// the output so far and an error that says the run was cancelled,
+    /// and no process of the command is left behind.
+    #[test]
+    fn a_cancel_ends_a_shell_call_at_once() {
+        let dir = TestDir::new();
+        // The test's process id is in the sleep's argument, so the
+        // process is ours and no other test's.
+        let marker = format!("63.{}", std::process::id());
+        let command = format!("echo before; /bin/sleep {marker}; echo after");
+        let cancel = Cancel::new();
+        let thread_cancel = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            thread_cancel.cancel();
+        });
+        let started = std::time::Instant::now();
+        let answered = block_on(async {
+            let builtin = crate::Builtin::new(dir.path());
+            let call = CallRequest {
+                call: "call_1".to_owned(),
+                tool: "shell".to_owned(),
+                arguments: as_map(serde_json::json!({ "command": command })),
+            };
+            tokio::time::timeout(Duration::from_secs(5), builtin.run(&call, cancel.clone())).await
+        });
+        let outcome = answered.expect("the cancelled call answers within five seconds");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "the cancel ends the call at once, not after the sleep: {:?}",
+            started.elapsed()
+        );
+        let error = outcome.error.expect("a cancelled call is an error");
+        assert!(error.contains("cancel"), "{error}");
+        assert!(
+            outcome.output.contains("before"),
+            "the output so far is the answer: {}",
+            outcome.output
+        );
+        assert!(
+            !outcome.output.contains("after"),
+            "nothing after the cancel is waited for: {}",
+            outcome.output
+        );
+        // No process is left: within five seconds nothing with the
+        // marker may exist, and whatever is found is killed by its pid.
+        let mut gone = false;
+        for _ in 0..50 {
+            if pid_with_argument(&marker).is_none() {
+                gone = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        if let Some(pid) = pid_with_argument(&marker) {
+            // SAFETY: ending this test's own leftover sleep by its pid;
+            // SIGKILL writes nothing.
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+            }
+        }
+        assert!(gone, "no process of the command is left");
     }
 
     /// A `timeout` over 3,600 is an error.
