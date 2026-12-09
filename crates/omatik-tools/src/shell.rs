@@ -138,15 +138,20 @@ async fn execute(
         });
     }
     let (read_fd, write_fd) = (fds[0], fds[1]);
+    // The read end is owned from here on: the `File` closes it on every
+    // path, including a spawn that fails.
+    // SAFETY: `read_fd` is the pipe's read end, open and owned by no
+    // one else; the `File` is its only owner from now on.
+    let pipe_read = unsafe { std::fs::File::from_raw_fd(read_fd) };
     // SAFETY: `libc::dup` gives a new descriptor for the pipe's write
     // end, or a negative number and no new descriptor to own.
     let second_write = unsafe { libc::dup(write_fd) };
     if second_write < 0 {
         let cause = format!("a second write end: {}", std::io::Error::last_os_error());
-        // SAFETY: both descriptors are the pipe's ends, open and owned
-        // by no one else; closing them leaves nothing dangling.
+        // SAFETY: `write_fd` is the pipe's write end, open and owned by
+        // no one else; closing it leaves nothing dangling, and the read
+        // end is closed when `pipe_read` drops.
         unsafe {
-            libc::close(read_fd);
             libc::close(write_fd);
         }
         return Err(ToolError::Spawn {
@@ -177,9 +182,7 @@ async fn execute(
     // a time limit ends the wait without having to end the reading.
     let collected = Arc::new(Mutex::new(Vec::new()));
     let (read_done, read_finished) = std::sync::mpsc::channel();
-    // SAFETY: `read_fd` is the pipe's read end, open and owned by no
-    // one else; the `File` closes it when the thread is done with it.
-    let mut pipe = unsafe { std::fs::File::from_raw_fd(read_fd) };
+    let mut pipe = pipe_read;
     let buffer = Arc::clone(&collected);
     std::thread::spawn(move || {
         let mut chunk = [0u8; 8 * 1024];
@@ -304,6 +307,14 @@ mod tests {
 
     fn run(dir: &Path, arguments: serde_json::Value) -> Result<Answer, ToolError> {
         block_on(super::run(&as_map(arguments), dir, &[]))
+    }
+
+    /// How many descriptors this process holds, as `/dev/fd` lists
+    /// them. The list exists on macOS and on Linux.
+    fn count_open_fds() -> usize {
+        std::fs::read_dir("/dev/fd")
+            .expect("/dev/fd lists the open descriptors")
+            .count()
     }
 
     /// The answer ends with `exit status: 0` for a command that
@@ -477,6 +488,33 @@ mod tests {
             std::thread::sleep(Duration::from_millis(100));
         }
         assert!(gone, "the background sleep is gone");
+    }
+
+    /// A command that cannot start leaves no descriptor behind: ten
+    /// failed spawns do not add an entry to `/dev/fd`. Other tests run
+    /// beside this one, so a round whose count moved by a little is
+    /// retried; a real leak adds ten every round.
+    #[test]
+    fn a_failed_spawn_leaves_no_descriptor_open() {
+        let dir = TestDir::new();
+        for _ in 0..20 {
+            let before = count_open_fds();
+            for _ in 0..10 {
+                // The call fails: the directory does not exist, so the
+                // command cannot start at all.
+                let outcome = run(
+                    dir.path(),
+                    serde_json::json!({ "command": "/bin/true", "cwd": "no-such-directory" }),
+                );
+                assert!(outcome.is_err(), "a bad cwd cannot run a command");
+            }
+            let after = count_open_fds();
+            if after <= before {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("ten failed spawns left descriptors open");
     }
 
     /// A `timeout` over 3,600 is an error.
