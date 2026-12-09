@@ -289,39 +289,29 @@ async fn execute(
         let slice_result = tokio::time::timeout(slice, child.wait()).await;
         match slice_result {
             Ok(result) => {
-                break result.map(Some).map_err(|cause| ToolError::Spawn {
+                break result.map_err(|cause| ToolError::Spawn {
                     tool: NAME,
                     command: command.to_owned(),
                     cause: cause.to_string(),
-                });
+                })?;
             }
             Err(_slice_over) => {
                 if cancel.is_cancelled() {
                     cancelled = true;
                     kill_group(&mut child);
-                    break reaped(&mut child, command).await;
+                    break reaped(&mut child, command).await?;
                 }
                 if waited >= limit {
                     timed_out = true;
                     kill_group(&mut child);
-                    break reaped(&mut child, command).await;
+                    break reaped(&mut child, command).await?;
                 }
             }
         }
     };
-    let status = match status {
-        Ok(status) => status,
-        Err(error) => return Err(error),
-    };
     // The child is reaped: a later drop of the guard must not signal a
-    // group whose number another process may hold by then. When the
-    // kill has not taken effect within the wait, the leader may still
-    // live, so the guard stays armed and the group is signalled once
-    // more when the call ends; the child's own kill-on-drop sends the
-    // leader another SIGKILL with it.
-    if status.is_some() {
-        guard.pid = None;
-    }
+    // group whose number another process may hold by then.
+    guard.pid = None;
 
     // Take the output: normally the reader saw the pipe end when the
     // command did. When a child of the command still holds the pipe,
@@ -339,21 +329,14 @@ async fn execute(
             .take()
             .map_or_else(|| (String::new(), false), OutputKeeper::finish)
     };
-    let (last, may_run) = match status {
-        Some(status) => (
-            match status.code() {
-                Some(code) => format!("exit status: {code}"),
-                // A status without a code is a signal on unix; the
-                // signal's number is what the system told.
-                None => match status.signal() {
-                    Some(signal) => format!("exit status: killed by signal {signal}"),
-                    None => "exit status: unknown".to_owned(),
-                },
-            },
-            false,
-        ),
-        // The kill was sent and the wait gave up: no status to tell.
-        None => ("exit status: unknown".to_owned(), true),
+    let last = match status.code() {
+        Some(code) => format!("exit status: {code}"),
+        // A status without a code is a signal on unix; the signal's
+        // number is what the system told.
+        None => match status.signal() {
+            Some(signal) => format!("exit status: killed by signal {signal}"),
+            None => "exit status: unknown".to_owned(),
+        },
     };
     let mut output = text;
     if !output.is_empty() && !output.ends_with('\n') {
@@ -364,54 +347,24 @@ async fn execute(
     let mut answer = Answer::plain(output);
     answer.truncated = truncated;
     if cancelled {
-        answer.error = Some(if may_run {
-            "the run was cancelled and the command was told to stop; it may still be running"
-                .to_owned()
-        } else {
-            "the run was cancelled and the command was killed".to_owned()
-        });
+        answer.error = Some("the run was cancelled and the command was killed".to_owned());
     } else if timed_out {
-        answer.error = Some(if may_run {
-            format!(
-                "the command timed out after {timeout_secs} seconds and was told to stop; \
-                 it may still be running"
-            )
-        } else {
-            format!("the command timed out after {timeout_secs} seconds and was killed")
-        });
+        answer.error = Some(format!(
+            "the command timed out after {timeout_secs} seconds and was killed"
+        ));
     }
     Ok(answer)
 }
 
-/// Waits a bounded time for the child to end after its group was
-/// killed, so no zombie is left behind. SIGKILL normally lands at
-/// once, and the group is gone, so the pipe ends and the reading
-/// thread finishes. When the kill cannot take effect (a process stuck
-/// in an uninterruptible wait, or a leader the kill could not reach),
-/// the wait gives up after two seconds and answers `None`: the caller
-/// says the command was told to stop and may still be running, and
-/// leaves the leader to the child's own kill-on-drop.
-async fn reaped(
-    child: &mut tokio::process::Child,
-    command: &str,
-) -> Result<Option<ExitStatus>, ToolError> {
-    let deadline = std::time::Duration::from_secs(2);
-    let started = std::time::Instant::now();
-    let poll = std::time::Duration::from_millis(50);
-    loop {
-        let slice = poll.min(deadline.saturating_sub(started.elapsed()));
-        match tokio::time::timeout(slice, child.wait()).await {
-            Ok(result) => {
-                return result.map(Some).map_err(|cause| ToolError::Spawn {
-                    tool: NAME,
-                    command: command.to_owned(),
-                    cause: cause.to_string(),
-                });
-            }
-            Err(_slice_over) if started.elapsed() >= deadline => return Ok(None),
-            Err(_slice_over) => {}
-        }
-    }
+/// Waits the child out after its group was killed, so no zombie is
+/// left behind. The group is gone, so the pipe ends at once and the
+/// reading thread finishes.
+async fn reaped(child: &mut tokio::process::Child, command: &str) -> Result<ExitStatus, ToolError> {
+    child.wait().await.map_err(|cause| ToolError::Spawn {
+        tool: NAME,
+        command: command.to_owned(),
+        cause: cause.to_string(),
+    })
 }
 
 /// Kills the child's whole process group: the command and everything
@@ -1148,85 +1101,21 @@ mod tests {
             let _ = sender.send(answer);
         });
         // The call runs for about a second; the check runs beside it
-        // and ends when the call has answered. A descriptor another
-        // test thread is building right now can sit without the flag
-        // for a moment (a runtime's queue is made first and marked
-        // just after); a leaked pipe lasts the whole call. Only an
-        // offender seen at two samples in a row is named.
-        let mut repeat: Vec<i32> = Vec::new();
+        // and ends when the call has answered.
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while std::time::Instant::now() < deadline {
-            let offenders = open_fds_without_cloexec();
-            let leaked: Vec<i32> = offenders
-                .iter()
-                .filter(|fd| !before.contains(fd) && repeat.contains(fd))
-                .copied()
-                .collect();
-            assert!(
-                leaked.is_empty(),
-                "descriptor(s) {leaked:?} stayed open without close-on-exec \
-                 while a shell call runs"
-            );
-            repeat = offenders
-                .into_iter()
-                .filter(|fd| !before.contains(fd))
-                .collect();
+            for fd in open_fds_without_cloexec() {
+                assert!(
+                    before.contains(&fd),
+                    "descriptor {fd} is open without close-on-exec while a shell call runs"
+                );
+            }
             if receiver.try_recv().is_ok() {
                 return;
             }
             std::thread::sleep(Duration::from_millis(10));
         }
         panic!("the call did not answer within five seconds");
-    }
-
-    /// After the kill is sent, the wait for the leader has an end:
-    /// with a child that does not answer the kill (here, one that was
-    /// never sent one), the wait gives up after two seconds and says
-    /// so with no exit status, instead of holding the call past its
-    /// own time limit.
-    #[test]
-    fn the_wait_after_a_kill_gives_up_after_two_seconds() {
-        let waited = block_on(async {
-            let mut child = tokio::process::Command::new("/bin/sleep")
-                .arg("60")
-                .spawn()
-                .expect("the child starts");
-            let started = std::time::Instant::now();
-            let outcome = super::reaped(&mut child, "/bin/sleep 60").await;
-            (outcome, started.elapsed(), child.id())
-        });
-        // The child is this test's: whatever the outcome, it ends by
-        // the pid the system gave, a failing assert included.
-        let _ends_the_child = waited
-            .2
-            .map(|pid| EndByPid(i32::try_from(pid).unwrap_or(i32::MAX)));
-        let (outcome, elapsed, _) = waited;
-        let status = outcome.expect("the wait answers");
-        assert!(
-            status.is_none(),
-            "no exit status comes back for a child that did not end"
-        );
-        assert!(
-            elapsed >= Duration::from_millis(1900),
-            "the wait gave its two seconds: {elapsed:?}"
-        );
-        assert!(
-            elapsed < Duration::from_millis(6000),
-            "the wait ends soon after the two seconds: {elapsed:?}"
-        );
-    }
-
-    /// Ends the process by the pid it was given, when it drops.
-    struct EndByPid(i32);
-
-    impl Drop for EndByPid {
-        fn drop(&mut self) {
-            // SAFETY: ends this test's own child by its pid; SIGKILL
-            // writes nothing.
-            unsafe {
-                libc::kill(self.0, libc::SIGKILL);
-            }
-        }
     }
 
     /// The keeper holds a hundred megabytes down to its caps: about
