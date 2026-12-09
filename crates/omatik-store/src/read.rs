@@ -435,16 +435,21 @@ fn last_complete_line(
             path: path.to_owned(),
             source,
         })?;
-    String::from_utf8(bytes).map(Some).map_err(|_| {
-        // The last complete line cannot be read as text: count its
-        // number with a full pass, only for this error.
-        let number = count_lines(file, path).unwrap_or(0);
-        StoreError::BadLine {
-            run: run.to_owned(),
-            line: number,
-            reason: "the line is not UTF-8".to_owned(),
+    let line = match String::from_utf8(bytes) {
+        Ok(line) => line,
+        Err(_) => {
+            // The last complete line cannot be read as text: count its
+            // number with a full pass, only for this error. The count's
+            // own failure is an error, not a line 0.
+            let number = count_lines(file, path)?;
+            return Err(StoreError::BadLine {
+                run: run.to_owned(),
+                line: number,
+                reason: "the line is not UTF-8".to_owned(),
+            });
         }
-    })
+    };
+    Ok(Some(line))
 }
 
 /// The file's complete lines, counted: one per newline, in pieces of
