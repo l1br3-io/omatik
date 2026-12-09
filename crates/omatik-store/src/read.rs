@@ -130,8 +130,9 @@ impl SessionStore {
     /// reads as no events, so the listing skips it.
     ///
     /// # Errors
-    /// When the file cannot be read, or its first complete line is not a
-    /// `run.started`.
+    /// When the file cannot be read, its first complete line is not a
+    /// `run.started`, its last complete line is not UTF-8, or a complete
+    /// line of it is longer than the cap a reader takes.
     fn summary_of(&self, run: &str) -> Result<Option<RunSummary>, StoreError> {
         let path = session_path(&self.root, run)?;
         let mut file = File::open(&path).map_err(|source| StoreError::Io {
@@ -335,8 +336,9 @@ impl<'reader, R: Read> LineReader<'reader, R> {
 /// the last newline are half a line and are dropped. None when the file
 /// holds no complete line. Reading goes backwards from the end a window
 /// at a time, so a long run's body is never read; a last complete line
-/// longer than [`LINE_CAP`] is refused, and counting its number runs a
-/// full pass over the file only for that error.
+/// longer than [`LINE_CAP`] is refused, and a last complete line that
+/// is not UTF-8 is refused too. Counting the refused line's number runs
+/// a full pass over the file, for either error.
 fn last_complete_line(
     file: &mut File,
     path: &Path,
