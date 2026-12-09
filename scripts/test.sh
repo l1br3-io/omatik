@@ -16,16 +16,21 @@ set -euo pipefail
 
 tmp="" # the selftest's throwaway tree; cleaned by the EXIT trap
 
-plan() {
+# one fills CMD with the argv of the single cargo command the given
+# arguments select. A plain word is one argument, whatever it holds.
+# Errors print to stderr and return 1, naming the path. With no argument
+# the first of the two workspace commands is selected.
+one() {
+    CMD=()
     if [ "$#" -eq 0 ] || [ -z "${1:-}" ]; then
-        printf 'cargo test --workspace\ncargo test --workspace --all-features\n'
+        CMD=(cargo test --workspace)
         return 0
     fi
     local path="$1"
     case "$path" in
         # A plain word (no slash) is a test-name filter.
         */*) ;;
-        *) echo "cargo test --workspace $path"; return 0 ;;
+        *) CMD=(cargo test --workspace "$path"); return 0 ;;
     esac
     if [ ! -e "$path" ]; then
         echo "test: no such path: $path" >&2
@@ -40,7 +45,7 @@ plan() {
     local after="${rest#"$crate"}"
     after="${after#/}"
     if [ -z "$after" ]; then
-        echo "cargo test -p $crate"
+        CMD=(cargo test -p "$crate")
         return 0
     fi
     if [ -f "$path" ]; then
@@ -50,15 +55,16 @@ plan() {
         esac
         case "$after" in
             src/lib.rs | src/main.rs)
-                echo "cargo test -p $crate"
+                CMD=(cargo test -p "$crate")
                 ;;
             tests/*.rs)
-                echo "cargo test -p $crate --test ${after#tests/}" | sed 's/\.rs$//'
+                local stem="${after#tests/}"
+                CMD=(cargo test -p "$crate" --test "${stem%.rs}")
                 ;;
             src/*.rs | src/*/*.rs)
                 local mod="${after#src/}"
                 mod="${mod%.rs}"
-                echo "cargo test -p $crate --lib ${mod//\//::}"
+                CMD=(cargo test -p "$crate" --lib "${mod//\//::}")
                 ;;
             *)
                 echo "test: no test rule for path: $path" >&2
@@ -70,11 +76,11 @@ plan() {
     # A directory.
     case "$after" in
         src)
-            echo "cargo test -p $crate"
+            CMD=(cargo test -p "$crate")
             ;;
         src/*)
             local mod="${after#src/}"
-            echo "cargo test -p $crate --lib ${mod//\//::}"
+            CMD=(cargo test -p "$crate" --lib "${mod//\//::}")
             ;;
         *)
             echo "test: no test rule for path: $path" >&2
@@ -83,15 +89,28 @@ plan() {
     esac
 }
 
+# plan prints the commands the given arguments select, one per line, the
+# same text as ever. With no argument it prints both workspace commands.
+plan() {
+    if [ "$#" -eq 0 ] || [ -z "${1:-}" ]; then
+        printf 'cargo test --workspace\ncargo test --workspace --all-features\n'
+        return 0
+    fi
+    one "$@" || return 1
+    printf '%s\n' "${CMD[*]}"
+}
+
 run() {
-    local out cmd st=0
-    out=$(plan "$@") || return 1
-    while IFS= read -r cmd; do
-        eval "$cmd" || {
-            st=$?
-            break
-        }
-    done <<<"$out"
+    local st=0
+    if [ "$#" -eq 0 ] || [ -z "${1:-}" ]; then
+        CMD=(cargo test --workspace)
+        "${CMD[@]}" || { st=$?; return "$st"; }
+        CMD=(cargo test --workspace --all-features)
+        "${CMD[@]}" || st=$?
+        return "$st"
+    fi
+    one "$@" || return 1
+    "${CMD[@]}" || st=$?
     return "$st"
 }
 
@@ -141,6 +160,28 @@ cargo test --workspace --all-features' "$out" "$st" 0
 
     out=$("$self" --dry-run shell 2>&1) && st=0 || st=$?
     check plain-word "cargo test --workspace shell" "$out" "$st" 0
+
+    # A plain word reaches cargo as one argument whatever it holds: a
+    # stand-in cargo prints its arguments, and nothing inside the word
+    # is evaluated.
+    mkdir -p "$tmp/bin"
+    cat > "$tmp/bin/cargo" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$@"
+EOF
+    chmod +x "$tmp/bin/cargo"
+    out=$(cd "$tmp" && PATH="$tmp/bin:$PATH" "$self" 'two words' 2>&1) && st=0 || st=$?
+    check plain-word-space 'test
+--workspace
+two words' "$out" "$st" 0
+    out=$(cd "$tmp" && PATH="$tmp/bin:$PATH" "$self" 'zzz; touch POC-TEST' 2>&1) && st=0 || st=$?
+    check plain-word-semicolon 'test
+--workspace
+zzz; touch POC-TEST' "$out" "$st" 0
+    if [ -e "$tmp/POC-TEST" ]; then
+        echo "selftest plain-word-semicolon failed: the word was evaluated, POC-TEST was created"
+        ok=1
+    fi
 
     out=$("$self" --dry-run "$tmp/crates/nope.rs" 2>&1) && st=0 || st=$?
     check missing "test: no such path: $tmp/crates/nope.rs" "$out" "$st" 1
