@@ -55,3 +55,22 @@ docs-check:
 # release build, so it is not part of `just check`.
 binary-size shape='default':
     @scripts/check_binary_size.sh {{shape}}
+
+# The full gate: fmt-check, clippy, test, size-check, docs-check, in
+# that order, stopping at the first that fails. Silent when all pass.
+check:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    quietly() {
+        local out st
+        out=$("$@" 2>&1) && st=0 || st=$?
+        if [ "$st" -ne 0 ]; then
+            printf '%s\n' "$out"
+            exit "$st"
+        fi
+    }
+    quietly just fmt-check
+    quietly just clippy
+    quietly just test
+    quietly just size-check
+    quietly just docs-check
