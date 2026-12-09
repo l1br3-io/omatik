@@ -13,10 +13,11 @@ use crate::paths::session_path;
 impl SessionStore {
     /// Appends one event to its run's file, as one line. The file is
     /// created when it is missing, with mode `0600`: only its owner reads
-    /// it. Every line is written straight through to the operating system
-    /// (an unbuffered file has nothing to flush), so a line is on disk
-    /// once its write answers. When the event is a run's last one, the
-    /// file is synced to disk.
+    /// it. Every line is written straight through to the operating
+    /// system (an unbuffered file has nothing to flush), so the
+    /// operating system holds every line once its write answers; the
+    /// file is on disk only when the run ends, which is when it is
+    /// synced.
     ///
     /// # Errors
     /// When the event cannot be written as a line, its run id is not one,
