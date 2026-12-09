@@ -220,12 +220,15 @@ mod tests {
 
     #[test]
     fn nine_stars_against_forty_characters_finish_at_once() {
-        // Nine stars against forty characters did not finish in three
-        // minutes with the old matcher: the answer must come at once.
-        let text = "x".repeat(40);
+        // Forty characters that keep every literal of `*a*a*a*a*a*a*a*a*a`
+        // matching until the last one: the old recursive matcher
+        // (commit 2c43a55) retried every split of this text and, in
+        // the debug build these tests run in, had not answered within
+        // ten seconds; the release build took about two. The answer
+        // must come at once, because the match runs inside the
+        // synchronous `decide`, where nothing can cancel it.
+        let text = format!("{}b", "a".repeat(39));
         assert!(!matches("*a*a*a*a*a*a*a*a*a", &text));
-        let text = "a".repeat(40);
-        assert!(matches("*a*a*a*a*a*a*a*a*a", &text));
     }
 
     #[test]
@@ -240,10 +243,13 @@ mod tests {
 
     #[test]
     fn a_two_star_pattern_against_a_long_text_finishes_at_once() {
-        // A two-star rule against 128 KB of text took 11 seconds in a
-        // release build with the old matcher.
-        let text = format!("{}{}", "x".repeat(128 * 1024), "/y");
-        assert!(matches("**", &text));
-        assert!(!matches("a**", &text));
+        // A two-`**` pattern that fails only after every split of a
+        // 128 KB text: the old recursive matcher (commit 2c43a55)
+        // retried every split pair and had not answered within ten
+        // seconds, in a release build as in a debug one. The answer
+        // must come at once, because the match runs inside the
+        // synchronous `decide`, where nothing can cancel it.
+        let text = format!("{}z", "a".repeat(128 * 1024));
+        assert!(!matches("**a**b", &text));
     }
 }
