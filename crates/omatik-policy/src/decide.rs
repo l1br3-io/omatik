@@ -403,6 +403,23 @@ mod tests {
     }
 
     #[test]
+    fn a_dot_inside_a_path_is_removed() {
+        // `src/./a.rs` is the same file as `src/a.rs`, so both are
+        // judged as the same text; a literal pattern tells them apart.
+        let policy = Policy::parse(
+            "[[rules]]\ntool = \"write_file\"\npath = \"/home/me/project/src/a.rs\"\ndecision = \"deny\"",
+        )
+        .expect("a good file")
+        .with_working_directory("/home/me/project");
+        assert_eq!(
+            policy.decide(&call("write_file", &[("path", "src/./a.rs")]), false),
+            Decision::Deny {
+                reason: String::from("denied by rule 1")
+            }
+        );
+    }
+
+    #[test]
     fn a_path_pattern_sees_the_dots_resolved() {
         let policy = Policy::parse(
             "[[rules]]\ntool = \"write_file\"\npath = \"/home/me/project/**\"\ndecision = \"deny\"",
