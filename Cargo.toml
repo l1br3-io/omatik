@@ -10,3 +10,10 @@ rust-version = "1.100"
 license = "Apache-2.0"
 
 [workspace.dependencies]
+
+[profile.release]
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+strip = true
+debug = false
