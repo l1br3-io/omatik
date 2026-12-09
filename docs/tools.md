@@ -27,13 +27,16 @@ Reads a text file and returns its lines, each with its number, as
 | `offset` | The first line to read, counting from 1. Default 1. |
 | `limit` | How many lines to read at most. Default 2,000, at most 2,000. |
 
-One call returns at most 2,000 lines and 64 KiB. When there is more, the
-answer ends with a line that says how many lines are left and names the
-`offset` for the next call, and the result is marked truncated. One line
-longer than 64 KiB is cut: the answer says which line was cut and that
-the rest of that line is not shown, and the result is marked truncated.
-An `offset` past the last line is answered with how many lines the file
-has and the word that there is no such line; it is not an error.
+One call returns at most 2,000 lines, and the numbered lines of one
+answer stay inside 64 KiB. When there is more, the answer ends with a
+line that says how many lines are left and names the `offset` for the
+next call, and the result is marked truncated. The lines that say what
+was cut are extra, so an answer can be somewhat longer than 64 KiB. One
+line longer than 64 KiB is cut: the answer says which line was cut and
+that the rest of that line is not shown, and the result is marked
+truncated. An `offset` past the last line is answered with how many
+lines the file has and the word that there is no such line; it is not
+an error.
 
 A file that is not text is refused: a NUL byte in the first 8 KiB makes
 it a binary file, and text that is not UTF-8 is refused too. A missing
@@ -53,7 +56,10 @@ Writes a text file, whole.
 
 Directories that are missing are made. What was at the path is
 overwritten, whole: nothing of the old content survives. A path that is
-a directory is an error.
+a directory is an error. A path that is not a regular file once its
+links are followed (a fifo, `/dev/null`) is refused without being
+opened; what was opened is judged too, so a path swapped for a fifo in
+between cannot hold the call.
 
 ## edit_file
 
@@ -69,7 +75,10 @@ Replaces one exact piece of text in a file.
 `old_string` must appear exactly once, unless `replace_all` is true.
 Zero matches, or two, is an error, and the file is left as it was: it is
 written only after the checks pass. The answer says how many places were
-replaced and on which line the first one is.
+replaced and on which line the first one is. A path that is a directory,
+or is not a regular file once its links are followed (a fifo,
+`/dev/null`), is refused without being opened; what was opened is judged
+too, so a path swapped for a fifo in between cannot hold the call.
 
 ## shell
 
@@ -96,7 +105,9 @@ many characters were left out.
 When the time limit lapses, the process group is killed: the command and
 everything it started that stayed in the group. A process that left the
 group (with `setsid`) survives. The answer is the output so far, with an
-error that says it timed out.
+error that says it timed out. If the kill cannot take effect, the call
+still answers after a short wait, and says the command was told to stop
+and may still be running.
 
 A cancelled run is answered at once: the process group is killed the
 same way, and the answer is the output so far, with an error that says
