@@ -1024,6 +1024,75 @@ fn the_cancel_handle_can_be_set_while_the_run_waits() {
     }
 }
 
+/// The cancel lands while the permission is being decided: the policy
+/// holds its decision until the test has set the flag, and the run is
+/// past the check after the turn and the check before the call, so the
+/// check after the policy answered is the one that stops the call.
+/// Nothing of the tool follows, and the run ends stopped.
+#[test]
+fn the_cancel_lands_while_the_permission_is_being_decided() {
+    let store = FakeStore::new();
+    let go = Arc::new(AtomicBool::new(false));
+    let cancel = Cancel::new();
+    let tools = FakeTools::new(vec![shell_spec()]);
+    let mut request = request_with(
+        vec![ScriptedTurn::Items(vec![
+            a_tool_call("call_1", "shell", "ls"),
+            TurnItem::Usage {
+                input: 600,
+                output: 8,
+                total: 608,
+                cost_micros: None,
+            },
+        ])],
+        &store,
+        Vec::new(),
+        None,
+        tools.clone(),
+        Some(Box::new(HeldPolicy {
+            go: Arc::clone(&go),
+        })),
+        None,
+    );
+    request.cancel = cancel.clone();
+    let finished = std::thread::spawn(move || block_on(run(request)));
+    // The `tool.call` is stored only after the check after the turn and
+    // the check before the call have run, and the policy holds the
+    // decision: the run is waiting inside the permission.
+    let mut spins = 0usize;
+    while !store
+        .events()
+        .iter()
+        .any(|event| matches!(event.kind(), Kind::ToolCall(_)))
+    {
+        spins += 1;
+        assert!(spins < 1_000_000, "the run never reached the permission");
+        std::thread::yield_now();
+    }
+    cancel.cancel();
+    go.store(true, Ordering::SeqCst);
+    let output = finished.join().expect("the run finished");
+
+    for event in store.events() {
+        assert!(
+            !matches!(
+                event.kind(),
+                Kind::ToolResult(_) | Kind::PermissionAsked(_) | Kind::HookRan(_)
+            ),
+            "nothing of the tool follows: {}",
+            event.to_line().expect("a stored event writes back")
+        );
+    }
+    let events = store.events();
+    let last = events.last().expect("the run wrote events");
+    match last.kind() {
+        Kind::RunCompleted(completed) => assert_eq!(completed.status, RunStatus::Stopped),
+        other => panic!("the last event is {other:?}"),
+    }
+    assert_eq!(output.status, RunStatus::Stopped);
+    assert!(tools.ran().is_empty(), "the tool never ran");
+}
+
 /// Case 8, the provider fails mid-turn: `error` with `fatal: true`, then
 /// `run.completed` with `failed`, last.
 #[test]
