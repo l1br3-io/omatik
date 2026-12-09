@@ -665,9 +665,9 @@ mod tests {
         let started = std::time::Instant::now();
         let waited = block_on(async {
             tokio::time::timeout(
-                Duration::from_secs(15),
+                Duration::from_secs(10),
                 super::run(
-                    &as_map(serde_json::json!({ "command": "/bin/cat" })),
+                    &as_map(serde_json::json!({ "command": "/bin/cat; echo read-done" })),
                     dir.path(),
                     &[],
                     &Cancel::new(),
@@ -678,10 +678,15 @@ mod tests {
         let answer = waited
             .expect("the command ends without waiting on standard input")
             .expect("the command runs");
-        assert!(answer.output.ends_with("exit status: 0\n"));
         assert!(
-            started.elapsed() < Duration::from_secs(15),
-            "the command did not wait for input"
+            answer.output.ends_with("read-done\nexit status: 0\n"),
+            "the command read standard input to its end: {}",
+            answer.output
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the read ended at once, whatever the harness holds: {:?}",
+            started.elapsed()
         );
     }
 
@@ -998,6 +1003,141 @@ mod tests {
         );
         assert!(body.starts_with('x'), "the head is from the start");
         assert!(body.contains("characters cut"), "the notice names the cut");
+    }
+
+    /// The command gets exactly the environment the host hands the
+    /// tool. That `env_clear()` is what keeps this test process's own
+    /// variables out is held in a child test process that carries a
+    /// canary: the child's environment is not this process's, so the
+    /// rule never touches the test process's environment.
+    #[test]
+    fn a_command_gets_only_the_handed_environment() {
+        let exe = std::env::current_exe().expect("the test binary is known");
+        let canary = format!("OMATIK_CANARY_{}", std::process::id());
+        let ran = std::process::Command::new(exe)
+            .arg("--exact")
+            .arg("shell::tests::helper_a_command_does_not_see_the_harness_canary")
+            .env(&canary, "marker")
+            .output()
+            .expect("the child test process runs");
+        assert!(
+            ran.status.success(),
+            "the helper failed loudly: {}{}",
+            String::from_utf8_lossy(&ran.stdout),
+            String::from_utf8_lossy(&ran.stderr)
+        );
+    }
+
+    /// The helper half of `a_command_gets_only_the_handed_environment`.
+    /// It runs in a child test process that carries the canary, and
+    /// fails loudly when a command sees the canary anyway.
+    #[test]
+    fn helper_a_command_does_not_see_the_harness_canary() {
+        let canary: Vec<(String, String)> = std::env::vars()
+            .filter(|(name, _)| name.starts_with("OMATIK_CANARY_"))
+            .collect();
+        if canary.is_empty() {
+            // Not invoked with a canary: the parent test runs this
+            // helper again in a child process that carries one.
+            return;
+        }
+        assert_eq!(
+            canary.len(),
+            1,
+            "the child carries exactly one canary: {canary:?}"
+        );
+        let dir = TestDir::new();
+        let builtin = crate::Builtin::new(dir.path())
+            .with_environment(vec![("OMATIK_HAND_TEST".to_owned(), "seen".to_owned())]);
+        let call = CallRequest {
+            call: "call_1".to_owned(),
+            tool: "shell".to_owned(),
+            arguments: as_map(serde_json::json!({ "command": "/usr/bin/env" })),
+        };
+        let outcome = block_on(builtin.run(&call, Cancel::new()));
+        assert_eq!(outcome.error, None);
+        assert!(
+            outcome.output.contains("OMATIK_HAND_TEST=seen"),
+            "the handed variable arrives: {}",
+            outcome.output
+        );
+        let canary_name = canary[0].0.clone();
+        assert!(
+            !outcome.output.contains(&canary_name),
+            "THE CANARY LEAKED INTO THE COMMAND: {} contains {}",
+            outcome.output,
+            canary_name
+        );
+    }
+
+    /// The caps are pinned with exact numbers: an output of exactly
+    /// 25,000 characters gives the first 10,000, a notice naming 5,000
+    /// left out, and the last 10,000, then the status.
+    #[test]
+    fn the_output_caps_take_exactly_ten_thousand_characters() {
+        let dir = TestDir::new();
+        dir.write("exact.txt", &"x".repeat(25_000));
+        let answer = run(
+            dir.path(),
+            serde_json::json!({ "command": "/bin/cat exact.txt" }),
+        )
+        .expect("the command runs");
+        let expected = format!(
+            "{}\n[..., 5000 characters cut, ...]\n{}\nexit status: 0\n",
+            "x".repeat(10_000),
+            "x".repeat(10_000)
+        );
+        assert_eq!(answer.output, expected);
+        assert!(answer.truncated);
+    }
+
+    /// The caps count characters, not bytes: output of two-byte
+    /// characters under the character cap is not cut even when its byte
+    /// count is over, and output over the character cap is cut by
+    /// characters.
+    #[test]
+    fn the_output_caps_count_characters_not_bytes() {
+        let dir = TestDir::new();
+        // 12,000 characters of two bytes each: 24,000 bytes.
+        dir.write("wide.txt", &"é".repeat(12_000));
+        let answer = run(
+            dir.path(),
+            serde_json::json!({ "command": "/bin/cat wide.txt" }),
+        )
+        .expect("the command runs");
+        assert!(!answer.truncated, "12,000 characters are under the cap");
+        assert_eq!(
+            answer.output,
+            format!("{}\nexit status: 0\n", "é".repeat(12_000))
+        );
+        // 30,000 characters: cut by characters, 10,000 left out.
+        dir.write("wide.txt", &"é".repeat(30_000));
+        let answer = run(
+            dir.path(),
+            serde_json::json!({ "command": "/bin/cat wide.txt" }),
+        )
+        .expect("the command runs");
+        let expected = format!(
+            "{}\n[..., 10000 characters cut, ...]\n{}\nexit status: 0\n",
+            "é".repeat(10_000),
+            "é".repeat(10_000)
+        );
+        assert_eq!(answer.output, expected);
+        assert!(answer.truncated);
+    }
+
+    /// A command whose output has no trailing newline still gets one
+    /// before the status line.
+    #[test]
+    fn output_without_a_trailing_newline_still_gets_one_before_the_status() {
+        let dir = TestDir::new();
+        dir.write("bare.txt", "no trailing newline");
+        let answer = run(
+            dir.path(),
+            serde_json::json!({ "command": "/bin/cat bare.txt" }),
+        )
+        .expect("the command runs");
+        assert_eq!(answer.output, "no trailing newline\nexit status: 0\n");
     }
 
     /// A `timeout` over 3,600 is an error.

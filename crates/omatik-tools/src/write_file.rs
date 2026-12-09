@@ -199,6 +199,17 @@ mod tests {
         assert!(shown.contains("pipe.fifo"), "the path is named: {shown}");
     }
 
+    /// The directory guard speaks for itself: the error carries the
+    /// guard's own message, not only the operating system's.
+    #[test]
+    fn the_directory_guard_names_itself() {
+        let dir = TestDir::new();
+        let error = write(&dir, serde_json::json!({ "path": ".", "content": "hello" }))
+            .expect_err("not written");
+        let shown = error.to_string();
+        assert!(shown.contains("it is a directory, not a file"), "{shown}");
+    }
+
     /// Makes a first-in-first-out file at the path.
     fn make_fifo(path: &Path) {
         let named = std::ffi::CString::new(path.to_string_lossy().as_bytes())

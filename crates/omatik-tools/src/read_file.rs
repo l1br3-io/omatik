@@ -790,6 +790,54 @@ mod tests {
         );
     }
 
+    /// The byte cap is exactly 64 KiB, and the numbered output stays
+    /// inside it as tight as whole lines allow: one more line would
+    /// not have fit.
+    #[test]
+    fn the_byte_cap_is_exactly_64_kib_and_the_answer_stays_inside_it() {
+        assert_eq!(BYTE_CAP, 65_536, "the cap is 64 KiB");
+        let dir = TestDir::new();
+        let line = "x".repeat(100);
+        let mut content = String::new();
+        for _ in 0..700 {
+            content.push_str(&line);
+            content.push('\n');
+        }
+        dir.write("wide.txt", &content);
+        let answer =
+            read(&dir, serde_json::json!({ "path": "wide.txt" })).expect("the file is read");
+        let (numbered, notice) = answer
+            .output
+            .split_once("\n[truncated:")
+            .expect("the byte cap cut the lines");
+        assert!(
+            numbered.len() <= BYTE_CAP,
+            "the numbered output stays inside the cap: {} bytes",
+            numbered.len()
+        );
+        let lines = numbered.lines().count();
+        let next_len = prefix_len(u64::try_from(lines).unwrap_or(u64::MAX) + 1)
+            .saturating_add(line.len())
+            .saturating_add(1);
+        assert!(
+            numbered.len().saturating_add(next_len) > BYTE_CAP,
+            "the cap is tight: {} bytes held, a line of {next_len} more would fit",
+            numbered.len()
+        );
+        assert!(!notice.is_empty());
+        assert!(answer.truncated);
+    }
+
+    /// The directory guard speaks for itself: the error carries the
+    /// guard's own message, not only the operating system's.
+    #[test]
+    fn the_directory_guard_names_itself() {
+        let dir = TestDir::new();
+        let error = read(&dir, serde_json::json!({ "path": "." })).expect_err("not read");
+        let shown = error.to_string();
+        assert!(shown.contains("it is a directory, not a file"), "{shown}");
+    }
+
     /// The schema is an object and names exactly `path`, `offset` and
     /// `limit`; `path` is the one required argument.
     #[test]

@@ -345,6 +345,32 @@ mod tests {
         assert_eq!(made, 0, "the fifo is made");
     }
 
+    /// An empty `old_string` is refused even with `replace_all`: it
+    /// would insert the new text at every character boundary, and
+    /// `replace_all` does not turn that into a wish.
+    #[test]
+    fn an_empty_old_string_is_refused_even_with_replace_all() {
+        let dir = TestDir::new();
+        dir.write("notes.txt", "alpha\n");
+        let error = edit(
+            &dir,
+            serde_json::json!({
+                "path": "notes.txt",
+                "old_string": "",
+                "new_string": "anything",
+                "replace_all": true
+            }),
+        )
+        .expect_err("an empty old_string with replace_all is an error");
+        let shown = error.to_string();
+        assert!(shown.contains("old_string"), "{shown}");
+        assert_eq!(
+            std::fs::read_to_string(dir.file("notes.txt")).expect("the file exists"),
+            "alpha\n",
+            "the file is as it was"
+        );
+    }
+
     /// The schema names exactly `path`, `old_string`, `new_string` and
     /// `replace_all`; the first three are required, and the tool is not
     /// read-only.

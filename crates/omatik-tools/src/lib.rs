@@ -530,4 +530,25 @@ mod tests {
         assert_eq!(outcome.error, None);
         assert_eq!(outcome.output, "through\nexit status: 0\n");
     }
+
+    /// The duration of a call is measured, not a constant: a call that
+    /// sleeps 300 milliseconds reports between 200 and 5,000.
+    #[test]
+    fn the_duration_of_a_call_is_measured() {
+        let dir = TestDir::new();
+        let builtin = Builtin::new(dir.path());
+        let call = a_call("shell", serde_json::json!({ "command": "/bin/sleep 0.3" }));
+        let outcome = wait(builtin.run(&call, Cancel::new()));
+        assert_eq!(outcome.error, None);
+        assert!(
+            outcome.duration_ms >= 200,
+            "the duration measures the sleep: {}",
+            outcome.duration_ms
+        );
+        assert!(
+            outcome.duration_ms <= 5_000,
+            "the duration stays bounded: {}",
+            outcome.duration_ms
+        );
+    }
 }
