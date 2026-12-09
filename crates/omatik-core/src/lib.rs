@@ -9,6 +9,8 @@ pub mod prelude {
     //! The items a user of `omatik-core` almost always names.
 
     pub use crate::event::{
-        Event, EventError, Kind, MessageCompleted, MessageDelta, Prompt, Role, RunStarted,
+        AllowedBy, Answer, DeniedBy, Event, EventError, Kind, MessageCompleted, MessageDelta,
+        PermissionAnswered, PermissionAsked, Prompt, Role, Rule, RunStarted, ToolCall, ToolDenied,
+        ToolResult,
     };
 }

@@ -34,6 +34,12 @@ fn run_started() -> Event {
     )
 }
 
+fn arguments(command: &str) -> serde_json::Map<String, Value> {
+    [("command".to_owned(), Value::from(command))]
+        .into_iter()
+        .collect()
+}
+
 #[test]
 fn writes_the_first_line_of_the_example_byte_for_byte() {
     assert_eq!(run_started().to_line().unwrap(), first_line());
@@ -196,6 +202,314 @@ fn a_role_other_than_system_or_user_is_a_reading_error() {
     let run = run_id();
     let line = format!(
         "{{\"v\":1,\"run\":\"{run}\",\"seq\":1,\"at\":5,\"kind\":\"prompt\",\"role\":\"assistant\",\"text\":\"hi\"}}"
+    );
+    assert!(matches!(Event::read(&line), Err(EventError::Json(_))));
+}
+
+#[test]
+fn tool_call_writes_exactly_the_fields_of_the_table() {
+    let event = Event::new(
+        run_id(),
+        4,
+        1_765_300_000_901,
+        Kind::ToolCall(ToolCall {
+            call: "call_1".to_owned(),
+            tool: "shell".to_owned(),
+            arguments: arguments("cargo test"),
+        }),
+    );
+    assert_eq!(
+        written_keys(&event),
+        ["v", "run", "seq", "at", "kind", "call", "tool", "arguments"]
+    );
+}
+
+#[test]
+fn permission_asked_writes_exactly_the_fields_of_the_table() {
+    let event = Event::new(
+        run_id(),
+        5,
+        1_765_300_000_901,
+        Kind::PermissionAsked(PermissionAsked {
+            call: "call_1".to_owned(),
+            tool: "shell".to_owned(),
+            arguments: arguments("cargo test"),
+            rule: Rule::Default,
+        }),
+    );
+    assert_eq!(
+        written_keys(&event),
+        [
+            "v",
+            "run",
+            "seq",
+            "at",
+            "kind",
+            "call",
+            "tool",
+            "arguments",
+            "rule"
+        ]
+    );
+}
+
+#[test]
+fn permission_answered_writes_exactly_the_fields_of_the_table() {
+    let event = Event::new(
+        run_id(),
+        6,
+        1_765_300_003_210,
+        Kind::PermissionAnswered(PermissionAnswered {
+            call: "call_1".to_owned(),
+            answer: Answer::Allow,
+        }),
+    );
+    assert_eq!(
+        written_keys(&event),
+        ["v", "run", "seq", "at", "kind", "call", "answer"]
+    );
+}
+
+#[test]
+fn tool_result_writes_exactly_the_fields_of_the_table() {
+    let event = Event::new(
+        run_id(),
+        7,
+        1_765_300_005_400,
+        Kind::ToolResult(ToolResult {
+            call: "call_1".to_owned(),
+            tool: "shell".to_owned(),
+            output: "test result: ok. 5 passed".to_owned(),
+            error: None,
+            duration_ms: 2190,
+            truncated: false,
+            allowed_by: AllowedBy::Ask,
+        }),
+    );
+    assert_eq!(
+        written_keys(&event),
+        [
+            "v",
+            "run",
+            "seq",
+            "at",
+            "kind",
+            "call",
+            "tool",
+            "output",
+            "error",
+            "duration_ms",
+            "truncated",
+            "allowed_by"
+        ]
+    );
+}
+
+#[test]
+fn tool_denied_writes_exactly_the_fields_of_the_table() {
+    let event = Event::new(
+        run_id(),
+        7,
+        1_765_300_005_400,
+        Kind::ToolDenied(ToolDenied {
+            call: "call_1".to_owned(),
+            tool: "shell".to_owned(),
+            by: DeniedBy::Hook,
+            reason: "the hook said no".to_owned(),
+        }),
+    );
+    assert_eq!(
+        written_keys(&event),
+        [
+            "v", "run", "seq", "at", "kind", "call", "tool", "by", "reason"
+        ]
+    );
+}
+
+#[test]
+fn tool_call_writes_line_4_of_the_example_byte_for_byte() {
+    let event = Event::new(
+        run_id(),
+        4,
+        1_765_300_000_901,
+        Kind::ToolCall(ToolCall {
+            call: "call_1".to_owned(),
+            tool: "shell".to_owned(),
+            arguments: arguments("cargo test"),
+        }),
+    );
+    assert_eq!(event.to_line().unwrap(), line(4));
+}
+
+#[test]
+fn permission_asked_writes_line_5_of_the_example_byte_for_byte() {
+    let event = Event::new(
+        run_id(),
+        5,
+        1_765_300_000_901,
+        Kind::PermissionAsked(PermissionAsked {
+            call: "call_1".to_owned(),
+            tool: "shell".to_owned(),
+            arguments: arguments("cargo test"),
+            rule: Rule::Default,
+        }),
+    );
+    assert_eq!(event.to_line().unwrap(), line(5));
+}
+
+#[test]
+fn permission_answered_writes_line_6_of_the_example_byte_for_byte() {
+    let event = Event::new(
+        run_id(),
+        6,
+        1_765_300_003_210,
+        Kind::PermissionAnswered(PermissionAnswered {
+            call: "call_1".to_owned(),
+            answer: Answer::Allow,
+        }),
+    );
+    assert_eq!(event.to_line().unwrap(), line(6));
+}
+
+#[test]
+fn tool_result_writes_line_7_of_the_example_byte_for_byte() {
+    let event = Event::new(
+        run_id(),
+        7,
+        1_765_300_005_400,
+        Kind::ToolResult(ToolResult {
+            call: "call_1".to_owned(),
+            tool: "shell".to_owned(),
+            output: "test result: ok. 5 passed".to_owned(),
+            error: None,
+            duration_ms: 2190,
+            truncated: false,
+            allowed_by: AllowedBy::Ask,
+        }),
+    );
+    assert_eq!(event.to_line().unwrap(), line(7));
+}
+
+#[test]
+fn each_tool_kind_is_equal_after_a_round_trip() {
+    let tool_call = Event::new(
+        run_id(),
+        4,
+        1_765_300_000_901,
+        Kind::ToolCall(ToolCall {
+            call: "call_1".to_owned(),
+            tool: "shell".to_owned(),
+            arguments: arguments("cargo test"),
+        }),
+    );
+    assert_eq!(
+        Event::read(&tool_call.to_line().unwrap()).unwrap(),
+        tool_call
+    );
+
+    let asked = Event::new(
+        run_id(),
+        5,
+        1_765_300_000_901,
+        Kind::PermissionAsked(PermissionAsked {
+            call: "call_1".to_owned(),
+            tool: "shell".to_owned(),
+            arguments: arguments("cargo test"),
+            rule: Rule::Number(3),
+        }),
+    );
+    assert_eq!(Event::read(&asked.to_line().unwrap()).unwrap(), asked);
+
+    let answered = Event::new(
+        run_id(),
+        6,
+        1_765_300_003_210,
+        Kind::PermissionAnswered(PermissionAnswered {
+            call: "call_1".to_owned(),
+            answer: Answer::Deny,
+        }),
+    );
+    assert_eq!(Event::read(&answered.to_line().unwrap()).unwrap(), answered);
+
+    let result = Event::new(
+        run_id(),
+        7,
+        1_765_300_005_400,
+        Kind::ToolResult(ToolResult {
+            call: "call_1".to_owned(),
+            tool: "shell".to_owned(),
+            output: "test result: ok. 5 passed".to_owned(),
+            error: Some("one test failed".to_owned()),
+            duration_ms: 2190,
+            truncated: true,
+            allowed_by: AllowedBy::Rule,
+        }),
+    );
+    assert_eq!(Event::read(&result.to_line().unwrap()).unwrap(), result);
+
+    let denied = Event::new(
+        run_id(),
+        8,
+        1_765_300_005_400,
+        Kind::ToolDenied(ToolDenied {
+            call: "call_1".to_owned(),
+            tool: "shell".to_owned(),
+            by: DeniedBy::Policy,
+            reason: "rule 3 denies shell".to_owned(),
+        }),
+    );
+    assert_eq!(Event::read(&denied.to_line().unwrap()).unwrap(), denied);
+}
+
+#[test]
+fn rule_reads_as_a_number_or_as_the_word_default() {
+    let numbered = Event::new(
+        run_id(),
+        5,
+        1_765_300_000_901,
+        Kind::PermissionAsked(PermissionAsked {
+            call: "call_1".to_owned(),
+            tool: "shell".to_owned(),
+            arguments: arguments("cargo test"),
+            rule: Rule::Number(3),
+        }),
+    );
+    match Event::read(&numbered.to_line().unwrap()).unwrap().kind() {
+        Kind::PermissionAsked(fields) => assert_eq!(fields.rule, Rule::Number(3)),
+        other => panic!("wrong kind: {other:?}"),
+    }
+
+    let defaulted = Event::new(
+        run_id(),
+        5,
+        1_765_300_000_901,
+        Kind::PermissionAsked(PermissionAsked {
+            call: "call_1".to_owned(),
+            tool: "shell".to_owned(),
+            arguments: arguments("cargo test"),
+            rule: Rule::Default,
+        }),
+    );
+    match Event::read(&defaulted.to_line().unwrap()).unwrap().kind() {
+        Kind::PermissionAsked(fields) => assert_eq!(fields.rule, Rule::Default),
+        other => panic!("wrong kind: {other:?}"),
+    }
+}
+
+#[test]
+fn a_word_outside_the_three_of_by_is_a_reading_error() {
+    let run = run_id();
+    let line = format!(
+        "{{\"v\":1,\"run\":\"{run}\",\"seq\":1,\"at\":5,\"kind\":\"tool.denied\",\"call\":\"call_1\",\"tool\":\"shell\",\"by\":\"banana\",\"reason\":\"no\"}}"
+    );
+    assert!(matches!(Event::read(&line), Err(EventError::Json(_))));
+}
+
+#[test]
+fn a_word_outside_the_three_of_allowed_by_is_a_reading_error() {
+    let run = run_id();
+    let line = format!(
+        "{{\"v\":1,\"run\":\"{run}\",\"seq\":1,\"at\":5,\"kind\":\"tool.result\",\"call\":\"call_1\",\"tool\":\"shell\",\"output\":\"\",\"error\":null,\"duration_ms\":1,\"truncated\":false,\"allowed_by\":\"banana\"}}"
     );
     assert!(matches!(Event::read(&line), Err(EventError::Json(_))));
 }

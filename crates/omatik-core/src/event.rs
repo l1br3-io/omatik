@@ -51,6 +51,16 @@ pub enum Kind {
     MessageDelta(MessageDelta),
     /// The model's text for one turn is whole.
     MessageCompleted(MessageCompleted),
+    /// The model asked for a tool call.
+    ToolCall(ToolCall),
+    /// A call needs a person's answer.
+    PermissionAsked(PermissionAsked),
+    /// The answer came.
+    PermissionAnswered(PermissionAnswered),
+    /// The tool ran.
+    ToolResult(ToolResult),
+    /// The call was not run.
+    ToolDenied(ToolDenied),
     /// A kind from a newer omatik, or a line whose `v` is not 1. `raw` is
     /// the whole object, as it came; the typed fields of [`Event`] hold
     /// nothing for it.
@@ -121,6 +131,186 @@ pub struct MessageCompleted {
 /// The fields a `message.completed` line holds, after the common ones. The
 /// golden tests hold this list to what the written line has.
 const MESSAGE_COMPLETED_FIELDS: &[&str] = &["text"];
+
+/// What a rule that asked about a call is: the rule's number, counting from
+/// 1, or the word `default` when no rule matched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rule {
+    /// The numbered rule that asked.
+    Number(u32),
+    /// No rule matched; the built-in default asked.
+    Default,
+}
+
+// The line holds the rule's number, or the word `default`. The derived
+// serializer writes a unit variant as null, and the untagged deserializer
+// matches a unit variant against null, so both directions are hand-written.
+impl Serialize for Rule {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Number(number) => number.serialize(serializer),
+            Self::Default => "default".serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Rule {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct RuleVisitor;
+
+        impl serde::de::Visitor<'_> for RuleVisitor {
+            type Value = Rule;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a rule number or the word `default`")
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Self::Value, E> {
+                u32::try_from(value)
+                    .map(Rule::Number)
+                    .map_err(serde::de::Error::custom)
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                match value {
+                    "default" => Ok(Rule::Default),
+                    _ => Err(serde::de::Error::unknown_variant(value, &["default"])),
+                }
+            }
+        }
+
+        deserializer.deserialize_any(RuleVisitor)
+    }
+}
+
+/// What allowed a tool call to run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AllowedBy {
+    /// A numbered rule in `omatik.toml` allowed it.
+    Rule,
+    /// No rule matched; the built-in default allowed it.
+    Default,
+    /// A person allowed it when asked.
+    Ask,
+}
+
+/// What stopped a tool call from running.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DeniedBy {
+    /// A rule in `omatik.toml` denied it.
+    Policy,
+    /// Nobody was there to answer the question.
+    Ask,
+    /// A hook blocked it.
+    Hook,
+}
+
+/// The answer to a permission question.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Answer {
+    /// The call may run.
+    Allow,
+    /// The call may not run.
+    Deny,
+}
+
+/// The fields of a `tool.call` line, after the common ones.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ToolCall {
+    /// The call's id: the id the model gave, or `call-<turn>-<number>` when
+    /// the model gave none.
+    pub call: String,
+    /// The tool the model asked for.
+    pub tool: String,
+    /// The arguments the model gave the tool, as an object.
+    pub arguments: serde_json::Map<String, Value>,
+}
+
+/// The fields a `tool.call` line holds, after the common ones. The golden
+/// tests hold this list to what the written line has.
+const TOOL_CALL_FIELDS: &[&str] = &["call", "tool", "arguments"];
+
+/// The fields of a `permission.asked` line, after the common ones.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct PermissionAsked {
+    /// The call's id.
+    pub call: String,
+    /// The tool the model asked for.
+    pub tool: String,
+    /// The arguments the model gave the tool, as an object.
+    pub arguments: serde_json::Map<String, Value>,
+    /// The rule that asked: its number, counting from 1, or the word
+    /// `default` when no rule matched.
+    pub rule: Rule,
+}
+
+/// The fields a `permission.asked` line holds, after the common ones. The
+/// golden tests hold this list to what the written line has.
+const PERMISSION_ASKED_FIELDS: &[&str] = &["call", "tool", "arguments", "rule"];
+
+/// The fields of a `permission.answered` line, after the common ones.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct PermissionAnswered {
+    /// The call's id.
+    pub call: String,
+    /// What the person answered.
+    pub answer: Answer,
+}
+
+/// The fields a `permission.answered` line holds, after the common ones. The
+/// golden tests hold this list to what the written line has.
+const PERMISSION_ANSWERED_FIELDS: &[&str] = &["call", "answer"];
+
+/// The fields of a `tool.result` line, after the common ones.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ToolResult {
+    /// The call's id.
+    pub call: String,
+    /// The tool that ran.
+    pub tool: String,
+    /// What the tool wrote, with secrets already replaced.
+    pub output: String,
+    /// What the tool said went wrong, or none.
+    pub error: Option<String>,
+    /// How long the tool ran, in milliseconds.
+    pub duration_ms: u64,
+    /// Whether a cap cut the output short.
+    pub truncated: bool,
+    /// What allowed the call to run.
+    pub allowed_by: AllowedBy,
+}
+
+/// The fields a `tool.result` line holds, after the common ones. The golden
+/// tests hold this list to what the written line has.
+const TOOL_RESULT_FIELDS: &[&str] = &[
+    "call",
+    "tool",
+    "output",
+    "error",
+    "duration_ms",
+    "truncated",
+    "allowed_by",
+];
+
+/// The fields of a `tool.denied` line, after the common ones.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ToolDenied {
+    /// The call's id.
+    pub call: String,
+    /// The tool the model asked for.
+    pub tool: String,
+    /// What stopped the call.
+    pub by: DeniedBy,
+    /// Why the call was stopped.
+    pub reason: String,
+}
+
+/// The fields a `tool.denied` line holds, after the common ones. The golden
+/// tests hold this list to what the written line has.
+const TOOL_DENIED_FIELDS: &[&str] = &["call", "tool", "by", "reason"];
 
 /// Everything that can go wrong while reading or writing an event line.
 #[derive(Debug, thiserror::Error)]
@@ -204,7 +394,11 @@ impl Event {
     /// gave none.
     pub fn call(&self) -> Option<&str> {
         match &self.kind {
-            // The call kinds name their call, one task each.
+            Kind::ToolCall(fields) => Some(&fields.call),
+            Kind::PermissionAsked(fields) => Some(&fields.call),
+            Kind::PermissionAnswered(fields) => Some(&fields.call),
+            Kind::ToolResult(fields) => Some(&fields.call),
+            Kind::ToolDenied(fields) => Some(&fields.call),
             _ => None,
         }
     }
@@ -241,6 +435,41 @@ impl Event {
             Kind::MessageCompleted(fields) => {
                 line.insert("kind".to_owned(), Value::from("message.completed"));
                 put(&mut line, "text", &fields.text)?;
+            }
+            Kind::ToolCall(fields) => {
+                line.insert("kind".to_owned(), Value::from("tool.call"));
+                put(&mut line, "call", &fields.call)?;
+                put(&mut line, "tool", &fields.tool)?;
+                put(&mut line, "arguments", &fields.arguments)?;
+            }
+            Kind::PermissionAsked(fields) => {
+                line.insert("kind".to_owned(), Value::from("permission.asked"));
+                put(&mut line, "call", &fields.call)?;
+                put(&mut line, "tool", &fields.tool)?;
+                put(&mut line, "arguments", &fields.arguments)?;
+                put(&mut line, "rule", &fields.rule)?;
+            }
+            Kind::PermissionAnswered(fields) => {
+                line.insert("kind".to_owned(), Value::from("permission.answered"));
+                put(&mut line, "call", &fields.call)?;
+                put(&mut line, "answer", &fields.answer)?;
+            }
+            Kind::ToolResult(fields) => {
+                line.insert("kind".to_owned(), Value::from("tool.result"));
+                put(&mut line, "call", &fields.call)?;
+                put(&mut line, "tool", &fields.tool)?;
+                put(&mut line, "output", &fields.output)?;
+                put(&mut line, "error", &fields.error)?;
+                put(&mut line, "duration_ms", &fields.duration_ms)?;
+                put(&mut line, "truncated", &fields.truncated)?;
+                put(&mut line, "allowed_by", &fields.allowed_by)?;
+            }
+            Kind::ToolDenied(fields) => {
+                line.insert("kind".to_owned(), Value::from("tool.denied"));
+                put(&mut line, "call", &fields.call)?;
+                put(&mut line, "tool", &fields.tool)?;
+                put(&mut line, "by", &fields.by)?;
+                put(&mut line, "reason", &fields.reason)?;
             }
             Kind::Unknown { raw, .. } => {
                 return serde_json::to_string(raw).map_err(EventError::Json);
@@ -323,6 +552,31 @@ impl Event {
                 let fields = MessageCompleted::deserialize(&value)?;
                 extra.retain(|key, _| !MESSAGE_COMPLETED_FIELDS.contains(&key.as_str()));
                 Kind::MessageCompleted(fields)
+            }
+            "tool.call" => {
+                let fields = ToolCall::deserialize(&value)?;
+                extra.retain(|key, _| !TOOL_CALL_FIELDS.contains(&key.as_str()));
+                Kind::ToolCall(fields)
+            }
+            "permission.asked" => {
+                let fields = PermissionAsked::deserialize(&value)?;
+                extra.retain(|key, _| !PERMISSION_ASKED_FIELDS.contains(&key.as_str()));
+                Kind::PermissionAsked(fields)
+            }
+            "permission.answered" => {
+                let fields = PermissionAnswered::deserialize(&value)?;
+                extra.retain(|key, _| !PERMISSION_ANSWERED_FIELDS.contains(&key.as_str()));
+                Kind::PermissionAnswered(fields)
+            }
+            "tool.result" => {
+                let fields = ToolResult::deserialize(&value)?;
+                extra.retain(|key, _| !TOOL_RESULT_FIELDS.contains(&key.as_str()));
+                Kind::ToolResult(fields)
+            }
+            "tool.denied" => {
+                let fields = ToolDenied::deserialize(&value)?;
+                extra.retain(|key, _| !TOOL_DENIED_FIELDS.contains(&key.as_str()));
+                Kind::ToolDenied(fields)
             }
             _ => Kind::Unknown {
                 kind: kind_name.clone(),
