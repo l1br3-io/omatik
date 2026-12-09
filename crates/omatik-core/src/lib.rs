@@ -20,8 +20,8 @@
 //! update; a program that reads the event lines does not. Write to the
 //! lines, not to the traits, when you can.
 //!
-//! [`docs/events.md`]: https://github.com/l1br3/omatik/blob/main/docs/events.md
-//! [`docs/serve.md`]: https://github.com/l1br3/omatik/blob/main/docs/serve.md
+//! [`docs/events.md`]: https://github.com/l1br3-io/omatik/blob/main/docs/events.md
+//! [`docs/serve.md`]: https://github.com/l1br3-io/omatik/blob/main/docs/serve.md
 #![warn(missing_docs)]
 
 pub mod adapter;
