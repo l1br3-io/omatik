@@ -1169,11 +1169,9 @@ mod tests {
     #[tokio::test]
     async fn a_stream_with_null_usage_until_the_last_chunk_streams_whole() {
         let server = FakeModelServer::start(Duration::from_secs(5)).expect("the server starts");
-        let chunk = |json: &str| {
-            Piece {
-                delay: Duration::ZERO,
-                bytes: format!("data: {json}\n\n").into_bytes(),
-            }
+        let chunk = |json: &str| Piece {
+            delay: Duration::ZERO,
+            bytes: format!("data: {json}\n\n").into_bytes(),
         };
         server.script(ScriptedResponse {
             before: Duration::ZERO,
@@ -1222,10 +1220,7 @@ mod tests {
                 }),
             ]
         );
-        assert!(
-            turn.next().await.is_none(),
-            "nothing comes after the usage"
-        );
+        assert!(turn.next().await.is_none(), "nothing comes after the usage");
     }
 
     /// A request the endpoint never reads cannot be sent forever: the
@@ -1567,7 +1562,9 @@ mod tests {
         });
         assert!(answered, "the cancel ends the wait inside the bound");
         assert_eq!(
-            first.expect("the first piece holds").expect("the first piece is text"),
+            first
+                .expect("the first piece holds")
+                .expect("the first piece is text"),
             TurnItem::Text {
                 text: "first".to_owned()
             },

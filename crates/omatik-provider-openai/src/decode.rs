@@ -106,15 +106,14 @@ impl Decoder {
                     // An object holding none of the three figures is the
                     // same as no usage; some of them and not all stays an
                     // error in `usage_item`.
-                    let carries_a_figure =
-                        ["prompt_tokens", "completion_tokens", "total_tokens"]
-                            .iter()
-                            .any(|name| {
-                                usage
-                                    .get(*name)
-                                    .and_then(serde_json::Value::as_u64)
-                                    .is_some()
-                            });
+                    let carries_a_figure = ["prompt_tokens", "completion_tokens", "total_tokens"]
+                        .iter()
+                        .any(|name| {
+                            usage
+                                .get(*name)
+                                .and_then(serde_json::Value::as_u64)
+                                .is_some()
+                        });
                     if carries_a_figure {
                         items.push(usage_item(usage)?);
                     }
