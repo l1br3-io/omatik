@@ -1101,15 +1101,29 @@ mod tests {
             let _ = sender.send(answer);
         });
         // The call runs for about a second; the check runs beside it
-        // and ends when the call has answered.
+        // and ends when the call has answered. A descriptor another
+        // test thread is building right now can sit without the flag
+        // for a moment (a runtime's queue is made first and marked
+        // just after); a leaked pipe lasts the whole call. Only an
+        // offender seen at two samples in a row is named.
+        let mut repeat: Vec<i32> = Vec::new();
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while std::time::Instant::now() < deadline {
-            for fd in open_fds_without_cloexec() {
-                assert!(
-                    before.contains(&fd),
-                    "descriptor {fd} is open without close-on-exec while a shell call runs"
-                );
-            }
+            let offenders = open_fds_without_cloexec();
+            let leaked: Vec<i32> = offenders
+                .iter()
+                .filter(|fd| !before.contains(fd) && repeat.contains(fd))
+                .copied()
+                .collect();
+            assert!(
+                leaked.is_empty(),
+                "descriptor(s) {leaked:?} stayed open without close-on-exec \
+                 while a shell call runs"
+            );
+            repeat = offenders
+                .into_iter()
+                .filter(|fd| !before.contains(fd))
+                .collect();
             if receiver.try_recv().is_ok() {
                 return;
             }
