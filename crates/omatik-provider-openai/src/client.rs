@@ -1553,22 +1553,56 @@ mod tests {
         }
     }
 
-    /// A cancel 100 ms into the wait between two attempts ends it at
-    /// once: the answer comes well under the wait's length, and the next
-    /// attempt is not made.
+    /// A cancel made during the wait between two attempts ends the wait
+    /// before the wait's end, and the next attempt is not made. The
+    /// sleeper hands the test the moment the wait begins and holds its
+    /// first slice until the test has set the cancel, so no two timers
+    /// race on a loaded machine: the cancel is in place before the first
+    /// slice returns, and the slices after it are counted.
     #[tokio::test]
     async fn a_cancel_during_the_wait_between_attempts_is_answered_at_once() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
         let server = FakeModelServer::start(Duration::from_secs(30)).expect("the server starts");
         server.script(a_refusal(503));
-        let provider = a_quick_provider(&server);
         let cancel = Cancel::new();
 
-        let started = std::time::Instant::now();
+        let slices = Arc::new(Mutex::new(Vec::new()));
+        let begun = Arc::new(AtomicBool::new(false));
+        let slices_sink = Arc::clone(&slices);
+        let begun_sink = Arc::clone(&begun);
+        let hold_cancel = cancel.clone();
+        let sleeper: Sleeper = Arc::new(move |duration| {
+            let is_first = {
+                let mut held = slices_sink.lock().expect("the slices lock holds");
+                let is_first = held.is_empty();
+                held.push(duration);
+                is_first
+            };
+            if is_first {
+                begun_sink.store(true, Ordering::SeqCst);
+                // The wait has begun. Hold this slice until the test has
+                // set the cancel.
+                while !hold_cancel.is_cancelled() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        });
+        let provider = a_quick_provider(&server).with_sleeper(sleeper);
+
         let attempt = tokio::spawn(provider.turn(&[a_user_message()], &[], cancel.clone()));
-        // The 503 is answered at once, so the wait of 1 s has begun.
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        // The 503 is answered at once, so the wait has begun when the
+        // sleeper is called; its first slice is held.
+        let begun_at = std::time::Instant::now();
+        while !begun.load(Ordering::SeqCst) {
+            assert!(
+                begun_at.elapsed() < Duration::from_secs(5),
+                "the wait never began"
+            );
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
         cancel.cancel();
-        let outcome = tokio::time::timeout(Duration::from_millis(800), attempt)
+        let outcome = tokio::time::timeout(Duration::from_secs(5), attempt)
             .await
             .expect("the cancel ends the wait inside the wait's length")
             .expect("the turn's task holds");
@@ -1578,10 +1612,14 @@ mod tests {
         };
         assert_eq!(message, "", "nothing is said: the run was cancelled");
         assert_eq!(server.requests().len(), 1, "the next attempt is not made");
+        let slices = slices.lock().expect("the slices lock holds").clone();
         assert!(
-            started.elapsed() < Duration::from_millis(900),
-            "the answer came well under the wait, waited {:?}",
-            started.elapsed()
+            slices.len() <= 2,
+            "the cancel ends the wait within a slice or two: {slices:?}"
+        );
+        assert!(
+            slices.iter().all(|slice| *slice <= WAIT_SLICE),
+            "the wait sleeps in slices, so a cancel mid-wait is seen: {slices:?}"
         );
     }
 
