@@ -244,6 +244,33 @@ mod tests {
         assert!(value.get("tools").is_none(), "no tools, no tools field");
     }
 
+    /// The text parts of one turn are joined over a newline.
+    #[test]
+    fn text_parts_of_one_turn_are_joined_over_a_newline() {
+        let conversation = vec![Message {
+            role: Role::User,
+            parts: vec![
+                Part::Text {
+                    text: "first part".to_owned(),
+                },
+                Part::Text {
+                    text: "second part".to_owned(),
+                },
+            ],
+        }];
+        let request = request("test-model", &conversation, &[]);
+        let value: serde_json::Value =
+            serde_json::from_str(&request).expect("the request is one JSON value");
+        let content = value
+            .get("messages")
+            .and_then(serde_json::Value::as_array)
+            .and_then(|messages| messages.first())
+            .and_then(|message| message.get("content"))
+            .and_then(serde_json::Value::as_str)
+            .expect("the user message has content");
+        assert_eq!(content, "first part\nsecond part");
+    }
+
     #[test]
     fn an_unknown_part_is_not_in_the_messages() {
         let raw: serde_json::Value =
