@@ -535,8 +535,14 @@ impl HttpTurn {
                 )));
             }
             self.queue_payloads(payloads)?;
-            let items = self.decoder.finish()?;
-            self.queue.extend(items);
+            // The end error takes the same road as a feed error: the
+            // pieces queued in this final read come out first.
+            if self.failure.is_none() {
+                match self.decoder.finish() {
+                    Ok(items) => self.queue.extend(items),
+                    Err(error) => self.failure = Some(error),
+                }
+            }
             self.done = true;
             return Ok(());
         }
@@ -865,6 +871,52 @@ mod tests {
                 text: "only".to_owned()
             }]
         );
+    }
+
+    /// A stream with a tool call whose arguments are not one JSON
+    /// object, and behind it a last line with a text delta that never
+    /// gets its newline and no end mark: the text piece comes out first,
+    /// then the error that names the arguments.
+    #[tokio::test]
+    async fn an_error_at_the_very_end_leaves_the_pieces_before_it() {
+        let server = FakeModelServer::start(Duration::from_secs(5)).expect("the server starts");
+        let mut call_line = br#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"shell","arguments":"{\"command\":"}}]}}]}"#.to_vec();
+        call_line.extend_from_slice(b"\n\n");
+        let tail_line = br#"data: {"choices":[{"delta":{"content":"tail","tool_calls":[{"index":0,"function":{"arguments":"broken}"}}]}}]}"#;
+        let mut body = call_line;
+        body.extend_from_slice(tail_line);
+        server.script(ScriptedResponse {
+            before: Duration::ZERO,
+            abort: false,
+            status: 200,
+            headers: vec![("content-type".to_owned(), "text/event-stream".to_owned())],
+            body: vec![Piece {
+                delay: Duration::ZERO,
+                bytes: body,
+            }],
+        });
+        let provider = a_provider(&server, None);
+
+        let mut turn = provider
+            .turn(&[a_user_message()], &[], Cancel::new())
+            .await
+            .expect("the turn starts");
+        let first = turn.next().await.expect("the turn answers");
+        assert_eq!(
+            first.expect("the text came through"),
+            TurnItem::Text {
+                text: "tail".to_owned()
+            },
+            "the piece before the error is not taken back"
+        );
+        let piece = turn.next().await.expect("the turn answers the error");
+        let AdapterError { message } = piece.expect_err("the turn ends with the error");
+        assert!(
+            message.contains("not one JSON object"),
+            "names the arguments: {message}"
+        );
+        assert!(message.contains("broken"), "carries what came: {message}");
+        assert!(turn.next().await.is_none(), "nothing comes after");
     }
 
     #[tokio::test]
