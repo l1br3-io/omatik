@@ -61,6 +61,14 @@ pub enum Kind {
     ToolResult(ToolResult),
     /// The call was not run.
     ToolDenied(ToolDenied),
+    /// After each turn.
+    Usage(Usage),
+    /// One user hook finished.
+    HookRan(HookRan),
+    /// Something went wrong.
+    Error(ErrorEvent),
+    /// Last event of every run.
+    RunCompleted(RunCompleted),
     /// A kind from a newer omatik, or a line whose `v` is not 1. `raw` is
     /// the whole object, as it came; the typed fields of [`Event`] hold
     /// nothing for it.
@@ -312,6 +320,105 @@ pub struct ToolDenied {
 /// tests hold this list to what the written line has.
 const TOOL_DENIED_FIELDS: &[&str] = &["call", "tool", "by", "reason"];
 
+/// How a run ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RunStatus {
+    /// The run ran to its end.
+    Completed,
+    /// The run was stopped: Ctrl-C, or a cancel through `omatik serve`.
+    Stopped,
+    /// The run stopped at the turn limit.
+    Limit,
+    /// The run failed.
+    Failed,
+}
+
+/// The fields of a `usage` line, after the common ones.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Usage {
+    /// The tokens the turn took in.
+    pub input: u64,
+    /// The tokens the turn wrote.
+    pub output: u64,
+    /// The two together.
+    pub total: u64,
+    /// What the turn cost, in millionths of a dollar, or none when no price
+    /// is set.
+    pub cost_micros: Option<u64>,
+}
+
+/// The fields a `usage` line holds, after the common ones. The golden tests
+/// hold this list to what the written line has.
+const USAGE_FIELDS: &[&str] = &["input", "output", "total", "cost_micros"];
+
+/// The fields of a `hook.ran` line, after the common ones.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct HookRan {
+    /// The hook's command.
+    pub hook: String,
+    /// The moment the hook ran for.
+    pub event: String,
+    /// Whether the hook blocked the action.
+    pub blocked: bool,
+    /// What the hook said went wrong, or none.
+    pub error: Option<String>,
+    /// How long the hook ran, in milliseconds.
+    pub duration_ms: u64,
+}
+
+/// The fields a `hook.ran` line holds, after the common ones. The golden
+/// tests hold this list to what the written line has.
+const HOOK_RAN_FIELDS: &[&str] = &["hook", "event", "blocked", "error", "duration_ms"];
+
+/// The fields of an `error` line, after the common ones.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ErrorEvent {
+    /// What went wrong.
+    pub message: String,
+    /// Whether the run could not go on.
+    pub fatal: bool,
+}
+
+/// The fields an `error` line holds, after the common ones. The golden tests
+/// hold this list to what the written line has.
+const ERROR_FIELDS: &[&str] = &["message", "fatal"];
+
+/// The fields of a `run.completed` line, after the common ones.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct RunCompleted {
+    /// How the run ended.
+    pub status: RunStatus,
+    /// Why the run ended the way it did, or none.
+    pub reason: Option<String>,
+    /// How many turns the run took.
+    pub turns: u64,
+    /// How many tool calls the run made.
+    pub calls: u64,
+    /// How many tool calls were denied.
+    pub denied: u64,
+    /// The tokens the whole run took in.
+    pub input: u64,
+    /// The tokens the whole run wrote.
+    pub output: u64,
+    /// What the whole run cost, in millionths of a dollar, or none when no
+    /// price is set.
+    pub cost_micros: Option<u64>,
+}
+
+/// The fields a `run.completed` line holds, after the common ones. The
+/// golden tests hold this list to what the written line has.
+const RUN_COMPLETED_FIELDS: &[&str] = &[
+    "status",
+    "reason",
+    "turns",
+    "calls",
+    "denied",
+    "input",
+    "output",
+    "cost_micros",
+];
+
 /// Everything that can go wrong while reading or writing an event line.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -471,6 +578,37 @@ impl Event {
                 put(&mut line, "by", &fields.by)?;
                 put(&mut line, "reason", &fields.reason)?;
             }
+            Kind::Usage(fields) => {
+                line.insert("kind".to_owned(), Value::from("usage"));
+                put(&mut line, "input", &fields.input)?;
+                put(&mut line, "output", &fields.output)?;
+                put(&mut line, "total", &fields.total)?;
+                put(&mut line, "cost_micros", &fields.cost_micros)?;
+            }
+            Kind::HookRan(fields) => {
+                line.insert("kind".to_owned(), Value::from("hook.ran"));
+                put(&mut line, "hook", &fields.hook)?;
+                put(&mut line, "event", &fields.event)?;
+                put(&mut line, "blocked", &fields.blocked)?;
+                put(&mut line, "error", &fields.error)?;
+                put(&mut line, "duration_ms", &fields.duration_ms)?;
+            }
+            Kind::Error(fields) => {
+                line.insert("kind".to_owned(), Value::from("error"));
+                put(&mut line, "message", &fields.message)?;
+                put(&mut line, "fatal", &fields.fatal)?;
+            }
+            Kind::RunCompleted(fields) => {
+                line.insert("kind".to_owned(), Value::from("run.completed"));
+                put(&mut line, "status", &fields.status)?;
+                put(&mut line, "reason", &fields.reason)?;
+                put(&mut line, "turns", &fields.turns)?;
+                put(&mut line, "calls", &fields.calls)?;
+                put(&mut line, "denied", &fields.denied)?;
+                put(&mut line, "input", &fields.input)?;
+                put(&mut line, "output", &fields.output)?;
+                put(&mut line, "cost_micros", &fields.cost_micros)?;
+            }
             Kind::Unknown { raw, .. } => {
                 return serde_json::to_string(raw).map_err(EventError::Json);
             }
@@ -577,6 +715,26 @@ impl Event {
                 let fields = ToolDenied::deserialize(&value)?;
                 extra.retain(|key, _| !TOOL_DENIED_FIELDS.contains(&key.as_str()));
                 Kind::ToolDenied(fields)
+            }
+            "usage" => {
+                let fields = Usage::deserialize(&value)?;
+                extra.retain(|key, _| !USAGE_FIELDS.contains(&key.as_str()));
+                Kind::Usage(fields)
+            }
+            "hook.ran" => {
+                let fields = HookRan::deserialize(&value)?;
+                extra.retain(|key, _| !HOOK_RAN_FIELDS.contains(&key.as_str()));
+                Kind::HookRan(fields)
+            }
+            "error" => {
+                let fields = ErrorEvent::deserialize(&value)?;
+                extra.retain(|key, _| !ERROR_FIELDS.contains(&key.as_str()));
+                Kind::Error(fields)
+            }
+            "run.completed" => {
+                let fields = RunCompleted::deserialize(&value)?;
+                extra.retain(|key, _| !RUN_COMPLETED_FIELDS.contains(&key.as_str()));
+                Kind::RunCompleted(fields)
             }
             _ => Kind::Unknown {
                 kind: kind_name.clone(),

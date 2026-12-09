@@ -513,3 +513,337 @@ fn a_word_outside_the_three_of_allowed_by_is_a_reading_error() {
     );
     assert!(matches!(Event::read(&line), Err(EventError::Json(_))));
 }
+
+#[test]
+fn usage_writes_exactly_the_fields_of_the_table() {
+    let event = Event::new(
+        run_id(),
+        8,
+        1_765_300_005_401,
+        Kind::Usage(Usage {
+            input: 812,
+            output: 96,
+            total: 908,
+            cost_micros: None,
+        }),
+    );
+    assert_eq!(
+        written_keys(&event),
+        [
+            "v",
+            "run",
+            "seq",
+            "at",
+            "kind",
+            "input",
+            "output",
+            "total",
+            "cost_micros"
+        ]
+    );
+}
+
+#[test]
+fn hook_ran_writes_exactly_the_fields_of_the_table() {
+    let event = Event::new(
+        run_id(),
+        9,
+        1_765_300_007_100,
+        Kind::HookRan(HookRan {
+            hook: "scripts/gate.sh".to_owned(),
+            event: "before-tool".to_owned(),
+            blocked: false,
+            error: None,
+            duration_ms: 120,
+        }),
+    );
+    assert_eq!(
+        written_keys(&event),
+        [
+            "v",
+            "run",
+            "seq",
+            "at",
+            "kind",
+            "hook",
+            "event",
+            "blocked",
+            "error",
+            "duration_ms"
+        ]
+    );
+}
+
+#[test]
+fn error_writes_exactly_the_fields_of_the_table() {
+    let event = Event::new(
+        run_id(),
+        9,
+        1_765_300_007_100,
+        Kind::Error(ErrorEvent {
+            message: "the endpoint did not answer".to_owned(),
+            fatal: true,
+        }),
+    );
+    assert_eq!(
+        written_keys(&event),
+        ["v", "run", "seq", "at", "kind", "message", "fatal"]
+    );
+}
+
+#[test]
+fn run_completed_writes_exactly_the_fields_of_the_table() {
+    let event = Event::new(
+        run_id(),
+        10,
+        1_765_300_007_102,
+        Kind::RunCompleted(RunCompleted {
+            status: RunStatus::Completed,
+            reason: None,
+            turns: 2,
+            calls: 1,
+            denied: 0,
+            input: 1304,
+            output: 150,
+            cost_micros: None,
+        }),
+    );
+    assert_eq!(
+        written_keys(&event),
+        [
+            "v",
+            "run",
+            "seq",
+            "at",
+            "kind",
+            "status",
+            "reason",
+            "turns",
+            "calls",
+            "denied",
+            "input",
+            "output",
+            "cost_micros"
+        ]
+    );
+}
+
+#[test]
+fn usage_writes_line_8_of_the_example_byte_for_byte() {
+    let event = Event::new(
+        run_id(),
+        8,
+        1_765_300_005_401,
+        Kind::Usage(Usage {
+            input: 812,
+            output: 96,
+            total: 908,
+            cost_micros: None,
+        }),
+    );
+    assert_eq!(event.to_line().unwrap(), line(8));
+}
+
+#[test]
+fn run_completed_writes_line_10_of_the_example_byte_for_byte() {
+    let event = Event::new(
+        run_id(),
+        10,
+        1_765_300_007_102,
+        Kind::RunCompleted(RunCompleted {
+            status: RunStatus::Completed,
+            reason: None,
+            turns: 2,
+            calls: 1,
+            denied: 0,
+            input: 1304,
+            output: 150,
+            cost_micros: None,
+        }),
+    );
+    assert_eq!(event.to_line().unwrap(), line(10));
+}
+
+/// One event of each kind, beside the kind's name as the line spells it.
+fn one_of_each_kind() -> Vec<(&'static str, Event)> {
+    vec![
+        ("run.started", run_started()),
+        (
+            "prompt",
+            Event::new(
+                run_id(),
+                2,
+                1_765_300_000_124,
+                Kind::Prompt(Prompt {
+                    role: Role::User,
+                    text: "Fix the failing test".to_owned(),
+                }),
+            ),
+        ),
+        (
+            "message.delta",
+            Event::new(
+                run_id(),
+                3,
+                1_765_300_000_900,
+                Kind::MessageDelta(MessageDelta {
+                    text: "All ".to_owned(),
+                }),
+            ),
+        ),
+        (
+            "message.completed",
+            Event::new(
+                run_id(),
+                3,
+                1_765_300_000_900,
+                Kind::MessageCompleted(MessageCompleted {
+                    text: "All five tests pass now.".to_owned(),
+                }),
+            ),
+        ),
+        (
+            "tool.call",
+            Event::new(
+                run_id(),
+                4,
+                1_765_300_000_901,
+                Kind::ToolCall(ToolCall {
+                    call: "call_1".to_owned(),
+                    tool: "shell".to_owned(),
+                    arguments: arguments("cargo test"),
+                }),
+            ),
+        ),
+        (
+            "permission.asked",
+            Event::new(
+                run_id(),
+                5,
+                1_765_300_000_901,
+                Kind::PermissionAsked(PermissionAsked {
+                    call: "call_1".to_owned(),
+                    tool: "shell".to_owned(),
+                    arguments: arguments("cargo test"),
+                    rule: Rule::Default,
+                }),
+            ),
+        ),
+        (
+            "permission.answered",
+            Event::new(
+                run_id(),
+                6,
+                1_765_300_003_210,
+                Kind::PermissionAnswered(PermissionAnswered {
+                    call: "call_1".to_owned(),
+                    answer: Answer::Allow,
+                }),
+            ),
+        ),
+        (
+            "tool.result",
+            Event::new(
+                run_id(),
+                7,
+                1_765_300_005_400,
+                Kind::ToolResult(ToolResult {
+                    call: "call_1".to_owned(),
+                    tool: "shell".to_owned(),
+                    output: "test result: ok. 5 passed".to_owned(),
+                    error: None,
+                    duration_ms: 2190,
+                    truncated: false,
+                    allowed_by: AllowedBy::Ask,
+                }),
+            ),
+        ),
+        (
+            "tool.denied",
+            Event::new(
+                run_id(),
+                7,
+                1_765_300_005_400,
+                Kind::ToolDenied(ToolDenied {
+                    call: "call_1".to_owned(),
+                    tool: "shell".to_owned(),
+                    by: DeniedBy::Policy,
+                    reason: "rule 3 denies shell".to_owned(),
+                }),
+            ),
+        ),
+        (
+            "usage",
+            Event::new(
+                run_id(),
+                8,
+                1_765_300_005_401,
+                Kind::Usage(Usage {
+                    input: 812,
+                    output: 96,
+                    total: 908,
+                    cost_micros: Some(1234),
+                }),
+            ),
+        ),
+        (
+            "hook.ran",
+            Event::new(
+                run_id(),
+                9,
+                1_765_300_007_100,
+                Kind::HookRan(HookRan {
+                    hook: "scripts/gate.sh".to_owned(),
+                    event: "before-tool".to_owned(),
+                    blocked: true,
+                    error: Some("the hook refused".to_owned()),
+                    duration_ms: 120,
+                }),
+            ),
+        ),
+        (
+            "error",
+            Event::new(
+                run_id(),
+                9,
+                1_765_300_007_100,
+                Kind::Error(ErrorEvent {
+                    message: "the endpoint did not answer".to_owned(),
+                    fatal: false,
+                }),
+            ),
+        ),
+        (
+            "run.completed",
+            Event::new(
+                run_id(),
+                10,
+                1_765_300_007_102,
+                Kind::RunCompleted(RunCompleted {
+                    status: RunStatus::Stopped,
+                    reason: Some("stopped by the user".to_owned()),
+                    turns: 2,
+                    calls: 1,
+                    denied: 1,
+                    input: 1304,
+                    output: 150,
+                    cost_micros: Some(1234),
+                }),
+            ),
+        ),
+    ]
+}
+
+#[test]
+fn all_thirteen_kinds_write_their_name_and_read_back() {
+    for (name, event) in one_of_each_kind() {
+        let written = event.to_line().unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&written).unwrap();
+        let written_kind = parsed
+            .get("kind")
+            .and_then(serde_json::Value::as_str)
+            .unwrap();
+        assert_eq!(written_kind, name);
+        assert_eq!(Event::read(&written).unwrap(), event);
+    }
+}
