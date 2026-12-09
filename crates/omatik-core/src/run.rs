@@ -121,6 +121,9 @@ pub struct Adapters {
 pub struct RunInput {
     /// The adapters.
     pub adapters: Adapters,
+    /// The conversation the run starts from, empty for a fresh run: a
+    /// run that continues one hands in what was read back from the store.
+    pub conversation: Vec<Message>,
     /// The user's text.
     pub prompt: String,
     /// The run's id.
@@ -200,7 +203,7 @@ pub async fn run(input: RunInput) -> RunOutput {
         cancel: input.cancel,
         seq: 0,
         status: RunStatus::Failed,
-        conversation: Vec::new(),
+        conversation: input.conversation,
         totals: Totals::default(),
         tools: Vec::new(),
     };

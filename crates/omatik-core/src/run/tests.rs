@@ -96,6 +96,7 @@ fn request_with(
             context: None,
         },
         secrets: Secrets::new(Vec::<String>::new()),
+        conversation: Vec::new(),
         prompt: "Fix the failing test".to_owned(),
         run: RunId::from_text(RUN_ID).expect("32 hex characters"),
         cwd: "/home/me/app".to_owned(),
@@ -1195,4 +1196,240 @@ fn case_15_a_secret_in_a_tools_output_is_masked() {
             error: None,
         }
     );
+}
+
+/// A context that keeps only the last message of the conversation, for the
+/// shorter case.
+struct LastMessageOnly;
+
+impl crate::adapter::Context for LastMessageOnly {
+    fn prepare(&self, conversation: &[Message]) -> crate::adapter::BoxFut<'static, Vec<Message>> {
+        Box::pin(std::future::ready(
+            conversation.last().cloned().into_iter().collect(),
+        ))
+    }
+}
+
+/// Case 13: with a `Context` that hands back a shorter conversation, the
+/// provider receives the shorter one on the second turn; the events are
+/// the run's own, and the stored conversation is whole.
+#[test]
+fn case_13_a_shorter_conversation_is_what_the_model_gets() {
+    let store = FakeStore::new();
+    let provider = ScriptedProvider::new(vec![
+        ScriptedTurn::Items(vec![
+            a_tool_call("call_1", "shell", "ls"),
+            TurnItem::Usage {
+                input: 400,
+                output: 6,
+                total: 406,
+                cost_micros: None,
+            },
+        ]),
+        ScriptedTurn::Items(vec![
+            TurnItem::Text {
+                text: "Shortened.".to_owned(),
+            },
+            TurnItem::Usage {
+                input: 320,
+                output: 7,
+                total: 327,
+                cost_micros: None,
+            },
+        ]),
+    ]);
+    let provider_handle = provider.clone();
+    let mut request = request_with(
+        Vec::new(),
+        &store,
+        Vec::new(),
+        None,
+        FakeTools::new(vec![shell_spec()]),
+        Some(Box::new(FakePolicy::new().with_rule(
+            "shell",
+            Decision::Allow {
+                allowed_by: AllowedBy::Rule,
+            },
+        ))),
+        None,
+    );
+    request.adapters.provider = Box::new(provider);
+    request.adapters.context = Some(Box::new(LastMessageOnly));
+    let output = block_on(run(request));
+
+    assert_events_match(&store, include_str!("golden/shorter.jsonl"));
+    let asked = provider_handle.asked_with();
+    assert_eq!(asked.len(), 2, "the model was asked twice");
+    assert_eq!(
+        asked.last().expect("the second ask"),
+        &[Message {
+            role: MessageRole::Tool,
+            parts: vec![Part::ToolResult {
+                call: "call_1".to_owned(),
+                output: "ok".to_owned(),
+                error: None,
+            }],
+        }],
+        "the second turn got the shorter conversation"
+    );
+    // The stored conversation is unchanged: the whole turn is in it.
+    assert_eq!(output.conversation.len(), 4);
+}
+
+/// With no `Context` adapter the provider receives the conversation as it
+/// is stored.
+#[test]
+fn with_no_context_the_provider_receives_the_stored_conversation() {
+    let store = FakeStore::new();
+    let provider = ScriptedProvider::new(vec![
+        ScriptedTurn::Items(vec![
+            a_tool_call("call_1", "shell", "ls"),
+            TurnItem::Usage {
+                input: 400,
+                output: 6,
+                total: 406,
+                cost_micros: None,
+            },
+        ]),
+        ScriptedTurn::Items(vec![
+            TurnItem::Text {
+                text: "Whole.".to_owned(),
+            },
+            TurnItem::Usage {
+                input: 320,
+                output: 7,
+                total: 327,
+                cost_micros: None,
+            },
+        ]),
+    ]);
+    let provider_handle = provider.clone();
+    let mut request = request_with(
+        Vec::new(),
+        &store,
+        Vec::new(),
+        None,
+        FakeTools::new(vec![shell_spec()]),
+        Some(Box::new(FakePolicy::new().with_rule(
+            "shell",
+            Decision::Allow {
+                allowed_by: AllowedBy::Rule,
+            },
+        ))),
+        None,
+    );
+    request.adapters.provider = Box::new(provider);
+    block_on(run(request));
+
+    let asked = provider_handle.asked_with();
+    let second = asked.last().expect("the second ask");
+    assert_eq!(second.len(), 3, "the stored conversation, whole");
+    assert_eq!(
+        second.first().expect("the user message").role,
+        MessageRole::User
+    );
+}
+
+/// Case 14: an unknown part in the conversation the run starts from is
+/// still in the conversation it ends with, byte for byte.
+#[test]
+fn case_14_an_unknown_part_goes_through_a_run_unchanged() {
+    let store = FakeStore::new();
+    let raw: serde_json::Value =
+        serde_json::from_str(r#"{"kind":"future.image","note":{"b":1,"a":2},"url":"x"}"#)
+            .expect("the fixture parses");
+    let mut request = plain_request(
+        ScriptedTurn::Items(vec![
+            TurnItem::Text {
+                text: "Seen.".to_owned(),
+            },
+            TurnItem::Usage {
+                input: 220,
+                output: 5,
+                total: 225,
+                cost_micros: None,
+            },
+        ]),
+        &store,
+        Vec::new(),
+        None,
+    );
+    request.conversation = vec![
+        Message {
+            role: MessageRole::User,
+            parts: vec![Part::Text {
+                text: "earlier question".to_owned(),
+            }],
+        },
+        Message {
+            role: MessageRole::Tool,
+            parts: vec![Part::Unknown {
+                kind: "future.image".to_owned(),
+                raw: raw.clone(),
+            }],
+        },
+    ];
+    let output = block_on(run(request));
+
+    assert_events_match(&store, include_str!("golden/unknown-part.jsonl"));
+    let carried = output.conversation.get(1).expect("the tool message");
+    assert_eq!(
+        carried,
+        &Message {
+            role: MessageRole::Tool,
+            parts: vec![Part::Unknown {
+                kind: "future.image".to_owned(),
+                raw: raw.clone(),
+            }],
+        }
+    );
+    // Byte for byte: the raw value writes back as the text it came in as.
+    assert_eq!(
+        serde_json::to_string(&raw).expect("the raw value writes back"),
+        r#"{"kind":"future.image","note":{"b":1,"a":2},"url":"x"}"#,
+    );
+}
+
+/// Case 17: while one sink has not finished taking an event, no later
+/// event reaches any sink.
+#[test]
+fn case_17_no_later_event_while_a_sink_is_not_ready() {
+    let journal = Journal::new();
+    let store = FakeStore::new().with_journal(journal.clone());
+    let quick = RecordingSink::new("a").with_journal(journal.clone());
+    let gate = Arc::new(AtomicBool::new(false));
+    let slow = RecordingSink::new("b")
+        .waiting_for(Arc::clone(&gate))
+        .with_journal(journal.clone());
+    let sinks: Vec<Box<dyn EventSink>> = vec![Box::new(quick), Box::new(slow)];
+
+    let mut request = plain_request(plain_turn(), &store, sinks, None);
+    request.cancel = Cancel::new();
+    let finished = std::thread::spawn(move || block_on(run(request)));
+
+    // The first event reached the store and the quick sink; the slow sink
+    // is still holding it, and nothing later has moved.
+    let mut spins = 0usize;
+    while !journal.entries().iter().any(|entry| entry == "a 1") {
+        spins += 1;
+        assert!(spins < 1_000_000, "the first event never reached sink a");
+        std::thread::yield_now();
+    }
+    assert_eq!(
+        journal.entries(),
+        ["store 1", "a 1"],
+        "no later event while the slow sink holds event 1"
+    );
+
+    gate.store(true, Ordering::SeqCst);
+    let output = finished.join().expect("the run finished");
+    assert_eq!(output.status, RunStatus::Completed);
+
+    let mut expected = Vec::new();
+    for seq in 1..=8u64 {
+        for who in ["store", "a", "b"] {
+            expected.push(format!("{who} {seq}"));
+        }
+    }
+    assert_eq!(journal.entries(), expected, "the order of arrivals");
 }

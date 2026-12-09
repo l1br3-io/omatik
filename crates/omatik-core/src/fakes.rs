@@ -13,8 +13,8 @@ use std::future::poll_fn;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::task::{Context as TaskContext, Poll, RawWaker, RawWakerVTable, Waker};
-use std::thread::{self, Thread};
+use std::task::{Context as TaskContext, Poll, Waker};
+use std::thread;
 use std::vec;
 
 use crate::adapter::{
@@ -50,54 +50,18 @@ impl Journal {
     }
 }
 
-/// Runs one future to its end, with no runtime: parks the thread whenever
-/// the future is not ready, until its waker wakes the thread again. Test
+/// Runs one future to its end, with no runtime: when the future is not
+/// ready, the poll loop sleeps a tick and polls again, so a double that
+/// pends on a flag is re-polled until another thread moves the flag. Test
 /// support only; a host that runs real runs supplies a real executor.
 pub fn block_on<F: Future>(future: F) -> F::Output {
-    fn vtable() -> &'static RawWakerVTable {
-        unsafe fn clone_waker(data: *const ()) -> RawWaker {
-            // SAFETY: `data` is the raw part of a waker this function's
-            // caller made, an `Arc<Thread>` leaked by `into_raw`. Taking a
-            // copy and forgetting the original keeps the count balanced.
-            let thread = unsafe { Arc::from_raw(data.cast::<Thread>()) };
-            let copy = Arc::clone(&thread);
-            std::mem::forget(thread);
-            RawWaker::new(Arc::into_raw(copy).cast::<()>(), vtable())
-        }
-        unsafe fn wake(data: *const ()) {
-            // SAFETY: `data` is a leaked `Arc<Thread>`; this call takes
-            // ownership, unparks the thread and drops the last count.
-            let thread = unsafe { Arc::from_raw(data.cast::<Thread>()) };
-            thread.unpark();
-        }
-        unsafe fn wake_by_ref(data: *const ()) {
-            // SAFETY: `data` is a leaked `Arc<Thread>`; ownership stays
-            // with the waker, so the handle is forgotten after the unpark.
-            let thread = unsafe { Arc::from_raw(data.cast::<Thread>()) };
-            thread.unpark();
-            std::mem::forget(thread);
-        }
-        unsafe fn drop_waker(data: *const ()) {
-            // SAFETY: `data` is a leaked `Arc<Thread>`; dropping it here is
-            // the one decrement that matches the one `into_raw`.
-            drop(unsafe { Arc::from_raw(data.cast::<Thread>()) });
-        }
-        static VTABLE: RawWakerVTable =
-            RawWakerVTable::new(clone_waker, wake, wake_by_ref, drop_waker);
-        &VTABLE
-    }
-
-    let runner = Arc::new(thread::current());
-    let raw = RawWaker::new(Arc::into_raw(runner).cast::<()>(), vtable());
-    // SAFETY: `raw` was made from a leaked `Arc<Thread>` with this
-    // module's vtable, which the waker now owns.
-    let waker = unsafe { Waker::from_raw(raw) };
     let mut future = Box::pin(future);
-    let mut context = TaskContext::from_waker(&waker);
+    let waker = Waker::noop();
+    let mut context = TaskContext::from_waker(waker);
     loop {
         match future.as_mut().poll(&mut context) {
             Poll::Ready(value) => return value,
-            Poll::Pending => thread::park(),
+            Poll::Pending => thread::sleep(std::time::Duration::from_millis(1)),
         }
     }
 }
@@ -139,27 +103,45 @@ pub enum ScriptedTurn {
     UntilCancelled(Vec<TurnItem>),
 }
 
-/// A provider that hands out scripted turns, one per call of `turn`.
+/// A provider that hands out scripted turns, one per call of `turn`, and
+/// records the conversations it was asked with. A clone shares the state,
+/// so a test can read what the run asked after the provider was handed
+/// over.
+#[derive(Debug, Clone)]
 pub struct ScriptedProvider {
-    turns: Mutex<vec::IntoIter<ScriptedTurn>>,
+    turns: Arc<Mutex<vec::IntoIter<ScriptedTurn>>>,
+    asked: Arc<Mutex<Vec<Vec<Message>>>>,
 }
 
 impl ScriptedProvider {
     /// A provider with these turns, handed out in order.
     pub fn new(turns: Vec<ScriptedTurn>) -> Self {
         Self {
-            turns: Mutex::new(turns.into_iter()),
+            turns: Arc::new(Mutex::new(turns.into_iter())),
+            asked: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    /// Every conversation the provider was asked with, in order.
+    pub fn asked_with(&self) -> Vec<Vec<Message>> {
+        self.asked
+            .lock()
+            .expect("no test holds the provider")
+            .clone()
     }
 }
 
 impl Provider for ScriptedProvider {
     fn turn(
         &self,
-        _conversation: &[Message],
+        conversation: &[Message],
         _tools: &[ToolSpec],
         cancel: Cancel,
     ) -> BoxFut<'static, Result<Box<dyn Turn>, AdapterError>> {
+        self.asked
+            .lock()
+            .expect("no test holds the provider")
+            .push(conversation.to_vec());
         let next = self
             .turns
             .lock()
