@@ -350,6 +350,40 @@ decision = \"ask\"
     }
 
     #[test]
+    fn a_pattern_that_is_not_text_is_an_error_on_a_tool_that_takes_it() {
+        let parse_fourth =
+            |fourth: &str| Policy::parse(&format!("{THREE_RULES}[[rules]]\n{fourth}"));
+        // A number where a `path` pattern belongs, on a tool that takes
+        // a path. Under the old break this parsed as the empty pattern.
+        let error = parse_fourth("tool = \"read_file\"\npath = 3\ndecision = \"allow\"")
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            PolicyError::BadPattern { index: 4, ref key } if key == "path"
+        ));
+        assert!(
+            error.to_string().contains("rule 4") && error.to_string().contains("`path`"),
+            "no `rule 4` or `path` in: {error}"
+        );
+        // The same for `command` on `shell`, whose command is text.
+        let error = parse_fourth("tool = \"shell\"\ncommand = 3\ndecision = \"allow\"")
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            PolicyError::BadPattern { index: 4, ref key } if key == "command"
+        ));
+        // A list and a table are refused the same way.
+        assert!(matches!(
+            parse_fourth("tool = \"read_file\"\npath = [\"a.rs\"]\ndecision = \"allow\""),
+            Err(PolicyError::BadPattern { index: 4, ref key }) if key == "path"
+        ));
+        assert!(matches!(
+            parse_fourth("tool = \"read_file\"\npath = { deep = true }\ndecision = \"allow\""),
+            Err(PolicyError::BadPattern { index: 4, ref key }) if key == "path"
+        ));
+    }
+
+    #[test]
     fn the_spec_four_mistakes_are_each_their_own_variant() {
         let parse_fourth =
             |fourth: &str| Policy::parse(&format!("{THREE_RULES}[[rules]]\n{fourth}")).unwrap_err();
