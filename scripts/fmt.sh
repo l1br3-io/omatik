@@ -10,12 +10,15 @@ set -euo pipefail
 EDITION=2024
 tmp="" # the selftest's throwaway tree; cleaned by the EXIT trap
 
-# plan prints the command the given arguments select, one line, and
-# returns 1 with a message on stderr when the arguments are not usable.
-plan() {
+# resolve checks the arguments and fills FILES with one path per
+# element, safe for any file name: no path leaves FILES empty (cargo
+# fmt --all), a .rs file leaves the one file, a directory leaves every
+# .rs under it, recursively. Returns 1 with a message on stderr when
+# the arguments are not usable.
+resolve() {
+    FILES=()
     local path
     if [ "$#" -eq 0 ]; then
-        echo "cargo fmt --all"
         return 0
     fi
     path="$1"
@@ -25,24 +28,39 @@ plan() {
     fi
     if [ -f "$path" ]; then
         case "$path" in
-            *.rs) echo "rustfmt --edition $EDITION $path" ;;
+            *.rs) FILES+=("$path") ;;
             *) echo "fmt: not a .rs file: $path" >&2; return 1 ;;
         esac
         return 0
     fi
-    local files
-    files=$(find "$path" -type f -name '*.rs' | sort)
-    if [ -z "$files" ]; then
+    local f
+    while IFS= read -r -d '' f; do
+        FILES+=("$f")
+    done < <(find "$path" -type f -name '*.rs' -print0 | sort -z)
+    if [ "${#FILES[@]}" -eq 0 ]; then
         echo "fmt: no .rs files under $path" >&2
         return 1
     fi
-    echo "rustfmt --edition $EDITION $(printf '%s\n' "$files" | tr '\n' ' ' | sed 's/ $//')"
+}
+
+# plan prints the command the given arguments select, one line, and
+# returns 1 with a message on stderr when the arguments are not usable.
+plan() {
+    resolve "$@" || return 1
+    if [ "${#FILES[@]}" -eq 0 ]; then
+        echo "cargo fmt --all"
+    else
+        echo "rustfmt --edition $EDITION ${FILES[*]}"
+    fi
 }
 
 run() {
-    local cmd
-    cmd=$(plan "$@") || return 1
-    eval "$cmd"
+    resolve "$@" || return 1
+    if [ "${#FILES[@]}" -eq 0 ]; then
+        cargo fmt --all
+        return
+    fi
+    rustfmt --edition "$EDITION" "${FILES[@]}"
 }
 
 selftest() {
@@ -86,6 +104,28 @@ selftest() {
     : > "$tmp/README.md"
     out=$("$self" --dry-run "$tmp/README.md" 2>&1) && st=0 || st=$?
     check not-rs "fmt: not a .rs file: $tmp/README.md" "$out" "$st" 1
+
+    # A directory whose .rs names hold a space and shell syntax reaches
+    # rustfmt as file names: a stand-in rustfmt prints its arguments,
+    # and nothing inside a name is evaluated.
+    mkdir -p "$tmp/inject/src" "$tmp/bin"
+    : > "$tmp/inject/src/a b.rs"
+    : > "$tmp/inject/src/c\$(touch POC-FMT).rs"
+    cat > "$tmp/bin/rustfmt" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$@"
+EOF
+    chmod +x "$tmp/bin/rustfmt"
+    expected="--edition
+2024
+$tmp/inject/src/a b.rs
+$tmp/inject/src/c\$(touch POC-FMT).rs"
+    out=$(cd "$tmp" && PATH="$tmp/bin:$PATH" "$self" "$tmp/inject/src" 2>&1) && st=0 || st=$?
+    check inject-dir "$expected" "$out" "$st" 0
+    if [ -e "$tmp/POC-FMT" ]; then
+        echo "selftest inject-dir failed: the file name was evaluated, POC-FMT was created"
+        ok=1
+    fi
 
     return "$ok"
 }
