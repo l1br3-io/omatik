@@ -125,10 +125,20 @@ mod tests {
             ("*", "a/b", false),
             ("*.rs", "main.rs", true),
             ("*.rs", "src/main.rs", false),
+            // A `*` eats up to the next `/`, the character before it
+            // included: three segments need three pieces, two do not.
+            ("*/*/*.rs", "a/b/c.rs", true),
+            ("*/*/*.rs", "a/b.rs", false),
             // `**`: any characters, `/` included; none is also a match.
             ("**", "a/b/c", true),
             ("**", "", true),
             ("src/**", "src/x", true),
+            // A `**` widens from every length matched so far, not only
+            // from the longest one: a rule shaped like the page's
+            // `**/src/**` names a path several folders deep.
+            ("*aa**a", "aaa", true),
+            ("**/x", "q/x", true),
+            ("**/src/**", "/work/proj/src/a/b.rs", true),
             // `?`: one character, whatever it is.
             ("read_f?le", "read_file", true),
             ("read_f?le", "read_ffile", false),
