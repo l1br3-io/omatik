@@ -325,6 +325,20 @@ mod tests {
         }
     }
 
+    /// The server listens on 127.0.0.1 only: it talks to the test and to
+    /// nothing else, and it is not reachable from another machine.
+    #[test]
+    fn the_fake_server_listens_on_loopback_only() {
+        let server =
+            FakeModelServer::start(Duration::from_millis(500)).expect("the fake server starts");
+        let address = server.address();
+        assert_eq!(
+            address.ip(),
+            std::net::IpAddr::from([127, 0, 0, 1]),
+            "the listener is on 127.0.0.1: {address}"
+        );
+    }
+
     #[test]
     fn a_test_starts_it_sends_one_request_and_gets_the_scripted_answer() {
         let server =
