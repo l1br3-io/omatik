@@ -2,6 +2,27 @@
 //!
 //! Nothing here starts a runtime, opens a file or talks to the network:
 //! every effect goes through an adapter the host hands in.
+//!
+//! # What is stable, and what is not
+//!
+//! **The whole Rust API of this crate is unstable.** The crate is version
+//! 0.x, and anything here can change between minor versions until a second
+//! program embeds the core. What is stable from the start are the
+//! contracts the core keeps with the world outside Rust:
+//!
+//! - The event format, one flat JSON object per line: [`docs/events.md`],
+//!   the `events` spec's page. Scripts and clients read these lines
+//!   without ever seeing this crate.
+//! - Later, the HTTP protocol of `omatik serve`: `docs/serve.md`, with the
+//!   `serve` module. Nothing of it exists yet.
+//!
+//! A program that embeds the core accepts that its build can break on an
+//! update; a program that reads the event lines does not. Write to the
+//! lines, not to the traits, when you can.
+//!
+//! [`docs/events.md`]: https://github.com/l1br3/omatik/blob/main/docs/events.md
+//! [`docs/serve.md`]: https://github.com/l1br3/omatik/blob/main/docs/serve.md
+#![warn(missing_docs)]
 
 pub mod adapter;
 pub mod conversation;
