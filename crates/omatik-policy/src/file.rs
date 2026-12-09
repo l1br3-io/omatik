@@ -430,7 +430,14 @@ env = [\"GITHUB_TOKEN\", \"NOT_SET_TOKEN\"]
     #[test]
     fn an_unknown_key_in_secrets_is_an_error() {
         let text = "[secrets]\nenv = []\nfiles = [\"/etc/passwd\"]";
-        assert!(matches!(Policy::parse(text), Err(PolicyError::Toml(_))));
+        let error = Policy::parse(text).unwrap_err();
+        // The error is TOML's own, and it names the key it refuses, so
+        // the reader can find the line.
+        assert!(matches!(error, PolicyError::Toml(_)));
+        assert!(
+            error.to_string().contains("files"),
+            "no `files` in: {error}"
+        );
     }
 
     #[test]
