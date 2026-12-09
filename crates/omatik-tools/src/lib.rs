@@ -10,6 +10,10 @@
 //!
 //! A relative path is taken from the run's working directory, which the
 //! [`Builtin`] is handed. A cap sits on everything a tool returns.
+//!
+//! The futures of this crate are polled inside a tokio 1.x runtime with
+//! its time driver on (`enable_all`). Polled outside one, every call
+//! panics: there is no reactor running.
 #![warn(missing_docs)]
 #![warn(clippy::indexing_slicing, clippy::arithmetic_side_effects)]
 
@@ -191,7 +195,9 @@ impl Builtin {
 
     /// The environment a command is given. Hand what
     /// [`command_environment`](env::command_environment) gives; without
-    /// it, a command gets an empty environment.
+    /// it, a command gets an empty environment. With no `PATH` handed,
+    /// `/bin/sh` falls back to its own default, which on a Mac ends
+    /// with the working directory, so a host always hands a `PATH`.
     pub fn with_environment(mut self, environment: Vec<(String, String)>) -> Self {
         self.environment = environment;
         self

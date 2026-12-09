@@ -29,12 +29,18 @@ Reads a text file and returns its lines, each with its number, as
 
 One call returns at most 2,000 lines and 64 KiB. When there is more, the
 answer ends with a line that says how many lines are left and names the
-`offset` for the next call, and the result is marked truncated.
+`offset` for the next call, and the result is marked truncated. One line
+longer than 64 KiB is cut: the answer says which line was cut and that
+the rest of that line is not shown, and the result is marked truncated.
+An `offset` past the last line is answered with how many lines the file
+has and the word that there is no such line; it is not an error.
 
 A file that is not text is refused: a NUL byte in the first 8 KiB makes
 it a binary file, and text that is not UTF-8 is refused too. A missing
 file and a directory are errors, and the error names the path and says
-what was tried.
+what was tried. A path that is not a regular file once its links are
+followed (a fifo with no writer, `/dev/null`) is refused without being
+opened; a link to a regular file still reads.
 
 ## write_file
 
@@ -79,15 +85,22 @@ The command runs as `/bin/sh -c <command>`, so nothing in it may depend
 on bash. Standard input is closed, and nothing gets a terminal: a
 program that waits on the terminal stops at once.
 
-The answer is the output, then a last line `exit status: N`. Standard
-output and standard error are joined in the order the command wrote
-them. Output is capped at 10,000 characters from the start and 10,000
-from the end; when the middle is cut, one line says how many characters
-were left out.
+The answer is the output, then a last line `exit status: N`. A line
+`exit status: N` with N over zero is not the error flag: the failure is
+part of the output, and the result's error is set only when the command
+was killed. Standard output and standard error are joined in the order
+the command wrote them. Output is capped at 10,000 characters from the
+start and 10,000 from the end; when the middle is cut, one line says how
+many characters were left out.
 
-When the time limit lapses, the whole process group is killed: the
-command and everything it started. The answer is the output so far, with
-an error that says it timed out.
+When the time limit lapses, the process group is killed: the command and
+everything it started that stayed in the group. A process that left the
+group (with `setsid`) survives. The answer is the output so far, with an
+error that says it timed out.
+
+A cancelled run is answered at once: the process group is killed the
+same way, and the answer is the output so far, with an error that says
+the run was cancelled.
 
 ## What a command can see
 
@@ -98,7 +111,7 @@ A command gets omatik's own environment, minus two kinds of variable:
 - every variable named in `[secrets] env` in `omatik.toml`.
 
 Everything not listed is visible to the command. There is no way for a
-rule to let one secret through. The filtering is done once, in
-`command_environment` of `omatik-tools`, and the same filtered
-environment is handed to the tools, to hooks and to MCP servers: a hook
-and an MCP server see exactly what a command sees.
+rule to let one secret through. The filtering is done by
+`command_environment`, which is public in `omatik-tools`: the host hands
+the tools their environment with `with_environment` on the built-in
+tools.

@@ -10,10 +10,9 @@
 /// The environment a command is given: the one handed in, minus the
 /// key variable and every variable named in the secrets list.
 ///
-/// `assemble()` in the binary calls this once with omatik's own
-/// environment and hands what comes back to the tools, to `hooks` and
-/// to `mcp`, so every child process sees the same environment, and
-/// neither crate depends on this one.
+/// The function is public so the host can build the environment once
+/// and hand it to the tools with
+/// [`with_environment`](crate::Builtin::with_environment).
 pub fn command_environment(
     env: impl IntoIterator<Item = (String, String)>,
     key_variable: &str,
