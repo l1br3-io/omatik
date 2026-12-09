@@ -418,6 +418,83 @@ mod tests {
         );
     }
 
+    /// A request whose body is over the cap of 16 * 1024 * 1024 bytes is
+    /// not held whole: the server stops reading, and nothing is recorded.
+    #[test]
+    fn a_request_over_the_body_cap_is_not_held_whole() {
+        let server =
+            FakeModelServer::start(Duration::from_secs(10)).expect("the fake server starts");
+        let content_length = 16 * 1024 * 1024 + 1024 * 1024;
+        let mut stream = TcpStream::connect(server.address()).expect("it connects");
+        let head =
+            format!("POST /chat/completions HTTP/1.1\r\ncontent-length: {content_length}\r\n\r\n");
+        stream
+            .write_all(head.as_bytes())
+            .expect("the head goes out");
+        // The whole over-cap body. The write may end early when the
+        // server drops the connection. Then the connection is drained to
+        // its end, so the server has done whatever it does with the
+        // request before the test looks.
+        let body = vec![b'x'; content_length];
+        let _ = stream.write_all(&body);
+        let mut sink = Vec::new();
+        let _ = stream.read_to_end(&mut sink);
+
+        assert_eq!(
+            server.requests().len(),
+            0,
+            "an over-cap request is not held whole"
+        );
+    }
+
+    /// The names of headers come to a test in lower case, whatever the
+    /// client sent.
+    #[test]
+    fn header_names_come_to_a_test_in_lower_case() {
+        let server =
+            FakeModelServer::start(Duration::from_millis(500)).expect("the fake server starts");
+        server.script(a_stream_of_two_pieces());
+
+        let mut stream = TcpStream::connect(server.address()).expect("it connects");
+        stream
+            .write_all(
+                b"POST /chat/completions HTTP/1.1\r\n\
+                  aUtHoRiZaTiOn: Bearer test-key\r\n\
+                  CoNtEnT-lEnGtH: 5\r\n\
+                  \r\n\
+                  hello",
+            )
+            .expect("it writes");
+        let mut sink = Vec::new();
+        let _ = stream.read_to_end(&mut sink);
+
+        let request = &server.requests()[0];
+        assert!(
+            request
+                .headers
+                .iter()
+                .any(|(name, _)| name == "authorization"),
+            "the mixed-case name is recorded lower: {:?}",
+            request.headers
+        );
+        assert!(
+            request
+                .headers
+                .iter()
+                .any(|(name, _)| name == "content-length"),
+            "the mixed-case name is recorded lower: {:?}",
+            request.headers
+        );
+        assert!(
+            request
+                .headers
+                .iter()
+                .all(|(name, _)| *name == name.to_ascii_lowercase()),
+            "every name is lower case: {:?}",
+            request.headers
+        );
+    }
+
     /// A client that sends nothing meets a server that stops waiting: the
     /// connection closes and the test does not hang.
     #[test]
