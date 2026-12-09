@@ -22,8 +22,11 @@ use crate::{SessionStore, StoreError};
 const LINE_CAP: usize = 16 * 1024 * 1024;
 
 /// How many bytes a line is read in, one piece at a time, so a line of
-/// any size never has to be held whole: at the moment a line over the
-/// cap is refused, no more than the cap plus one piece is held.
+/// any size never has to be held whole: when a line over the cap is
+/// refused, about the cap plus two pieces is held — the gathered bytes
+/// can run one piece past the cap before the check finds them, and the
+/// piece buffer holds one more — never the whole line, whose body past
+/// that was only scanned.
 const PIECE: usize = 64 * 1024;
 
 /// How many bytes the last-line reader looks at one go, from the end of
@@ -218,8 +221,8 @@ impl<'reader, R: Read> LineReader<'reader, R> {
     /// ends before a newline: the bytes after the final newline are half
     /// a line, left by a crash, and are dropped whatever their length. A
     /// complete line longer than [`LINE_CAP`] is refused as line
-    /// `number`, and the refusal is made while at most the cap plus one
-    /// piece is held.
+    /// `number`; the refusal holds about the cap plus two pieces, and
+    /// the rest of the line was only scanned, never held.
     fn next_line(
         &mut self,
         path: &Path,
