@@ -226,6 +226,8 @@ struct LinePicker {
     output: String,
     /// The line being assembled, before its number.
     carry: String,
+    /// The number of the line the cap cut, if one was.
+    cut_line: Option<u64>,
 }
 
 impl LinePicker {
@@ -238,6 +240,7 @@ impl LinePicker {
             shown: 0,
             output: String::new(),
             carry: String::new(),
+            cut_line: None,
         }
     }
 
@@ -314,6 +317,7 @@ impl LinePicker {
                 self.output.push_str(head);
             }
             self.shown = 1;
+            self.cut_line = Some(number);
             self.mode = Mode::Count;
         } else if self.shown > 0 && self.output.len().saturating_add(piece_len) > BYTE_CAP {
             self.mode = Mode::Count;
@@ -355,6 +359,7 @@ impl LinePicker {
                 self.output.push_str(head);
             }
             self.shown = 1;
+            self.cut_line = Some(number);
             self.carry.clear();
             self.mode = Mode::Count;
         } else if self.shown > 0 && self.output.len().saturating_add(piece_len) > BYTE_CAP {
@@ -363,20 +368,36 @@ impl LinePicker {
         }
     }
 
-    /// The answer: the lines shown, and what the read counted.
+    /// The answer: the lines shown, what the caps cut, and what the
+    /// read counted. A cut line is named, and its rest is not offered
+    /// to an offset, because no offset reads into a line.
     fn answer(self, offset: u64) -> Answer {
+        let cut_line = self.cut_line;
         let left = self
             .lines_done
             .saturating_sub(self.lines_before_offset())
             .saturating_sub(u64::try_from(self.shown).unwrap_or(u64::MAX));
         let mut answer = Answer::plain(self.output);
+        let mut truncated = false;
+        if cut_line.is_some() && !answer.output.is_empty() && !answer.output.ends_with('\n') {
+            // The cut head ends inside the line: the notice starts on a
+            // line of its own.
+            answer.output.push('\n');
+        }
+        if let Some(line) = cut_line {
+            answer.output.push_str(&format!(
+                "[truncated: line {line} is longer than the 64 KiB cap: only its first part is shown; the rest of the line is not shown]\n"
+            ));
+            truncated = true;
+        }
         if left > 0 {
             let next_offset = offset.saturating_add(u64::try_from(self.shown).unwrap_or(u64::MAX));
             answer.output.push_str(&format!(
                 "[truncated: {left} more lines in the file; call again with offset {next_offset}]\n"
             ));
-            answer.truncated = true;
+            truncated = true;
         }
+        answer.truncated = truncated;
         answer
     }
 }
@@ -676,6 +697,64 @@ mod tests {
             u64::from(counting.reads) >= total / 4096,
             "the reads were small: {} calls",
             counting.reads
+        );
+    }
+
+    /// One line alone that is over the byte cap is cut, and the answer
+    /// says so: which line was cut, that the rest of the line is not
+    /// shown, and `truncated` is true. The notice names no offset: the
+    /// rest of a cut line cannot be read with one.
+    #[test]
+    fn a_line_over_the_cap_is_cut_with_a_notice() {
+        let dir = TestDir::new();
+        let long = "x".repeat(100_000);
+        dir.write("long.txt", &format!("{long}\n"));
+        let answer =
+            read(&dir, serde_json::json!({ "path": "long.txt" })).expect("the file is read");
+        assert!(answer.truncated, "the cap cut the line");
+        assert!(answer.output.starts_with("1: "), "the beginning is shown");
+        let notice = answer
+            .output
+            .lines()
+            .find(|line| line.starts_with('['))
+            .unwrap_or_default();
+        assert!(
+            notice.contains("line 1"),
+            "the notice names the line: {notice}"
+        );
+        assert!(
+            notice.contains("is not shown"),
+            "the notice says the rest is not shown: {notice}"
+        );
+        assert!(
+            !notice.contains("offset"),
+            "the notice points at no offset: {notice}"
+        );
+    }
+
+    /// A long first line with lines after it is cut, the answer says
+    /// the line was cut, and the count of the lines left names the next
+    /// offset, which is the line after the cut one.
+    #[test]
+    fn a_cut_first_line_still_tells_how_many_lines_are_left() {
+        let dir = TestDir::new();
+        let long = "x".repeat(100_000);
+        dir.write("long.txt", &format!("{long}\nbeta\ngamma\n"));
+        let answer =
+            read(&dir, serde_json::json!({ "path": "long.txt" })).expect("the file is read");
+        assert!(answer.truncated, "the cap cut the line");
+        let notice = answer
+            .output
+            .lines()
+            .find(|line| line.starts_with('['))
+            .unwrap_or_default();
+        assert!(notice.contains("line 1"), "the cut line is named: {notice}");
+        assert!(
+            answer
+                .output
+                .contains("[truncated: 2 more lines in the file; call again with offset 2]"),
+            "the lines left are counted and the next offset is after the cut line: {}",
+            answer.output.lines().next_back().unwrap_or_default()
         );
     }
 
