@@ -40,3 +40,9 @@ fmt-check:
 clippy:
     @cargo clippy -q --all-targets --workspace --locked -- -D warnings
     @cargo clippy -q --all-targets --workspace --locked --all-features -- -D warnings
+
+# The tests of what a change touched, and nothing wider (owner ruling,
+# 2026-12-06). With no path: the whole workspace, then --all-features,
+# and the scripts' self-tests.
+test path='':
+    @scripts/test.sh "{{path}}"
