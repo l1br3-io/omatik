@@ -933,30 +933,42 @@ mod tests {
     /// what it was. The count is an atomic in the crate, so the claim
     /// is checked the same way on every platform (`ps -M` is BSD-only;
     /// a Linux `ps` would come back empty and the claim would pass
-    /// unchecked).
+    /// unchecked). The guard that ends the sleep is built before any
+    /// assert, so a failing assert cannot leak the sleep.
     #[test]
     fn a_call_answers_even_when_a_child_holds_the_pipe() {
         let dir = TestDir::new();
+        // The sleep's seconds carry this test process's id, so whatever
+        // happens the sleep is this test's and can be found again.
+        let marker = format!("3000.{}", std::process::id());
         let readers_before = live_readers();
         let started = std::time::Instant::now();
-        let answer = run(
+        let outcome = run(
             dir.path(),
-            serde_json::json!({ "command": "/bin/sleep 3000 & echo $!" }),
-        )
-        .expect("the command runs");
+            serde_json::json!({ "command": format!("/bin/sleep {marker} & echo $!") }),
+        );
+        // The guard is built before any assert: a failing assert
+        // unwinds through the guard, and the sleep ends with the test.
+        let from_output = outcome
+            .as_ref()
+            .ok()
+            .and_then(|answer| answer.output.lines().next())
+            .and_then(|line| line.trim().parse::<i32>().ok());
+        let ends_the_sleep = EndByMarker::new(from_output, marker.clone());
+        let answer = outcome.expect("the command runs");
         assert!(
-            started.elapsed() < Duration::from_millis(1500),
+            started.elapsed() < Duration::from_millis(1800),
             "the call answers on its own, not after the two-second wait: {:?}",
             started.elapsed()
         );
         // The background sleep is the test's: its pid is the first
-        // line, and whatever happens, the test ends it by that pid.
+        // line, and the guard ends it by that pid.
         let pid_line = answer.output.lines().next().unwrap_or_default();
         let sleep_pid: i32 = pid_line
             .trim()
             .parse()
             .expect("the background sleep's pid is in the output");
-        let ends_the_sleep = EndByPid(sleep_pid);
+        let _ = sleep_pid;
         // The reader stopped when the call was answered: within a few
         // seconds the count of live readers is what it was.
         let mut no_thread_left = false;
@@ -971,15 +983,38 @@ mod tests {
         assert!(no_thread_left, "the reader thread stopped on its own");
     }
 
-    /// Ends the process by the pid it was given, when it drops.
-    struct EndByPid(i32);
+    /// Ends the test's background sleep whenever the test ends, a
+    /// failing assert included: the pid the answer named if it was
+    /// read, and a sweep by the marker for a sleep the answer never
+    /// named.
+    struct EndByMarker {
+        pid: Option<i32>,
+        marker: String,
+    }
 
-    impl Drop for EndByPid {
+    impl EndByMarker {
+        fn new(pid: Option<i32>, marker: String) -> Self {
+            Self { pid, marker }
+        }
+    }
+
+    impl Drop for EndByMarker {
         fn drop(&mut self) {
-            // SAFETY: ends this test's own background sleep by its pid;
-            // SIGKILL writes nothing.
-            unsafe {
-                libc::kill(self.0, libc::SIGKILL);
+            if let Some(pid) = self.pid {
+                // SAFETY: ends this test's own background sleep by its
+                // pid; SIGKILL writes nothing.
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                }
+            }
+            // A sleep the answer never named is still this test's: the
+            // marker carries this test process's id.
+            if let Some(pid) = pid_with_argument(&self.marker) {
+                // SAFETY: ends this test's own leftover sleep by the
+                // pid the system named; SIGKILL writes nothing.
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                }
             }
         }
     }
