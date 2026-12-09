@@ -14,13 +14,26 @@ path = "../omatik-core"
 [dependencies.serde_json]
 workspace = true
 
-[features]
-# The fake model server of `testing.rs`. Off by default, never on in a
-# release build; the tests of this crate and of `cli`, `chat` and `serve`
-# turn it on through their dev-dependency on this crate.
-testing = []
+[dependencies.ureq]
+version = "3.6.0"
+default-features = false
+features = ["rustls", "json"]
+
+[dependencies.tokio]
+version = "1"
+default-features = false
+features = ["rt"]
 
 [dev-dependencies]
 # The crate itself, with the `testing` feature on, so the tests of the
 # fake server compile and run. The normal build keeps the feature off.
 omatik-provider-openai = { path = ".", features = ["testing"] }
+
+# The test attribute builds a runtime for the client's tests.
+tokio = { version = "1", default-features = false, features = ["macros"] }
+
+[features]
+# The fake model server of `testing.rs`. Off by default, never on in a
+# release build; the tests of this crate and of `cli`, `chat` and `serve`
+# turn it on through their dev-dependency on this crate.
+testing = []

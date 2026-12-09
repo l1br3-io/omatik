@@ -2,6 +2,7 @@
 //! it sends into the core's pieces: streamed text and tool calls.
 #![warn(missing_docs)]
 
+pub mod client;
 pub mod decode;
 pub mod settings;
 pub mod sse;
@@ -30,4 +31,10 @@ pub enum ProviderError {
     /// limit, bytes that are not UTF-8, or JSON that does not fit.
     #[error("{0}")]
     Decode(String),
+    /// The connection broke, and the system said what it was.
+    #[error("{0}")]
+    Io(String),
+    /// The run was cancelled. Nothing else is said.
+    #[error("")]
+    Cancelled,
 }

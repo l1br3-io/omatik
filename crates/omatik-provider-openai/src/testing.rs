@@ -8,7 +8,6 @@
 //! The answers speak just enough HTTP for a test to read: the status
 //! line, the scripted headers, one `content-length` the server writes
 //! itself, and the body. The connection closes after the body.
-#![warn(clippy::indexing_slicing, clippy::arithmetic_side_effects)]
 
 use std::collections::VecDeque;
 use std::io::{Read, Write};

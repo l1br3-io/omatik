@@ -185,8 +185,11 @@ mod tests {
             let mut sizes = read_sizes.iter().cycle();
             while at < bytes.len() {
                 let size = sizes.next().unwrap_or(&usize::MAX);
-                let end = (at + size).min(bytes.len());
-                payloads.extend(parser.feed(&bytes[at..end]).expect("the stream holds"));
+                let end = at.saturating_add(*size).min(bytes.len());
+                let Some(chunk) = bytes.get(at..end) else {
+                    panic!("the read stays inside the stream");
+                };
+                payloads.extend(parser.feed(chunk).expect("the stream holds"));
                 at = end;
             }
         }

@@ -275,8 +275,9 @@ mod tests {
             .expect("messages is an array");
         assert_eq!(messages.len(), 1, "the assistant message stands");
         assert_eq!(
-            messages[0]
-                .get("content")
+            messages
+                .first()
+                .and_then(|message| message.get("content"))
                 .and_then(serde_json::Value::as_str),
             Some("here")
         );
