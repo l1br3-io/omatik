@@ -481,6 +481,56 @@ mod tests {
     }
 
     #[test]
+    fn a_rule_with_both_patterns_needs_both_to_match() {
+        // Both patterns at once sit on an MCP tool: `shell` refuses a
+        // path, the file tools refuse a command.
+        let policy = Policy::parse(
+            "[[rules]]\ntool = \"mcp__run__exec\"\ncommand = \"cargo *\"\npath = \"/etc/**\"\ndecision = \"deny\"",
+        )
+        .expect("a good file")
+        .with_working_directory("/home/me");
+        // Both match: the rule decides.
+        assert_eq!(
+            policy.decide(
+                &call(
+                    "mcp__run__exec",
+                    &[("command", "cargo test"), ("path", "/etc/hosts")]
+                ),
+                false
+            ),
+            Decision::Deny {
+                reason: String::from("denied by rule 1")
+            }
+        );
+        // The command matches, the path does not.
+        assert_eq!(
+            policy.decide(
+                &call(
+                    "mcp__run__exec",
+                    &[("command", "cargo test"), ("path", "src/a.rs")]
+                ),
+                false
+            ),
+            Decision::Ask {
+                rule: Rule::Default
+            }
+        );
+        // The path matches, the command does not.
+        assert_eq!(
+            policy.decide(
+                &call(
+                    "mcp__run__exec",
+                    &[("command", "git status"), ("path", "/etc/hosts")]
+                ),
+                false
+            ),
+            Decision::Ask {
+                rule: Rule::Default
+            }
+        );
+    }
+
+    #[test]
     fn the_trait_hands_the_core_the_rule_that_matched() {
         let policy = Policy::parse(
             "[[rules]]\ntool = \"shell\"\ncommand = \"cargo *\"\ndecision = \"allow\"",
