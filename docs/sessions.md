@@ -38,6 +38,11 @@ drops that half line and reads the events before it; nothing else in the
 file is treated leniently. A reader refuses a line longer than 16 MiB, and
 a line it cannot read names its line number.
 
+A half line can also end up with lines after it: a write that stopped part
+way (a full disk, say) left half a line, and the run went on writing
+behind it. A reader cannot read the run back from that line on, and a
+listing still shows the run.
+
 A session file that holds no complete line — an empty one, or one whose
 only bytes are a half line — is not a run: a listing skips it, and the
 latest-run lookup passes over it. An entry in `sessions/` that is not a
