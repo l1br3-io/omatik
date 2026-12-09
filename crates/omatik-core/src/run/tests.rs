@@ -1054,7 +1054,7 @@ fn case_8_the_provider_fails_mid_turn() {
 /// tool runs after it, and `run.completed` is last.
 #[test]
 fn case_9_the_store_fails_on_the_third_event() {
-    let store = FakeStore::new().failing_from(3);
+    let store = FakeStore::new().failing_on(3);
     let tools = FakeTools::new(vec![shell_spec()]);
     let policy = FakePolicy::new().with_rule(
         "shell",
@@ -1104,7 +1104,7 @@ fn case_9_the_store_fails_on_the_third_event() {
 #[test]
 fn a_failing_sink_stops_the_run_the_same_way() {
     let store = FakeStore::new();
-    let sink = RecordingSink::new("stdout").failing_from(2);
+    let sink = RecordingSink::new("stdout").failing_on(2);
     let sinks: Vec<Box<dyn EventSink>> = vec![Box::new(sink)];
     let request = plain_request(plain_turn(), &store, sinks, None);
     let output = block_on(run(request));

@@ -449,13 +449,14 @@ impl Instructions for FakeInstructions {
 }
 
 /// A store that keeps events in memory, and can fail from a chosen save
-/// on. A clone shares the state, so a test can read what a run saved after
-/// the store was handed over.
+/// on, or fail one chosen save. A clone shares the state, so a test can
+/// read what a run saved after the store was handed over.
 #[derive(Debug, Clone, Default)]
 pub struct FakeStore {
     events: Arc<Mutex<Vec<Event>>>,
     saves: Arc<AtomicU64>,
     fail_from: Option<u64>,
+    fail_on: Option<u64>,
     journal: Option<Journal>,
 }
 
@@ -466,6 +467,7 @@ impl FakeStore {
             events: Arc::new(Mutex::new(Vec::new())),
             saves: Arc::new(AtomicU64::new(0)),
             fail_from: None,
+            fail_on: None,
             journal: None,
         }
     }
@@ -474,6 +476,15 @@ impl FakeStore {
     pub fn failing_from(self, ordinal: u64) -> Self {
         Self {
             fail_from: Some(ordinal),
+            ..self
+        }
+    }
+
+    /// The store fails this one save, counting from 1, and saves again
+    /// from the next one on.
+    pub fn failing_on(self, ordinal: u64) -> Self {
+        Self {
+            fail_on: Some(ordinal),
             ..self
         }
     }
@@ -496,7 +507,7 @@ impl FakeStore {
 impl Store for FakeStore {
     fn save(&self, event: &Event) -> BoxFut<'static, Result<(), AdapterError>> {
         let ordinal = self.saves.fetch_add(1, Ordering::Relaxed) + 1;
-        if self.fail_from == Some(ordinal) {
+        if self.fail_on == Some(ordinal) || self.fail_from.is_some_and(|from| ordinal >= from) {
             return Box::pin(std::future::ready(Err(AdapterError::new(format!(
                 "the store could not write event {ordinal}"
             )))));
@@ -525,14 +536,15 @@ impl Store for FakeStore {
 }
 
 /// A sink that records every event it took, and can wait, or fail from a
-/// chosen event on. A clone shares the state, so a test can read what a
-/// run sank after the sink was handed over.
+/// chosen event on, or fail one chosen event. A clone shares the state,
+/// so a test can read what a run sank after the sink was handed over.
 #[derive(Debug, Clone)]
 pub struct RecordingSink {
     name: Arc<str>,
     events: Arc<Mutex<Vec<Event>>>,
     takes: Arc<AtomicU64>,
     fail_from: Option<u64>,
+    fail_on: Option<u64>,
     gate: Option<Arc<AtomicBool>>,
     journal: Option<Journal>,
 }
@@ -545,6 +557,7 @@ impl RecordingSink {
             events: Arc::new(Mutex::new(Vec::new())),
             takes: Arc::new(AtomicU64::new(0)),
             fail_from: None,
+            fail_on: None,
             gate: None,
             journal: None,
         }
@@ -554,6 +567,15 @@ impl RecordingSink {
     pub fn failing_from(self, ordinal: u64) -> Self {
         Self {
             fail_from: Some(ordinal),
+            ..self
+        }
+    }
+
+    /// The sink fails this one event, counting from 1, and takes again
+    /// from the next one on.
+    pub fn failing_on(self, ordinal: u64) -> Self {
+        Self {
+            fail_on: Some(ordinal),
             ..self
         }
     }
@@ -582,7 +604,7 @@ impl RecordingSink {
 impl EventSink for RecordingSink {
     fn sink(&self, event: &Event) -> BoxFut<'static, Result<(), AdapterError>> {
         let ordinal = self.takes.fetch_add(1, Ordering::Relaxed) + 1;
-        if self.fail_from == Some(ordinal) {
+        if self.fail_on == Some(ordinal) || self.fail_from.is_some_and(|from| ordinal >= from) {
             return Box::pin(std::future::ready(Err(AdapterError::new(format!(
                 "sink {} could not take event {ordinal}",
                 self.name
@@ -610,5 +632,69 @@ impl EventSink for RecordingSink {
             }
             Poll::Ready(Ok(()))
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::event::{Kind, RunStarted};
+
+    fn an_event(seq: u64) -> Event {
+        Event::new(
+            "3f9c1b7d2e5a4c6f8a0b1c2d3e4f5a6b",
+            seq,
+            1_765_300_000_000,
+            Kind::RunStarted(RunStarted {
+                cwd: "/home/me/app".to_owned(),
+                model: "qwen3:8b".to_owned(),
+                resumed: None,
+            }),
+        )
+    }
+
+    /// The store's `failing_from` fails from that save on: the saves
+    /// before it go through, and every save from it on fails.
+    #[test]
+    fn a_failing_store_fails_from_that_save_on() {
+        let store = FakeStore::new().failing_from(3);
+        block_on(store.save(&an_event(1))).expect("save 1 went through");
+        block_on(store.save(&an_event(2))).expect("save 2 went through");
+        assert!(block_on(store.save(&an_event(3))).is_err(), "save 3 failed");
+        assert!(block_on(store.save(&an_event(4))).is_err(), "save 4 failed");
+        assert_eq!(store.events().len(), 2, "the saves before it are stored");
+    }
+
+    /// The store's `failing_on` fails that one save only.
+    #[test]
+    fn a_failing_on_store_fails_that_one_save() {
+        let store = FakeStore::new().failing_on(3);
+        block_on(store.save(&an_event(1))).expect("save 1 went through");
+        block_on(store.save(&an_event(2))).expect("save 2 went through");
+        assert!(block_on(store.save(&an_event(3))).is_err(), "save 3 failed");
+        block_on(store.save(&an_event(4))).expect("save 4 went through");
+        assert_eq!(store.events().len(), 3, "the failed save is the only gap");
+    }
+
+    /// The sink's `failing_from` fails from that take on.
+    #[test]
+    fn a_failing_sink_fails_from_that_take_on() {
+        let sink = RecordingSink::new("stdout").failing_from(3);
+        block_on(sink.sink(&an_event(1))).expect("take 1 went through");
+        block_on(sink.sink(&an_event(2))).expect("take 2 went through");
+        assert!(block_on(sink.sink(&an_event(3))).is_err(), "take 3 failed");
+        assert!(block_on(sink.sink(&an_event(4))).is_err(), "take 4 failed");
+        assert_eq!(sink.events().len(), 2, "the takes before it are kept");
+    }
+
+    /// The sink's `failing_on` fails that one take only.
+    #[test]
+    fn a_failing_on_sink_fails_that_one_take() {
+        let sink = RecordingSink::new("stdout").failing_on(3);
+        block_on(sink.sink(&an_event(1))).expect("take 1 went through");
+        block_on(sink.sink(&an_event(2))).expect("take 2 went through");
+        assert!(block_on(sink.sink(&an_event(3))).is_err(), "take 3 failed");
+        block_on(sink.sink(&an_event(4))).expect("take 4 went through");
+        assert_eq!(sink.events().len(), 3, "the failed take is the only gap");
     }
 }
