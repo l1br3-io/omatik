@@ -13,5 +13,8 @@ toml = "1.2.3"
 
 [dev-dependencies]
 # The tests build the core's `CallRequest`, whose arguments are a JSON
-# object. Not in the runtime build: `cargo tree -e normal` stays clean.
+# object. A dev-dependency never joins the crate's own dependency list:
+# the four dependencies above are all the runtime asks, and `serde_json`
+# stays out of it (it reaches the runtime tree through `omatik-core`
+# either way).
 serde_json = { workspace = true }
