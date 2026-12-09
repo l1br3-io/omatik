@@ -847,3 +847,73 @@ fn all_thirteen_kinds_write_their_name_and_read_back() {
         assert_eq!(Event::read(&written).unwrap(), event);
     }
 }
+
+/// A line of a kind this build does not know, as a newer omatik might write
+/// it: its nested object holds its keys out of alphabetical order, to show
+/// that the order a line came in is the order it keeps.
+const NEWER_KIND_LINE: &str = r#"{"v":1,"run":"3f9c1b7d2e5a4c6f8a0b1c2d3e4f5a6b","seq":3,"at":7,"kind":"future.thing","data":{"b":1,"a":2},"note":"x"}"#;
+
+/// A line of a kind this build knows, with a field this build does not know,
+/// added at the end as the change rule says.
+const NEW_FIELD_LINE: &str = r#"{"v":1,"run":"3f9c1b7d2e5a4c6f8a0b1c2d3e4f5a6b","seq":2,"at":7,"kind":"prompt","role":"user","text":"hi","theme":"dark"}"#;
+
+#[test]
+fn a_line_with_an_unknown_kind_round_trips_byte_for_byte() {
+    let event = Event::read(NEWER_KIND_LINE).unwrap();
+    match event.kind() {
+        Kind::Unknown { kind, raw } => {
+            assert_eq!(kind, "future.thing");
+            let nested = raw
+                .get("data")
+                .and_then(serde_json::Value::as_object)
+                .unwrap();
+            let keys: Vec<&str> = nested.keys().map(String::as_str).collect();
+            assert_eq!(keys, ["b", "a"]);
+        }
+        other => panic!("wrong kind: {other:?}"),
+    }
+    assert_eq!(event.to_line().unwrap(), NEWER_KIND_LINE);
+}
+
+#[test]
+fn a_known_kind_with_an_unknown_field_round_trips_byte_for_byte() {
+    let event = Event::read(NEW_FIELD_LINE).unwrap();
+    assert!(matches!(event.kind(), Kind::Prompt(_)));
+    assert_eq!(event.to_line().unwrap(), NEW_FIELD_LINE);
+    assert_eq!(Event::read(&event.to_line().unwrap()).unwrap(), event);
+}
+
+#[test]
+fn text_with_a_newline_and_a_quote_writes_as_one_line() {
+    let event = Event::new(
+        run_id(),
+        2,
+        7,
+        Kind::Prompt(Prompt {
+            role: Role::User,
+            text: "line one\n\"quoted\"".to_owned(),
+        }),
+    );
+    let written = event.to_line().unwrap();
+    assert_eq!(written.lines().count(), 1);
+    assert!(written.contains("\\n"));
+    assert!(written.contains("\\\""));
+    assert_eq!(Event::read(&written).unwrap(), event);
+}
+
+#[test]
+fn a_line_whose_v_is_not_1_reads_as_an_unknown_kind() {
+    let run = run_id();
+    let line = format!(
+        "{{\"v\":2,\"run\":\"{run}\",\"seq\":1,\"at\":5,\"kind\":\"prompt\",\"role\":\"user\",\"text\":\"hi\"}}"
+    );
+    let event = Event::read(&line).unwrap();
+    match event.kind() {
+        Kind::Unknown { kind, raw } => {
+            assert_eq!(kind, "prompt");
+            assert_eq!(raw.get("v").and_then(serde_json::Value::as_u64), Some(2));
+        }
+        other => panic!("wrong kind: {other:?}"),
+    }
+    assert_eq!(event.to_line().unwrap(), line);
+}

@@ -70,8 +70,9 @@ pub enum Kind {
     /// Last event of every run.
     RunCompleted(RunCompleted),
     /// A kind from a newer omatik, or a line whose `v` is not 1. `raw` is
-    /// the whole object, as it came; the typed fields of [`Event`] hold
-    /// nothing for it.
+    /// the whole object, as it came. For a line whose `v` is not 1, the
+    /// typed fields of [`Event`] hold nothing; for an unknown kind at
+    /// `v` 1, they hold the common fields as usual.
     Unknown {
         /// The kind's name, as the line spells it.
         kind: String,
@@ -473,20 +474,20 @@ impl Event {
         }
     }
 
-    /// The run's id. Nothing for an event of an unknown kind: its whole
-    /// object lives in [`Kind::Unknown`].
+    /// The run's id. Empty for a line whose `v` is not 1: its whole object
+    /// lives in [`Kind::Unknown`].
     pub fn run(&self) -> &str {
         &self.run
     }
 
-    /// The event's number inside the run, counting from 1. Nothing for an
-    /// event of an unknown kind.
+    /// The event's number inside the run, counting from 1. 0 for a line
+    /// whose `v` is not 1.
     pub fn seq(&self) -> u64 {
         self.seq
     }
 
-    /// When the event was made, in milliseconds since the epoch. Nothing for
-    /// an event of an unknown kind.
+    /// When the event was made, in milliseconds since the epoch. 0 for a
+    /// line whose `v` is not 1.
     pub fn at(&self) -> u64 {
         self.at
     }
@@ -736,10 +737,15 @@ impl Event {
                 extra.retain(|key, _| !RUN_COMPLETED_FIELDS.contains(&key.as_str()));
                 Kind::RunCompleted(fields)
             }
-            _ => Kind::Unknown {
-                kind: kind_name.clone(),
-                raw: value,
-            },
+            _ => {
+                // An unknown kind keeps its whole object in `raw`; nothing
+                // is left over to keep beside it.
+                extra.clear();
+                Kind::Unknown {
+                    kind: kind_name.clone(),
+                    raw: value,
+                }
+            }
         };
         Ok(Self {
             run: run.ok_or_else(|| missing(&kind_name, "run"))?,
