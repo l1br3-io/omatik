@@ -1242,6 +1242,67 @@ fn a_sink_that_fails_once_is_handed_the_two_events_after_it() {
     }
 }
 
+/// The provider fails mid-turn: no `run_finished` hook runs on a failed
+/// run, so the hooks were asked at `run_started` only.
+#[test]
+fn a_failed_provider_run_runs_no_run_finished_hook() {
+    let store = FakeStore::new();
+    let hooks = FakeHooks::new();
+    let hooks_handle = hooks.clone();
+    let mut request = request_with(
+        vec![ScriptedTurn::Fails(AdapterError::new(
+            "the endpoint did not answer",
+        ))],
+        &store,
+        Vec::new(),
+        None,
+        FakeTools::new(vec![]),
+        None,
+        None,
+    );
+    request.adapters.hooks = Some(Box::new(hooks));
+    block_on(run(request));
+
+    let asked_moments: Vec<Moment> = hooks_handle
+        .asked()
+        .into_iter()
+        .map(|(moment, _)| moment)
+        .collect();
+    assert_eq!(asked_moments, [Moment::RunStarted]);
+}
+
+/// The store keeps failing: still no `run_finished` hook on the failed
+/// run, and the hooks were asked at `run_started` only.
+#[test]
+fn a_failed_store_run_runs_no_run_finished_hook() {
+    let store = FakeStore::new().failing_from(2);
+    let hooks = FakeHooks::new();
+    let hooks_handle = hooks.clone();
+    let mut request = request_with(
+        vec![plain_turn()],
+        &store,
+        Vec::new(),
+        None,
+        FakeTools::new(vec![]),
+        None,
+        None,
+    );
+    request.adapters.hooks = Some(Box::new(hooks));
+    block_on(run(request));
+
+    let asked_moments: Vec<Moment> = hooks_handle
+        .asked()
+        .into_iter()
+        .map(|(moment, _)| moment)
+        .collect();
+    assert_eq!(asked_moments, [Moment::RunStarted]);
+    assert_eq!(
+        store.events().len(),
+        1,
+        "the run stopped at the second save"
+    );
+}
+
 /// A sink other than the store that fails stops the run the same way: the
 /// fatal error, then `run.completed` with `failed`, last.
 #[test]

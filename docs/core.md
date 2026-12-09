@@ -85,7 +85,8 @@ Any adapter except the provider, the tools and the store can be left out.
    step 3.
 8. At the turn limit the run ends with status `limit`; a set cancel flag
    ends it with status `stopped`. The hooks at `run_finished`, and
-   `run.completed`, last of all.
+   `run.completed`, last of all. A run that fails runs no hook at
+   `run_finished`.
 
 Every event goes to the store first, then to every sink, and the next step
 waits until all of them have taken it. A store that cannot write stops the
