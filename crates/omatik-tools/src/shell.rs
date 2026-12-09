@@ -205,7 +205,7 @@ async fn execute(
     let buffer = Arc::clone(&kept);
     let thread_stop = Arc::clone(&stop);
     std::thread::spawn(move || {
-        LIVE_READERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        reader_started();
         let mut chunk = [0u8; 8 * 1024];
         let mut keeper = OutputKeeper::new();
         let mut pending: Vec<u8> = Vec::new();
@@ -241,7 +241,7 @@ async fn execute(
         drop(taken);
         drop(pipe);
         let _ = read_done.send(());
-        LIVE_READERS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        reader_stopped();
     });
 
     // The time limit is around the command, and the run's cancel flag
@@ -411,6 +411,26 @@ static LIVE_READERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicU
 fn live_readers() -> usize {
     LIVE_READERS.load(std::sync::atomic::Ordering::Relaxed)
 }
+
+/// Counts one reader thread in, when the tests are built.
+#[cfg(test)]
+fn reader_started() {
+    LIVE_READERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Counts one reader thread out, when the tests are built.
+#[cfg(test)]
+fn reader_stopped() {
+    LIVE_READERS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// No count is kept when the tests are not built.
+#[cfg(not(test))]
+fn reader_started() {}
+
+/// No count is kept when the tests are not built.
+#[cfg(not(test))]
+fn reader_stopped() {}
 
 /// How many bytes the tail keeps at most: ten thousand characters
 /// never take more than this, and the three slack bytes keep the last
