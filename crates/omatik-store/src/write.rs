@@ -26,15 +26,43 @@ impl SessionStore {
         let mut line = event.to_line()?.into_bytes();
         line.push(b'\n');
         let path = session_path(&self.root, event.run())?;
-        let mut file = OpenOptions::new()
-            .create(true)
+        // The new file is created exclusively first: a link planted where
+        // a run's file would be is never followed, and a first-in-first-
+        // out file is never opened to wait for a reader. Only a file
+        // that exists and is regular, by its own type, is appended to.
+        let mut file = match OpenOptions::new()
+            .create_new(true)
             .append(true)
             .mode(0o600)
             .open(&path)
-            .map_err(|source| StoreError::Io {
-                path: path.clone(),
-                source,
-            })?;
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                let entry = std::fs::symlink_metadata(&path).map_err(|source| {
+                    StoreError::Io {
+                        path: path.clone(),
+                        source,
+                    }
+                })?;
+                if !entry.is_file() {
+                    return Err(StoreError::NotARegularFile { path });
+                }
+                OpenOptions::new()
+                    .append(true)
+                    .mode(0o600)
+                    .open(&path)
+                    .map_err(|source| StoreError::Io {
+                        path: path.clone(),
+                        source,
+                    })?
+            }
+            Err(error) => {
+                return Err(StoreError::Io {
+                    path,
+                    source: error,
+                });
+            }
+        };
         // One write per line: in append mode the whole line lands at the
         // end of the file, whatever else writes beside it.
         file.write_all(&line).map_err(|source| StoreError::Io {
@@ -157,15 +185,15 @@ mod tests {
     }
 
     #[test]
-    fn a_write_to_a_path_that_cannot_be_written_is_an_error() {
+    fn a_write_to_a_path_that_is_not_a_regular_file_is_refused_without_opening_it() {
         let dir = TestDir::new();
         let store = SessionStore::open(dir.path()).unwrap();
         let events = example_events();
         let run = events.first().unwrap().run().to_owned();
-        // The run's file is a directory, so opening it for writing fails.
+        // The run's file is a directory: it is refused, never opened.
         fs::create_dir_all(dir.path().join("sessions").join(format!("{run}.jsonl"))).unwrap();
         let error = store.append(events.first().unwrap()).unwrap_err();
-        assert!(matches!(error, StoreError::Io { .. }));
+        assert!(matches!(error, StoreError::NotARegularFile { .. }));
     }
 
     #[test]

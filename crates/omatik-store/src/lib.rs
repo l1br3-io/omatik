@@ -46,6 +46,15 @@ pub enum StoreError {
         /// The path that exists and is a file.
         path: PathBuf,
     },
+    /// A path where a run's file was wanted exists and is not a regular
+    /// file: a directory, a symbolic link, a first-in-first-out file. It
+    /// is refused without being opened, so nothing is read through it
+    /// and nothing is written through it.
+    #[error("not a regular file: {}", path.display())]
+    NotARegularFile {
+        /// The path that exists and is not a regular file.
+        path: PathBuf,
+    },
     /// The lookup that finds the default place has neither `OMATIK_HOME`
     /// nor `HOME`.
     #[error("no home directory: neither OMATIK_HOME nor HOME is set")]

@@ -88,6 +88,19 @@ impl SessionStore {
                 path: sessions.clone(),
                 source,
             })?;
+            if !entry
+                .file_type()
+                .map_err(|source| StoreError::Io {
+                    path: sessions.clone(),
+                    source,
+                })?
+                .is_file()
+            {
+                // An entry that is not a regular file is not one of the
+                // store's: a directory, a link, anything else with a
+                // run's name is never opened, and a link is not followed.
+                continue;
+            }
             let name = entry.file_name();
             let Some(name) = name.to_str() else {
                 // A name that is not text is not one of the store's.
@@ -487,9 +500,22 @@ impl SessionStore {
     /// word.
     ///
     /// # Errors
-    /// When the run has no file, or a line cannot be read from it.
+    /// When the run has no file, a path exists there and is not a
+    /// regular file, or a line cannot be read from it.
     pub(crate) fn read_lines(&self, run: &str) -> Result<Vec<String>, StoreError> {
         let path = session_path(&self.root, run)?;
+        // Refuse without opening: opening a first-in-first-out file
+        // waits for a writer, and opening a link would read another
+        // run's file. The link's own type is looked at, never its target.
+        let entry = std::fs::symlink_metadata(&path).map_err(|source| StoreError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        if !entry.is_file() {
+            return Err(StoreError::NotARegularFile {
+                path: path.clone(),
+            });
+        }
         let mut file = File::open(&path).map_err(|source| StoreError::Io {
             path: path.clone(),
             source,
@@ -897,6 +923,169 @@ mod tests {
         fs::write(session_file(&dir, &"a".repeat(32)), "{\"v\":1").unwrap();
         assert_eq!(store.list().unwrap(), Vec::new());
         assert!(store.latest("/home/me/app").unwrap().is_none());
+    }
+
+    #[test]
+    fn an_entry_that_is_not_a_regular_file_is_left_out_of_the_listing() {
+        let dir = TestDir::new();
+        let store = SessionStore::open(dir.path()).unwrap();
+        let run_earlier = "1".repeat(32);
+        let run_later = "2".repeat(32);
+        store
+            .append(&started(&run_earlier, 100, "/home/me/app"))
+            .unwrap();
+        store
+            .append(&started(&run_later, 200, "/home/me/app"))
+            .unwrap();
+        // A directory with a run's name, and a link to another run's file.
+        std::fs::create_dir(session_file(&dir, &"3".repeat(32))).unwrap();
+        std::os::unix::fs::symlink(
+            session_file(&dir, &run_earlier),
+            session_file(&dir, &"4".repeat(32)),
+        )
+        .unwrap();
+        let runs = store.list().unwrap();
+        assert_eq!(runs.len(), 2);
+        assert!(
+            runs.iter()
+                .all(|run| run.id == run_earlier || run.id == run_later)
+        );
+    }
+
+    #[test]
+    fn read_and_append_refuse_a_directory_with_a_runs_name() {
+        let dir = TestDir::new();
+        let store = SessionStore::open(dir.path()).unwrap();
+        let run_dir = "3".repeat(32);
+        std::fs::create_dir(session_file(&dir, &run_dir)).unwrap();
+        let error = store.read(&run_dir).unwrap_err();
+        assert!(
+            matches!(error, StoreError::NotARegularFile { .. }),
+            "read gave {error}"
+        );
+        let error = store
+            .append(&started(&run_dir, 100, "/home/me/app"))
+            .unwrap_err();
+        assert!(
+            matches!(error, StoreError::NotARegularFile { .. }),
+            "append gave {error}"
+        );
+    }
+
+    #[test]
+    fn a_symbolic_link_with_a_runs_name_is_refused_and_its_target_keeps_its_bytes() {
+        let dir = TestDir::new();
+        let store = SessionStore::open(dir.path()).unwrap();
+        let run_target = "1".repeat(32);
+        let run_link = "2".repeat(32);
+        store
+            .append(&started(&run_target, 100, "/home/me/app"))
+            .unwrap();
+        store.append(&completed(&run_target, 2, 200)).unwrap();
+        let target = session_file(&dir, &run_target);
+        let before = fs::read(&target).unwrap();
+        std::os::unix::fs::symlink(&target, session_file(&dir, &run_link)).unwrap();
+        let error = store.read(&run_link).unwrap_err();
+        assert!(
+            matches!(error, StoreError::NotARegularFile { .. }),
+            "read gave {error}"
+        );
+        let error = store
+            .append(&started(&run_link, 300, "/home/me/app"))
+            .unwrap_err();
+        assert!(
+            matches!(error, StoreError::NotARegularFile { .. }),
+            "append gave {error}"
+        );
+        assert_eq!(fs::read(&target).unwrap(), before);
+    }
+
+    #[test]
+    fn creating_a_runs_file_does_not_follow_a_link_planted_where_it_would_be() {
+        let dir = TestDir::new();
+        let store = SessionStore::open(dir.path()).unwrap();
+        let run_target = "1".repeat(32);
+        let run_new = "2".repeat(32);
+        store
+            .append(&started(&run_target, 100, "/home/me/app"))
+            .unwrap();
+        let target = session_file(&dir, &run_target);
+        let before = fs::read(&target).unwrap();
+        std::os::unix::fs::symlink(&target, session_file(&dir, &run_new)).unwrap();
+        let error = store
+            .append(&started(&run_new, 300, "/home/me/app"))
+            .unwrap_err();
+        assert!(
+            matches!(error, StoreError::NotARegularFile { .. }),
+            "append gave {error}"
+        );
+        assert_eq!(fs::read(&target).unwrap(), before);
+    }
+
+    #[test]
+    fn a_first_in_first_out_file_with_a_runs_name_is_refused_without_being_opened() {
+        let dir = TestDir::new();
+        let store = SessionStore::open(dir.path()).unwrap();
+        let run_good = "1".repeat(32);
+        let run_fifo = "2".repeat(32);
+        store
+            .append(&started(&run_good, 100, "/home/me/app"))
+            .unwrap();
+        let fifo = session_file(&dir, &run_fifo);
+        let fifo_is_here = match std::process::Command::new("mkfifo").arg(&fifo).status() {
+            Ok(status) if status.success() => true,
+            Ok(status) => panic!("mkfifo failed: {status}"),
+            Err(error) => {
+                // mkfifo is not on this machine; the skip is announced,
+                // never silent.
+                eprintln!("skipped: mkfifo is not available: {error}");
+                false
+            }
+        };
+        if !fifo_is_here {
+            return;
+        }
+        let within = std::time::Duration::from_secs(5);
+        // The listing answers at once, never opening the fifo.
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let listing = store.clone();
+        thread::spawn(move || {
+            let _ = sender.send(listing.list().map(|runs| runs.len()));
+        });
+        match receiver.recv_timeout(within) {
+            Ok(Ok(1)) => {}
+            Ok(Ok(count)) => panic!("the listing gave {count} runs, not 1"),
+            Ok(Err(error)) => panic!("the listing failed: {error}"),
+            Err(_) => panic!("the listing did not answer within five seconds"),
+        }
+        // Reading refuses the fifo without opening it.
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let reading = store.clone();
+        let run_read = run_fifo.clone();
+        thread::spawn(move || {
+            let _ = sender.send(reading.read(&run_read).map(|events| events.len()));
+        });
+        match receiver.recv_timeout(within) {
+            Ok(Err(error)) => {
+                assert!(matches!(error, StoreError::NotARegularFile { .. }), "read gave {error}")
+            }
+            Ok(Ok(_)) => panic!("the fifo was opened and read"),
+            Err(_) => panic!("the read did not answer within five seconds"),
+        }
+        // Appending refuses the fifo without opening it.
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let appending = store.clone();
+        thread::spawn(move || {
+            let _ = sender.send(appending.append(&started(&run_fifo, 200, "/home/me/app")));
+        });
+        match receiver.recv_timeout(within) {
+            Ok(Err(error)) => assert!(
+                matches!(error, StoreError::NotARegularFile { .. }),
+                "append gave {error}"
+            ),
+            Ok(Ok(())) => panic!("the fifo was opened and written"),
+            Err(_) => panic!("the append did not answer within five seconds"),
+        }
     }
 
     #[test]
