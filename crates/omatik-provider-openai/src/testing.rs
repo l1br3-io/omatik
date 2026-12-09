@@ -97,8 +97,12 @@ impl FakeModelServer {
         let listener = Arc::new(listener);
         let loop_state = Arc::clone(&state);
         std::thread::spawn(move || {
-            // The listener closes when the last clone of it is gone, and
-            // the accept loop ends on the error that gives.
+            // The accept loop holds the last clone of the listener
+            // itself: it never ends on its own, and accepts until the
+            // test process exits. A server that is dropped leaves this
+            // thread running for the rest of the run; it holds nothing
+            // but the listener and wakes for nothing until a connection
+            // comes.
             while let Ok((stream, _)) = listener.accept() {
                 let state = Arc::clone(&loop_state);
                 std::thread::spawn(move || serve(stream, state));
