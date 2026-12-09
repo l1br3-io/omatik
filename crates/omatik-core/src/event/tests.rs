@@ -936,6 +936,316 @@ fn call_gives_the_id_of_the_five_kinds_that_carry_one() {
     assert_eq!(unknown.call(), None);
 }
 
+/// The text of the error a line that must not read gives. It panics when
+/// the line reads after all.
+fn read_error(line: &str) -> String {
+    match Event::read(line) {
+        Err(e) => e.to_string(),
+        Ok(event) => panic!("the line read as {event:?}"),
+    }
+}
+
+/// A line that is not one JSON object is not an event line, whatever it
+/// holds instead.
+#[test]
+fn a_line_that_is_not_an_object_is_a_reading_error() {
+    assert!(
+        read_error("5").contains("not one JSON object"),
+        "{}",
+        read_error("5")
+    );
+    assert!(
+        read_error("[1]").contains("not one JSON object"),
+        "{}",
+        read_error("[1]")
+    );
+    assert!(read_error("").contains("EOF"), "{}", read_error(""));
+}
+
+/// At `v` 1 a reader must be able to name the kind: none, or one that is
+/// not even a string, is an error.
+#[test]
+fn a_line_without_a_usable_kind_is_a_reading_error() {
+    let run = run_id();
+    let no_kind = format!("{{\"v\":1,\"run\":\"{run}\",\"seq\":1,\"at\":5}}");
+    assert!(
+        read_error(&no_kind).contains("no kind"),
+        "{}",
+        read_error(&no_kind)
+    );
+    let kind_not_a_string = format!("{{\"v\":1,\"run\":\"{run}\",\"seq\":1,\"at\":5,\"kind\":5}}");
+    assert!(
+        read_error(&kind_not_a_string).contains("no kind"),
+        "{}",
+        read_error(&kind_not_a_string)
+    );
+}
+
+/// A known kind always carries the common fields: `run`.
+#[test]
+fn a_known_kind_without_run_is_a_reading_error() {
+    let line = "{\"v\":1,\"seq\":2,\"at\":5,\"kind\":\"prompt\",\"role\":\"user\",\"text\":\"hi\"}";
+    let message = read_error(line);
+    assert!(message.contains("prompt"), "{message}");
+    assert!(message.contains("`run`"), "{message}");
+}
+
+/// A known kind always carries the common fields: `seq`.
+#[test]
+fn a_known_kind_without_seq_is_a_reading_error() {
+    let run = run_id();
+    let line = format!(
+        "{{\"v\":1,\"run\":\"{run}\",\"at\":5,\"kind\":\"prompt\",\"role\":\"user\",\"text\":\"hi\"}}"
+    );
+    let message = read_error(&line);
+    assert!(message.contains("prompt"), "{message}");
+    assert!(message.contains("`seq`"), "{message}");
+}
+
+/// A known kind always carries the common fields: `at`.
+#[test]
+fn a_known_kind_without_at_is_a_reading_error() {
+    let run = run_id();
+    let line = format!(
+        "{{\"v\":1,\"run\":\"{run}\",\"seq\":2,\"kind\":\"prompt\",\"role\":\"user\",\"text\":\"hi\"}}"
+    );
+    let message = read_error(&line);
+    assert!(message.contains("prompt"), "{message}");
+    assert!(message.contains("`at`"), "{message}");
+}
+
+/// A common field of the wrong shape is an error that names it: a number
+/// for `run`, a string for `seq`, a boolean for `at`.
+#[test]
+fn a_common_field_of_the_wrong_type_is_a_reading_error() {
+    let run = run_id();
+    let cases = [
+        (
+            format!(
+                "{{\"v\":1,\"run\":5,\"seq\":2,\"at\":5,\"kind\":\"prompt\",\"role\":\"user\",\"text\":\"hi\"}}"
+            ),
+            "`run`",
+        ),
+        (
+            format!(
+                "{{\"v\":1,\"run\":\"{run}\",\"seq\":\"2\",\"at\":5,\"kind\":\"prompt\",\"role\":\"user\",\"text\":\"hi\"}}"
+            ),
+            "`seq`",
+        ),
+        (
+            format!(
+                "{{\"v\":1,\"run\":\"{run}\",\"seq\":2,\"at\":true,\"kind\":\"prompt\",\"role\":\"user\",\"text\":\"hi\"}}"
+            ),
+            "`at`",
+        ),
+    ];
+    for (line, field) in cases {
+        let message = read_error(&line);
+        assert!(message.contains("no usable"), "{message}");
+        assert!(message.contains(field), "{message}");
+    }
+}
+
+/// A common field below zero is outside what it can hold.
+#[test]
+fn a_negative_common_field_is_a_reading_error() {
+    let run = run_id();
+    let cases = [
+        (
+            format!(
+                "{{\"v\":1,\"run\":-1,\"seq\":2,\"at\":5,\"kind\":\"prompt\",\"role\":\"user\",\"text\":\"hi\"}}"
+            ),
+            "`run`",
+        ),
+        (
+            format!(
+                "{{\"v\":1,\"run\":\"{run}\",\"seq\":-1,\"at\":5,\"kind\":\"prompt\",\"role\":\"user\",\"text\":\"hi\"}}"
+            ),
+            "`seq`",
+        ),
+        (
+            format!(
+                "{{\"v\":1,\"run\":\"{run}\",\"seq\":2,\"at\":-1,\"kind\":\"prompt\",\"role\":\"user\",\"text\":\"hi\"}}"
+            ),
+            "`at`",
+        ),
+    ];
+    for (line, field) in cases {
+        let message = read_error(&line);
+        assert!(message.contains("no usable"), "{message}");
+        assert!(message.contains(field), "{message}");
+    }
+}
+
+/// A common field with a fraction is not a whole number.
+#[test]
+fn a_fractional_common_field_is_a_reading_error() {
+    let run = run_id();
+    let cases = [
+        (
+            format!(
+                "{{\"v\":1,\"run\":1.5,\"seq\":2,\"at\":5,\"kind\":\"prompt\",\"role\":\"user\",\"text\":\"hi\"}}"
+            ),
+            "`run`",
+        ),
+        (
+            format!(
+                "{{\"v\":1,\"run\":\"{run}\",\"seq\":1.5,\"at\":5,\"kind\":\"prompt\",\"role\":\"user\",\"text\":\"hi\"}}"
+            ),
+            "`seq`",
+        ),
+        (
+            format!(
+                "{{\"v\":1,\"run\":\"{run}\",\"seq\":2,\"at\":1.5,\"kind\":\"prompt\",\"role\":\"user\",\"text\":\"hi\"}}"
+            ),
+            "`at`",
+        ),
+    ];
+    for (line, field) in cases {
+        let message = read_error(&line);
+        assert!(message.contains("no usable"), "{message}");
+        assert!(message.contains(field), "{message}");
+    }
+}
+
+/// A common field above what `u64` holds is outside what it can count.
+#[test]
+fn a_common_field_above_u64_is_a_reading_error() {
+    let run = run_id();
+    let too_big = "18446744073709551616";
+    let cases = [
+        (
+            format!(
+                "{{\"v\":1,\"run\":{too_big},\"seq\":2,\"at\":5,\"kind\":\"prompt\",\"role\":\"user\",\"text\":\"hi\"}}"
+            ),
+            "`run`",
+        ),
+        (
+            format!(
+                "{{\"v\":1,\"run\":\"{run}\",\"seq\":{too_big},\"at\":5,\"kind\":\"prompt\",\"role\":\"user\",\"text\":\"hi\"}}"
+            ),
+            "`seq`",
+        ),
+        (
+            format!(
+                "{{\"v\":1,\"run\":\"{run}\",\"seq\":2,\"at\":{too_big},\"kind\":\"prompt\",\"role\":\"user\",\"text\":\"hi\"}}"
+            ),
+            "`at`",
+        ),
+    ];
+    for (line, field) in cases {
+        let message = read_error(&line);
+        assert!(message.contains("no usable"), "{message}");
+        assert!(message.contains(field), "{message}");
+    }
+}
+
+/// `arguments` is an object or nothing at all: a number, or an array, is
+/// an error that names the problem.
+#[test]
+fn arguments_that_is_not_an_object_is_a_reading_error() {
+    let run = run_id();
+    let cases = [
+        format!(
+            "{{\"v\":1,\"run\":\"{run}\",\"seq\":4,\"at\":5,\"kind\":\"tool.call\",\"call\":\"call_1\",\"tool\":\"shell\",\"arguments\":5}}"
+        ),
+        format!(
+            "{{\"v\":1,\"run\":\"{run}\",\"seq\":4,\"at\":5,\"kind\":\"tool.call\",\"call\":\"call_1\",\"tool\":\"shell\",\"arguments\":[]}}"
+        ),
+    ];
+    for line in cases {
+        assert!(
+            read_error(&line).contains("invalid type"),
+            "{}",
+            read_error(&line)
+        );
+    }
+}
+
+/// A kind that carries `call` cannot be read without it: all five.
+#[test]
+fn a_call_kind_without_call_is_a_reading_error() {
+    let run = run_id();
+    let with_call = [
+        format!(
+            "{{\"v\":1,\"run\":\"{run}\",\"seq\":4,\"at\":5,\"kind\":\"tool.call\",\"call\":\"call_1\",\"tool\":\"shell\",\"arguments\":{{}}}}"
+        ),
+        format!(
+            "{{\"v\":1,\"run\":\"{run}\",\"seq\":5,\"at\":5,\"kind\":\"permission.asked\",\"call\":\"call_1\",\"tool\":\"shell\",\"arguments\":{{}},\"rule\":\"default\"}}"
+        ),
+        format!(
+            "{{\"v\":1,\"run\":\"{run}\",\"seq\":6,\"at\":5,\"kind\":\"permission.answered\",\"call\":\"call_1\",\"answer\":\"allow\"}}"
+        ),
+        format!(
+            "{{\"v\":1,\"run\":\"{run}\",\"seq\":7,\"at\":5,\"kind\":\"tool.result\",\"call\":\"call_1\",\"tool\":\"shell\",\"output\":\"\",\"error\":null,\"duration_ms\":1,\"truncated\":false,\"allowed_by\":\"ask\"}}"
+        ),
+        format!(
+            "{{\"v\":1,\"run\":\"{run}\",\"seq\":7,\"at\":5,\"kind\":\"tool.denied\",\"call\":\"call_1\",\"tool\":\"shell\",\"by\":\"policy\",\"reason\":\"no\"}}"
+        ),
+    ];
+    for line in with_call {
+        let without = line.replace("\"call\":\"call_1\",", "");
+        let message = read_error(&without);
+        assert!(message.contains("missing field `call`"), "{message}");
+    }
+}
+
+/// A rule number that does not fit `u32` is outside the rule's set.
+#[test]
+fn a_rule_above_u32_is_a_reading_error() {
+    let run = run_id();
+    let line = format!(
+        "{{\"v\":1,\"run\":\"{run}\",\"seq\":5,\"at\":7,\"kind\":\"permission.asked\",\"call\":\"call_1\",\"tool\":\"shell\",\"arguments\":{{}},\"rule\":4294967296}}"
+    );
+    assert!(
+        read_error(&line).contains("rule number"),
+        "{}",
+        read_error(&line)
+    );
+}
+
+/// A rule is a number or the word `default`: `true` is neither.
+#[test]
+fn a_rule_of_true_is_a_reading_error() {
+    let run = run_id();
+    let line = format!(
+        "{{\"v\":1,\"run\":\"{run}\",\"seq\":5,\"at\":7,\"kind\":\"permission.asked\",\"call\":\"call_1\",\"tool\":\"shell\",\"arguments\":{{}},\"rule\":true}}"
+    );
+    assert!(
+        read_error(&line).contains("expected a rule number"),
+        "{}",
+        read_error(&line)
+    );
+}
+
+/// A rule is a number or the word `default`: `null` is neither.
+#[test]
+fn a_rule_of_null_is_a_reading_error() {
+    let run = run_id();
+    let line = format!(
+        "{{\"v\":1,\"run\":\"{run}\",\"seq\":5,\"at\":7,\"kind\":\"permission.asked\",\"call\":\"call_1\",\"tool\":\"shell\",\"arguments\":{{}},\"rule\":null}}"
+    );
+    assert!(
+        read_error(&line).contains("expected a rule number"),
+        "{}",
+        read_error(&line)
+    );
+}
+
+/// A rule is a number or the word `default`: a fraction is neither.
+#[test]
+fn a_rule_of_a_fraction_is_a_reading_error() {
+    let run = run_id();
+    let line = format!(
+        "{{\"v\":1,\"run\":\"{run}\",\"seq\":5,\"at\":7,\"kind\":\"permission.asked\",\"call\":\"call_1\",\"tool\":\"shell\",\"arguments\":{{}},\"rule\":1.5}}"
+    );
+    assert!(
+        read_error(&line).contains("expected a rule number"),
+        "{}",
+        read_error(&line)
+    );
+}
+
 /// A line of a kind this build does not know, as a newer omatik might write
 /// it: its nested object holds its keys out of alphabetical order, to show
 /// that the order a line came in is the order it keeps.
