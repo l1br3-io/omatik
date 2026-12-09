@@ -4,6 +4,13 @@
 //! case-sensitive. `*` is any characters except `/`. `**` is any
 //! characters, `/` included. `?` is one character. Anything else is
 //! itself, and `[` has no special meaning.
+//!
+//! The match walks the pattern one token at a time and keeps the
+//! prefix lengths of the text the pattern read so far matches. There
+//! is no recursion, the work is bounded by the product of the two
+//! lengths, and the memory by a few rows of the text's length: the
+//! text is the model's (`command`, `path`), and the match runs inside
+//! the synchronous `decide`, where nothing can cancel it.
 #![warn(clippy::indexing_slicing, clippy::arithmetic_side_effects)]
 
 /// Whether the whole `text` matches the whole `pattern`.
@@ -13,42 +20,92 @@ pub fn matches(pattern: &str, text: &str) -> bool {
     matches_from(&pattern, &text)
 }
 
-/// Whether the whole `text` matches the whole `pattern`, one character
-/// step at a time.
+/// Whether the whole `text` matches the whole `pattern`, one token at
+/// a time.
+///
+/// `matched` holds, in order, every prefix length of the text the
+/// pattern read so far matches. A literal or `?` moves each one a step
+/// on; a `*` widens it up to the next `/`; a `**` widens it to the end
+/// of the text. Every token costs at most one pass over those lengths,
+/// so the whole match is bounded by the product of the two lengths,
+/// and the call stack never grows with either.
 fn matches_from(pattern: &[char], text: &[char]) -> bool {
-    let Some((&head, rest)) = pattern.split_first() else {
-        // The pattern is over: it matches when the text is over too.
-        return text.is_empty();
-    };
-    match head {
-        // `?` is one character.
-        '?' => {
-            let Some((_, text_rest)) = text.split_first() else {
-                return false;
-            };
-            matches_from(rest, text_rest)
+    let length = text.len();
+    let limit = limit_before_slash(text);
+    let mut matched: Vec<usize> = vec![0];
+    let mut chars = pattern.iter().copied().peekable();
+    while let Some(c) = chars.next() {
+        if matched.is_empty() {
+            // Nothing matches any more, and no token can bring it back.
+            return false;
         }
-        // One star is `*`; two or more in a row are `**`.
-        '*' => {
-            let stars = pattern.iter().take_while(|&&c| c == '*').count();
-            let after = pattern.get(stars..).unwrap_or(&[]);
-            // What the star may eat: everything for `**`, and for `*`
-            // only the characters before a `/`.
-            let limit = if stars == 1 {
-                text.iter().take_while(|&&c| c != '/').count()
-            } else {
-                text.len()
-            };
-            (0..=limit).any(|take| matches_from(after, text.get(take..).unwrap_or(&[])))
-        }
-        // Anything else is itself.
-        c => {
-            let Some((first, text_rest)) = text.split_first() else {
-                return false;
-            };
-            first == &c && matches_from(rest, text_rest)
+        match c {
+            '*' => {
+                if chars.peek() == Some(&'*') {
+                    // Two or more stars in a row are one `**`.
+                    while chars.peek() == Some(&'*') {
+                        chars.next();
+                    }
+                    let first = matched.first().copied().unwrap_or(length);
+                    matched = (first..=length).collect();
+                } else {
+                    matched = star_reach(&matched, &limit);
+                }
+            }
+            '?' => matched = one_step_on(matched, text, None),
+            c => matched = one_step_on(matched, text, Some(c)),
         }
     }
+    matched.last() == Some(&length)
+}
+
+/// The prefix lengths one character further on: the ones that have a
+/// character to step onto, and, for a literal, only the ones whose
+/// character is the same.
+fn one_step_on(matched: Vec<usize>, text: &[char], literal: Option<char>) -> Vec<usize> {
+    matched
+        .into_iter()
+        .filter(|&k| {
+            let at = text.get(k).copied();
+            at.is_some() && literal.is_none_or(|want| at == Some(want))
+        })
+        .map(|k| k.saturating_add(1))
+        .collect()
+}
+
+/// The prefix lengths a single `*` reaches: from every matched length,
+/// every length up to the next `/`, since the stretch a `*` may eat
+/// holds no `/`. The lengths come out in order, without repeats.
+fn star_reach(matched: &[usize], limit: &[usize]) -> Vec<usize> {
+    let mut reached: Vec<usize> = Vec::new();
+    // Every length below `beyond` is already in `reached`.
+    let mut beyond = 0;
+    for &k in matched {
+        let top = limit.get(k).copied().unwrap_or(k);
+        for position in beyond.max(k)..=top {
+            reached.push(position);
+        }
+        beyond = beyond.max(top.saturating_add(1));
+    }
+    reached
+}
+
+/// For every prefix length, the largest length whose stretch from it
+/// holds no `/`: the first `/` at or after the position, or the end of
+/// the text.
+fn limit_before_slash(text: &[char]) -> Vec<usize> {
+    let length = text.len();
+    let mut limit: Vec<usize> = Vec::with_capacity(length.saturating_add(1));
+    limit.push(length);
+    for (position, &c) in text.iter().enumerate().rev() {
+        if c == '/' {
+            limit.push(position);
+        } else {
+            limit.push(limit.last().copied().unwrap_or(length));
+        }
+    }
+    limit.reverse();
+    limit
 }
 
 #[cfg(test)]
@@ -136,5 +193,47 @@ mod tests {
         assert!(matches("?", "é"));
         assert!(matches("é?", "éé"));
         assert!(!matches("é?", "éeé"));
+    }
+
+    #[test]
+    fn several_stars_on_a_long_text_finish_at_once() {
+        // The old matcher tried every split at every star and took 53
+        // seconds on the first line: the pattern cannot match, and the
+        // answer must come at once, because the match runs inside the
+        // synchronous `decide`, where nothing can cancel it.
+        let text: String = "a".repeat(2_000) + "b";
+        assert!(!matches("*a*a*a", &text));
+        // The same length, ending in the letter the pattern asks for.
+        let text: String = "a".repeat(2_001);
+        assert!(matches("*a*a*a", &text));
+    }
+
+    #[test]
+    fn nine_stars_against_forty_characters_finish_at_once() {
+        // Nine stars against forty characters did not finish in three
+        // minutes with the old matcher: the answer must come at once.
+        let text = "x".repeat(40);
+        assert!(!matches("*a*a*a*a*a*a*a*a*a", &text));
+        let text = "a".repeat(40);
+        assert!(matches("*a*a*a*a*a*a*a*a*a", &text));
+    }
+
+    #[test]
+    fn a_literal_pattern_of_a_hundred_thousand_characters_is_one_pass() {
+        // A literal run must not cost one row per character: against
+        // the old matcher these two lines took minutes, and the text
+        // comes from the model.
+        let pattern: String = "a".repeat(100_000);
+        assert!(matches(&pattern, &"a".repeat(100_000)));
+        assert!(!matches(&pattern, &("a".repeat(99_999) + "b")));
+    }
+
+    #[test]
+    fn a_two_star_pattern_against_a_long_text_finishes_at_once() {
+        // A two-star rule against 128 KB of text took 11 seconds in a
+        // release build with the old matcher.
+        let text = format!("{}{}", "x".repeat(128 * 1024), "/y");
+        assert!(matches("**", &text));
+        assert!(!matches("a**", &text));
     }
 }
