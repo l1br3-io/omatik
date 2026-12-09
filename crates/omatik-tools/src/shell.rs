@@ -82,6 +82,7 @@ fn schema() -> Value {
 pub(crate) async fn run(
     arguments: &serde_json::Map<String, Value>,
     cwd: &Path,
+    environment: &[(String, String)],
 ) -> Result<Answer, ToolError> {
     let command = crate::string_arg(arguments, NAME, "command")?;
     let dir = match arguments.get("cwd") {
@@ -101,18 +102,22 @@ pub(crate) async fn run(
         NAME,
         "timeout",
     )?;
-    execute(command, &dir, timeout_secs).await
+    execute(command, &dir, timeout_secs, environment).await
 }
 
 /// Runs one command and collects its output.
-async fn execute(command: &str, dir: &Path, timeout_secs: u32) -> Result<Answer, ToolError> {
+async fn execute(
+    command: &str,
+    dir: &Path,
+    timeout_secs: u32,
+    environment: &[(String, String)],
+) -> Result<Answer, ToolError> {
     let mut shell = tokio::process::Command::new("/bin/sh");
     shell.arg("-c").arg(command).current_dir(dir);
     shell.stdin(Stdio::null());
     // What a command sees is handed in, never omatik's whole
-    // environment. Until a filtered one is handed in, a command gets
-    // none.
-    shell.env_clear();
+    // environment: exactly the filtered list, nothing inherited.
+    shell.env_clear().envs(environment.iter().cloned());
     // The child leads a process group of its own, so a time limit can
     // end the command and everything it started together. A dropped
     // call takes its child with it.
@@ -287,6 +292,7 @@ fn kill_group(child: &mut tokio::process::Child) {
 mod tests {
     use super::*;
     use crate::testdir::{TestDir, block_on};
+    use omatik_core::adapter::{CallRequest, Cancel, Tools};
     use std::time::Duration;
 
     fn as_map(arguments: serde_json::Value) -> serde_json::Map<String, Value> {
@@ -297,7 +303,7 @@ mod tests {
     }
 
     fn run(dir: &Path, arguments: serde_json::Value) -> Result<Answer, ToolError> {
-        block_on(super::run(&as_map(arguments), dir))
+        block_on(super::run(&as_map(arguments), dir, &[]))
     }
 
     /// The answer ends with `exit status: 0` for a command that
@@ -382,6 +388,7 @@ mod tests {
                 super::run(
                     &as_map(serde_json::json!({ "command": "/bin/cat" })),
                     dir.path(),
+                    &[],
                 ),
             )
             .await
@@ -432,6 +439,7 @@ mod tests {
                         "timeout": 1
                     })),
                     dir.path(),
+                    &[],
                 ),
             )
             .await
@@ -502,6 +510,44 @@ mod tests {
     #[test]
     fn no_timeout_means_the_default_of_120_seconds() {
         assert_eq!(DEFAULT_TIMEOUT_SECS, 120);
+    }
+
+    /// The command sees the filtered environment the host hands the
+    /// tool: the key variable and the listed one are not in what it
+    /// sees, the unlisted one is.
+    #[test]
+    fn the_command_sees_the_handed_environment_and_nothing_more() {
+        let dir = TestDir::new();
+        let given = vec![
+            ("OMATIK_API_KEY".to_owned(), "its value".to_owned()),
+            ("LISTED_SECRET".to_owned(), "hidden".to_owned()),
+            ("MY_TOOL_VAR".to_owned(), "visible".to_owned()),
+        ];
+        let filtered =
+            crate::env::command_environment(given, "OMATIK_API_KEY", &["LISTED_SECRET".to_owned()]);
+        let builtin = crate::Builtin::new(dir.path()).with_environment(filtered);
+        let call = CallRequest {
+            call: "call_1".to_owned(),
+            tool: "shell".to_owned(),
+            arguments: as_map(serde_json::json!({ "command": "/usr/bin/env" })),
+        };
+        let outcome = block_on(builtin.run(&call, Cancel::new()));
+        assert_eq!(outcome.error, None);
+        assert!(
+            outcome.output.contains("MY_TOOL_VAR=visible"),
+            "the unlisted variable is there: {}",
+            outcome.output
+        );
+        assert!(
+            !outcome.output.contains("OMATIK_API_KEY"),
+            "the key variable is not in what the command sees: {}",
+            outcome.output
+        );
+        assert!(
+            !outcome.output.contains("LISTED_SECRET"),
+            "the listed variable is not in what the command sees: {}",
+            outcome.output
+        );
     }
 
     /// The schema names exactly `command`, `cwd` and `timeout`; only

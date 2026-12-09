@@ -24,12 +24,15 @@ mod read_file;
 mod shell;
 mod write_file;
 
+pub mod env;
+
 #[cfg(test)]
 mod testdir;
 
 pub mod prelude {
     //! The items a user of `omatik-tools` almost always names.
 
+    pub use crate::env::command_environment;
     pub use crate::{Builtin, ToolError};
 }
 
@@ -169,13 +172,29 @@ pub struct Builtin {
     /// The run's working directory: where a relative path is taken
     /// from.
     cwd: PathBuf,
+    /// The environment a command is given, filtered with
+    /// [`command_environment`](env::command_environment). Empty means a
+    /// command gets none, so a handoff that is forgotten cannot leak
+    /// omatik's own environment.
+    environment: Vec<(String, String)>,
 }
 
 impl Builtin {
     /// The built-in tools working in `cwd`, the run's working
     /// directory.
     pub fn new(cwd: impl Into<PathBuf>) -> Self {
-        Self { cwd: cwd.into() }
+        Self {
+            cwd: cwd.into(),
+            environment: Vec::new(),
+        }
+    }
+
+    /// The environment a command is given. Hand what
+    /// [`command_environment`](env::command_environment) gives; without
+    /// it, a command gets an empty environment.
+    pub fn with_environment(mut self, environment: Vec<(String, String)>) -> Self {
+        self.environment = environment;
+        self
     }
 
     /// The specs of the tools built so far.
@@ -209,10 +228,11 @@ impl Tools for Builtin {
     ) -> omatik_core::adapter::BoxFut<'static, ToolOutcome> {
         let started = Instant::now();
         let cwd = self.cwd.clone();
+        let environment = self.environment.clone();
         let name = request.tool.clone();
         let arguments = request.arguments.clone();
         Box::pin(async move {
-            let answer = run_one(&name, &arguments, &cwd).await;
+            let answer = run_one(&name, &arguments, &cwd, &environment).await;
             let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
             match answer {
                 Ok(answer) => ToolOutcome {
@@ -237,11 +257,12 @@ async fn run_one(
     name: &str,
     arguments: &serde_json::Map<String, Value>,
     cwd: &Path,
+    environment: &[(String, String)],
 ) -> Result<Answer, ToolError> {
     match name {
         edit_file::NAME => edit_file::run(arguments, cwd).await,
         read_file::NAME => read_file::run(arguments, cwd).await,
-        shell::NAME => shell::run(arguments, cwd).await,
+        shell::NAME => shell::run(arguments, cwd, environment).await,
         write_file::NAME => write_file::run(arguments, cwd).await,
         other => Err(ToolError::UnknownTool {
             name: other.to_owned(),
