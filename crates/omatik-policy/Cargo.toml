@@ -10,3 +10,8 @@ omatik-core = { path = "../omatik-core" }
 serde = { workspace = true }
 thiserror = { workspace = true }
 toml = "1.2.3"
+
+[dev-dependencies]
+# The tests build the core's `CallRequest`, whose arguments are a JSON
+# object. Not in the runtime build: `cargo tree -e normal` stays clean.
+serde_json = { workspace = true }

@@ -90,10 +90,23 @@ struct Secrets {
 }
 
 /// A permission policy read from `omatik.toml`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Policy {
     rules: Vec<Rule>,
     secrets: Vec<String>,
+    working_directory: String,
+}
+
+impl Default for Policy {
+    /// The policy with no rules and no secrets: what a run gets when
+    /// there is no file.
+    fn default() -> Self {
+        Self {
+            rules: Vec::new(),
+            secrets: Vec::new(),
+            working_directory: String::from("."),
+        }
+    }
 }
 
 impl Policy {
@@ -113,7 +126,16 @@ impl Policy {
         Ok(Self {
             rules,
             secrets: document.secrets.env,
+            working_directory: String::from("."),
         })
+    }
+
+    /// The run's working directory, for the `path` patterns: a call's
+    /// `path` argument is judged joined onto it, with `.` and `..`
+    /// resolved. The default is `.`, the directory the run starts in.
+    pub fn with_working_directory(mut self, working_directory: impl Into<String>) -> Self {
+        self.working_directory = working_directory.into();
+        self
     }
 
     /// The names of the variables a command must not see. Whether one of
@@ -128,6 +150,12 @@ impl Policy {
     pub(crate) fn rules(&self) -> &[Rule] {
         &self.rules
     }
+
+    /// The run's working directory, as the `path` arguments are joined
+    /// onto it. Crate-internal: `decide` reads it to judge a call.
+    pub(crate) fn working_directory(&self) -> &str {
+        &self.working_directory
+    }
 }
 
 /// The keys a rule may carry.
@@ -138,7 +166,7 @@ const RULE_KEYS: [&str; 4] = ["tool", "path", "command", "decision"];
 const NO_COMMANDS: [&str; 3] = ["read_file", "write_file", "edit_file"];
 
 /// A rule's number, counting from 1, as the errors spell it.
-fn rule_number(position: usize) -> u32 {
+pub(crate) fn rule_number(position: usize) -> u32 {
     // A file with more rules than fit in 32 bits is beyond absurd; the
     // number of the last of them would be wrong, and the run is out of
     // memory long before.

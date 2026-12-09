@@ -7,6 +7,16 @@
 //! a rule for is never silently allowed.
 #![warn(missing_docs)]
 
+pub mod decide;
 pub mod file;
 pub mod pattern;
 pub mod simple;
+
+pub mod prelude {
+    //! The items a user of `omatik-policy` almost always names.
+    //!
+    //! The answers a policy hands back are the core's `Decision`; a
+    //! program that embeds both crates names them from `omatik-core`.
+
+    pub use crate::file::{Policy, PolicyError};
+}
