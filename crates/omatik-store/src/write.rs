@@ -38,11 +38,9 @@ impl SessionStore {
         {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                let entry = std::fs::symlink_metadata(&path).map_err(|source| {
-                    StoreError::Io {
-                        path: path.clone(),
-                        source,
-                    }
+                let entry = std::fs::symlink_metadata(&path).map_err(|source| StoreError::Io {
+                    path: path.clone(),
+                    source,
                 })?;
                 if !entry.is_file() {
                     return Err(StoreError::NotARegularFile { path });

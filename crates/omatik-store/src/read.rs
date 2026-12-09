@@ -512,9 +512,7 @@ impl SessionStore {
             source,
         })?;
         if !entry.is_file() {
-            return Err(StoreError::NotARegularFile {
-                path: path.clone(),
-            });
+            return Err(StoreError::NotARegularFile { path: path.clone() });
         }
         let mut file = File::open(&path).map_err(|source| StoreError::Io {
             path: path.clone(),
@@ -1067,7 +1065,10 @@ mod tests {
         });
         match receiver.recv_timeout(within) {
             Ok(Err(error)) => {
-                assert!(matches!(error, StoreError::NotARegularFile { .. }), "read gave {error}")
+                assert!(
+                    matches!(error, StoreError::NotARegularFile { .. }),
+                    "read gave {error}"
+                )
             }
             Ok(Ok(_)) => panic!("the fifo was opened and read"),
             Err(_) => panic!("the read did not answer within five seconds"),
