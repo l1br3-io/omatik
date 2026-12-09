@@ -2,8 +2,8 @@
 //! named `case_<number>_<name>`, as the chunk numbers them.
 
 use crate::adapter::{
-    CallRequest, Cancel, Decision, EventSink, HookOutcome, Instructions, Moment, Policy,
-    ToolOutcome, ToolSpec, TurnItem,
+    AdapterError, CallRequest, Cancel, Decision, EventSink, HookOutcome, Instructions, Moment,
+    Policy, ToolOutcome, ToolSpec, TurnItem,
 };
 use crate::conversation::{Message, Part, Role as MessageRole};
 use crate::event::{AllowedBy, DeniedBy, Kind, Role as PromptRole, Rule, RunStatus};
@@ -1013,4 +1013,123 @@ fn the_cancel_handle_can_be_set_while_the_run_waits() {
         Kind::RunCompleted(completed) => assert_eq!(completed.status, RunStatus::Stopped),
         other => panic!("the last event is {other:?}"),
     }
+}
+
+/// Case 8, the provider fails mid-turn: `error` with `fatal: true`, then
+/// `run.completed` with `failed`, last.
+#[test]
+fn case_8_the_provider_fails_mid_turn() {
+    let store = FakeStore::new();
+    let request = plain_request(
+        ScriptedTurn::FailsAfter(
+            vec![
+                TurnItem::Text {
+                    text: "Half ".to_owned(),
+                },
+                TurnItem::Usage {
+                    input: 500,
+                    output: 5,
+                    total: 505,
+                    cost_micros: None,
+                },
+            ],
+            AdapterError::new("the endpoint did not answer"),
+        ),
+        &store,
+        Vec::new(),
+        None,
+    );
+    let output = block_on(run(request));
+
+    assert_events_match(&store, include_str!("golden/provider-failed.jsonl"));
+    assert_eq!(output.status, RunStatus::Failed);
+    assert_eq!(output.totals.turns, 0);
+}
+
+/// Case 9, the store fails on the third event: the run stops there, no
+/// tool runs after it, and `run.completed` is last.
+#[test]
+fn case_9_the_store_fails_on_the_third_event() {
+    let store = FakeStore::new().failing_from(3);
+    let tools = FakeTools::new(vec![shell_spec()]);
+    let policy = FakePolicy::new().with_rule(
+        "shell",
+        Decision::Allow {
+            allowed_by: AllowedBy::Rule,
+        },
+    );
+    let request = request_with(
+        vec![
+            ScriptedTurn::Items(vec![
+                a_tool_call("call_1", "shell", "ls"),
+                TurnItem::Usage {
+                    input: 600,
+                    output: 8,
+                    total: 608,
+                    cost_micros: None,
+                },
+            ]),
+            ScriptedTurn::Items(vec![
+                TurnItem::Text {
+                    text: "Done.".to_owned(),
+                },
+                TurnItem::Usage {
+                    input: 492,
+                    output: 8,
+                    total: 500,
+                    cost_micros: None,
+                },
+            ]),
+        ],
+        &store,
+        Vec::new(),
+        None,
+        tools.clone(),
+        Some(Box::new(policy)),
+        None,
+    );
+    let output = block_on(run(request));
+
+    assert_events_match(&store, include_str!("golden/store-failed.jsonl"));
+    assert_eq!(output.status, RunStatus::Failed);
+    assert!(tools.ran().is_empty(), "no tool runs after the failed step");
+}
+
+/// A sink other than the store that fails stops the run the same way: the
+/// fatal error, then `run.completed` with `failed`, last.
+#[test]
+fn a_failing_sink_stops_the_run_the_same_way() {
+    let store = FakeStore::new();
+    let sink = RecordingSink::new("stdout").failing_from(2);
+    let sinks: Vec<Box<dyn EventSink>> = vec![Box::new(sink)];
+    let request = plain_request(plain_turn(), &store, sinks, None);
+    let output = block_on(run(request));
+
+    let kinds: Vec<&'static str> = store
+        .events()
+        .iter()
+        .map(|event| match event.kind() {
+            Kind::RunStarted(_) => "run.started",
+            Kind::Prompt(_) => "prompt",
+            Kind::MessageDelta(_) => "message.delta",
+            Kind::MessageCompleted(_) => "message.completed",
+            Kind::ToolCall(_) => "tool.call",
+            Kind::PermissionAsked(_) => "permission.asked",
+            Kind::PermissionAnswered(_) => "permission.answered",
+            Kind::ToolResult(_) => "tool.result",
+            Kind::ToolDenied(_) => "tool.denied",
+            Kind::Usage(_) => "usage",
+            Kind::HookRan(_) => "hook.ran",
+            Kind::Error(_) => "error",
+            Kind::RunCompleted(_) => "run.completed",
+            Kind::Unknown { .. } => "unknown",
+        })
+        .collect();
+    assert_eq!(kinds, ["run.started", "prompt", "error", "run.completed"]);
+    let events = store.events();
+    match events.last().expect("the run wrote events").kind() {
+        Kind::RunCompleted(completed) => assert_eq!(completed.status, RunStatus::Failed),
+        other => panic!("the last event is {other:?}"),
+    }
+    assert_eq!(output.status, RunStatus::Failed);
 }

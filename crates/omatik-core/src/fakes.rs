@@ -131,6 +131,9 @@ pub enum ScriptedTurn {
     Items(Vec<TurnItem>),
     /// The turn fails before its first piece.
     Fails(AdapterError),
+    /// The turn yields these pieces, then fails: the model stopped
+    /// answering in the middle.
+    FailsAfter(Vec<TurnItem>, AdapterError),
     /// The turn pends until the cancel flag is set, then yields its
     /// pieces, then ends.
     UntilCancelled(Vec<TurnItem>),
@@ -162,24 +165,34 @@ impl Provider for ScriptedProvider {
             .lock()
             .expect("no test holds the provider")
             .next();
+        fn scripted(
+            items: Vec<TurnItem>,
+            fail: Option<AdapterError>,
+            wait: Option<Cancel>,
+        ) -> Box<dyn Turn> {
+            let mut turn = std::collections::VecDeque::new();
+            for item in items {
+                turn.push_back(Ok(item));
+            }
+            if let Some(error) = fail {
+                turn.push_back(Err(error));
+            }
+            Box::new(FakeTurn { items: turn, wait })
+        }
         Box::pin(std::future::ready(match next {
-            Some(ScriptedTurn::Items(items)) => Ok(Box::new(FakeTurn {
-                items: items.into_iter(),
-                wait: None,
-            }) as Box<dyn Turn>),
-            Some(ScriptedTurn::UntilCancelled(items)) => Ok(Box::new(FakeTurn {
-                items: items.into_iter(),
-                wait: Some(cancel),
-            }) as Box<dyn Turn>),
+            Some(ScriptedTurn::Items(items)) => Ok(scripted(items, None, None)),
+            Some(ScriptedTurn::FailsAfter(items, error)) => Ok(scripted(items, Some(error), None)),
+            Some(ScriptedTurn::UntilCancelled(items)) => Ok(scripted(items, None, Some(cancel))),
             Some(ScriptedTurn::Fails(error)) => Err(error),
             None => Err(AdapterError::new("the scripted provider has no turns left")),
         }))
     }
 }
 
-/// The turn a scripted provider hands out.
+/// The turn a scripted provider hands out: the pieces, and the failure at
+/// the end, if any, in the order they come.
 struct FakeTurn {
-    items: vec::IntoIter<TurnItem>,
+    items: std::collections::VecDeque<Result<TurnItem, AdapterError>>,
     wait: Option<Cancel>,
 }
 
@@ -193,7 +206,7 @@ impl Turn for FakeTurn {
             {
                 return Poll::Pending;
             }
-            Poll::Ready(items.next().map(Ok))
+            Poll::Ready(items.pop_front())
         }))
     }
 }

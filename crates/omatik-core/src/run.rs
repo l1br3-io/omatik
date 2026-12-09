@@ -657,6 +657,7 @@ impl Run {
     /// end. If even these cannot be written, the run hands itself back
     /// with the status it holds.
     async fn fail_with(&mut self, error: AdapterError) {
+        self.status = RunStatus::Failed;
         let text = error.to_string();
         let _ = self
             .emit(Kind::Error(ErrorEvent {
@@ -683,10 +684,14 @@ impl Run {
     /// step waits until all of them have taken it. So a saved run is
     /// always a complete run up to its last step.
     async fn emit(&mut self, kind: Kind) -> Result<(), AdapterError> {
-        self.seq += 1;
+        let seq = self.seq + 1;
         let at = self.clock.now_ms();
-        let event = Event::new(self.run_id.as_str(), self.seq, at, kind);
+        let event = Event::new(self.run_id.as_str(), seq, at, kind);
         self.adapters.store.save(&event).await?;
+        // The store has the event, so the number is taken: a step that
+        // could not be saved leaves no gap in the run's numbering, and a
+        // sink that failed after the save leaves no duplicate.
+        self.seq = seq;
         for sink in &self.adapters.sinks {
             sink.sink(&event).await?;
         }
