@@ -531,6 +531,45 @@ mod tests {
     }
 
     #[test]
+    fn an_argument_that_is_not_a_string_never_matches_a_pattern_rule() {
+        // A number where the command belongs is not a command, and a
+        // list where the path belongs is not a path: the pattern rules
+        // cannot name such a call, and the default applies.
+        let policy = Policy::parse(
+            "[[rules]]\ntool = \"shell\"\ncommand = \"**\"\ndecision = \"deny\"\n\n[[rules]]\ntool = \"write_file\"\npath = \"**\"\ndecision = \"deny\"",
+        )
+        .expect("a good file");
+        let numbered = CallRequest {
+            call: String::from("call-1"),
+            tool: String::from("shell"),
+            arguments: serde_json::json!({ "command": 7 })
+                .as_object()
+                .expect("an object")
+                .clone(),
+        };
+        assert_eq!(
+            policy.decide(&numbered, false),
+            Decision::Ask {
+                rule: Rule::Default
+            }
+        );
+        let listed = CallRequest {
+            call: String::from("call-1"),
+            tool: String::from("write_file"),
+            arguments: serde_json::json!({ "path": ["/etc/hosts"] })
+                .as_object()
+                .expect("an object")
+                .clone(),
+        };
+        assert_eq!(
+            policy.decide(&listed, false),
+            Decision::Ask {
+                rule: Rule::Default
+            }
+        );
+    }
+
+    #[test]
     fn the_trait_hands_the_core_the_rule_that_matched() {
         let policy = Policy::parse(
             "[[rules]]\ntool = \"shell\"\ncommand = \"cargo *\"\ndecision = \"allow\"",
