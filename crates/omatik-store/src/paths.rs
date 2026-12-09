@@ -1,0 +1,106 @@
+//! Where runs live: the store's root directory, its `sessions/` directory
+//! under it, and the default place when nothing is handed in.
+
+use std::fs::DirBuilder;
+use std::os::unix::fs::DirBuilderExt;
+use std::path::{Path, PathBuf};
+
+use crate::StoreError;
+
+/// The default place runs are kept, from a lookup that is handed in:
+/// `OMATIK_HOME` when the lookup has it, else `HOME`. The lookup is handed
+/// in so this crate never reads the environment itself; `cli` reads
+/// `OMATIK_HOME` and passes the directory on.
+///
+/// # Errors
+/// When the lookup has neither `OMATIK_HOME` nor `HOME`.
+pub fn default_dir(lookup: impl Fn(&str) -> Option<String>) -> Result<PathBuf, StoreError> {
+    lookup("OMATIK_HOME")
+        .or_else(|| lookup("HOME"))
+        .map(PathBuf::from)
+        .ok_or(StoreError::NoHomeDirectory)
+}
+
+/// Creates `path` when it is missing, with mode `0700`. A `path` that
+/// exists and is a file is an error that names it.
+pub(crate) fn ensure_dir(path: &Path) -> Result<(), StoreError> {
+    match std::fs::metadata(path) {
+        Ok(metadata) if metadata.is_dir() => Ok(()),
+        Ok(_) => Err(StoreError::NotADirectory {
+            path: path.to_owned(),
+        }),
+        Err(_) => DirBuilder::new()
+            .mode(0o700)
+            .create(path)
+            .map_err(|source| StoreError::Io {
+                path: path.to_owned(),
+                source,
+            }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::testdir::TestDir;
+    use crate::{SessionStore, StoreError};
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+
+    fn mode(path: &Path) -> u32 {
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn a_missing_directory_is_created_with_sessions_under_it_mode_0700() {
+        let dir = TestDir::new();
+        let root = dir.path().join("omatik");
+        SessionStore::open(&root).unwrap();
+        assert_eq!(mode(&root), 0o700);
+        assert_eq!(mode(&root.join("sessions")), 0o700);
+    }
+
+    #[test]
+    fn an_existing_directory_keeps_its_sessions_created_with_mode_0700() {
+        let dir = TestDir::new();
+        let root = dir.path().join("omatik");
+        std::fs::create_dir(&root).unwrap();
+        SessionStore::open(&root).unwrap();
+        assert_eq!(mode(&root.join("sessions")), 0o700);
+    }
+
+    #[test]
+    fn the_default_place_is_omatik_home_when_the_lookup_has_it() {
+        let place = crate::paths::default_dir(|name| match name {
+            "OMATIK_HOME" => Some("/data/omatik".to_owned()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(place, PathBuf::from("/data/omatik"));
+    }
+
+    #[test]
+    fn the_default_place_is_home_when_omatik_home_is_not_set() {
+        let place = crate::paths::default_dir(|name| match name {
+            "HOME" => Some("/home/me".to_owned()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(place, PathBuf::from("/home/me"));
+    }
+
+    #[test]
+    fn the_default_place_is_an_error_when_neither_is_set() {
+        let error = crate::paths::default_dir(|_| None).unwrap_err();
+        assert!(matches!(error, StoreError::NoHomeDirectory));
+    }
+
+    #[test]
+    fn a_path_that_exists_and_is_a_file_is_an_error_that_names_it() {
+        let dir = TestDir::new();
+        let file = dir.path().join("a-file");
+        std::fs::write(&file, b"x").unwrap();
+        let error = SessionStore::open(&file).unwrap_err();
+        assert!(matches!(error, StoreError::NotADirectory { .. }));
+        assert!(error.to_string().contains("a-file"));
+    }
+}

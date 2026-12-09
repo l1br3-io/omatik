@@ -1,2 +1,78 @@
 //! Saves every event of a run and reads a run back: the audit, and
 //! sessions that save and resume.
+//!
+//! Plain text, one file per run under the store's directory:
+//! `sessions/<run id>.jsonl`. The lines are exactly the run's event
+//! stream, so a session file is the same bytes `omatik run --format json`
+//! printed. Nothing is deleted and nothing is changed once it is saved.
+//!
+//! The directory is handed in; this crate never reads the environment to
+//! find it.
+
+#![warn(missing_docs)]
+
+pub mod paths;
+
+#[cfg(test)]
+mod testdir;
+
+use std::path::PathBuf;
+
+use crate::paths::ensure_dir;
+
+/// Everything that can go wrong in the store. A mistake in a saved line's
+/// text is an error, never a run that is quietly left out.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum StoreError {
+    /// A filesystem operation on `path` failed.
+    #[error("{}: {source}", path.display())]
+    Io {
+        /// The path the operation was on.
+        path: PathBuf,
+        /// What the operating system said.
+        #[source]
+        source: std::io::Error,
+    },
+    /// A path given where a directory was wanted exists and is a file.
+    #[error("not a directory: {}", path.display())]
+    NotADirectory {
+        /// The path that exists and is a file.
+        path: PathBuf,
+    },
+    /// The lookup that finds the default place has neither `OMATIK_HOME`
+    /// nor `HOME`.
+    #[error("no home directory: neither OMATIK_HOME nor HOME is set")]
+    NoHomeDirectory,
+}
+
+/// The plain-text store. One file per run under its directory:
+/// `sessions/<run id>.jsonl`, holding the run's event stream, one event
+/// per line. A store never deletes and never changes what is saved.
+#[derive(Debug, Clone)]
+pub struct SessionStore {
+    root: PathBuf,
+}
+
+impl SessionStore {
+    /// Opens the store at `root`. The directory is created when it is
+    /// missing, and its `sessions/` directory under it, each with mode
+    /// `0700`: sessions hold prompts, code and outputs, and nobody else is
+    /// meant to read them.
+    ///
+    /// # Errors
+    /// When `root` exists and is a file, or a directory cannot be created.
+    pub fn open(root: impl Into<PathBuf>) -> Result<Self, StoreError> {
+        let root = root.into();
+        ensure_dir(&root)?;
+        ensure_dir(&root.join("sessions"))?;
+        Ok(Self { root })
+    }
+}
+
+pub mod prelude {
+    //! The items a user of `omatik-store` almost always names.
+
+    pub use crate::paths::default_dir;
+    pub use crate::{SessionStore, StoreError};
+}
