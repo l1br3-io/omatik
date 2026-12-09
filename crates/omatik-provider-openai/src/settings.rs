@@ -332,6 +332,37 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_debug_of_the_settings_shows_the_key_as_three_stars() {
+        let key = "a-made-up-key-word";
+        let resolved = Settings::resolve(
+            &sources(BASE_URL_VALUES, &[Level::Flag]),
+            &sources(MODEL_VALUES, &[Level::Flag]),
+            env_of(&[("OMATIK_API_KEY", key)]),
+        )
+        .expect("the settings resolve");
+        let printed = format!("{resolved:?}");
+        assert!(
+            !printed.contains(key),
+            "the key is nowhere in it: {printed}"
+        );
+        assert!(printed.contains("***"), "the key shows as ***: {printed}");
+
+        // No error the crate hands back carries the key either: the
+        // Config error names the settings that are missing or wrong.
+        let error = Settings::resolve(
+            &sources(BASE_URL_VALUES, &[Level::Flag]),
+            &sources(MODEL_VALUES, &[]),
+            env_of(&[("OMATIK_API_KEY", key)]),
+        )
+        .expect_err("no model anywhere is an error");
+        let printed = error.to_string();
+        assert!(
+            !printed.contains(key),
+            "the key is nowhere in it: {printed}"
+        );
+    }
+
     /// An environment lookup from a plain table.
     fn env_of<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
         let map: HashMap<&str, &str> = pairs.iter().copied().collect();
