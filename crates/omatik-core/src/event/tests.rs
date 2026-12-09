@@ -1374,6 +1374,32 @@ fn a_line_whose_v_is_not_1_takes_no_notice_of_its_kind() {
     assert_eq!(event.to_line().unwrap(), kind_not_a_string);
 }
 
+/// An unknown kind at `v` 1 still carries the common fields: without
+/// `run` the line is a reading error that names the field.
+#[test]
+fn an_unknown_kind_without_run_is_a_reading_error() {
+    let line = r#"{"v":1,"seq":1,"at":5,"kind":"future.thing","note":"x"}"#;
+    match Event::read(line) {
+        Err(EventError::MissingField { field, .. }) => assert_eq!(field, "run"),
+        other => panic!("expected MissingField, got {other:?}"),
+    }
+}
+
+/// A line with no `v`, or with a `v` that is not a number, is not this
+/// format's `v` 1: it reads as an unknown kind, whole, byte for byte.
+#[test]
+fn a_line_with_no_v_or_a_non_numeric_v_reads_as_unknown() {
+    let no_v = r#"{"run":"3f9c1b7d2e5a4c6f8a0b1c2d3e4f5a6b","seq":1,"at":5,"kind":"prompt","role":"user","text":"hi"}"#;
+    let event = Event::read(no_v).unwrap();
+    assert!(matches!(event.kind(), Kind::Unknown { .. }));
+    assert_eq!(event.to_line().unwrap(), no_v);
+
+    let v_not_a_number = r#"{"v":"1","run":"3f9c1b7d2e5a4c6f8a0b1c2d3e4f5a6b","seq":1,"at":5,"kind":"prompt","role":"user","text":"hi"}"#;
+    let event = Event::read(v_not_a_number).unwrap();
+    assert!(matches!(event.kind(), Kind::Unknown { .. }));
+    assert_eq!(event.to_line().unwrap(), v_not_a_number);
+}
+
 /// Every `*.jsonl` under the crate's `src/`, sorted. Today that is the
 /// example run; the golden files of the run loop join later and are covered
 /// without this test changing.
