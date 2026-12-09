@@ -921,6 +921,32 @@ fn a_line_whose_v_is_not_1_reads_as_an_unknown_kind() {
     assert_eq!(event.to_line().unwrap(), line);
 }
 
+/// A line whose `v` is not 1 needs no kind at all: it is never interpreted.
+#[test]
+fn a_line_whose_v_is_not_1_needs_no_kind() {
+    let no_kind = r#"{"v":2,"run":"3f9c1b7d2e5a4c6f8a0b1c2d3e4f5a6b","seq":1,"at":5}"#;
+    let event = Event::read(no_kind).unwrap();
+    match event.kind() {
+        Kind::Unknown { kind, .. } => assert_eq!(kind, ""),
+        other => panic!("wrong kind: {other:?}"),
+    }
+    assert_eq!(event.to_line().unwrap(), no_kind);
+}
+
+/// Whatever a line whose `v` is not 1 holds in `kind` is not read: a kind
+/// that is not even a string changes nothing.
+#[test]
+fn a_line_whose_v_is_not_1_takes_no_notice_of_its_kind() {
+    let kind_not_a_string =
+        r#"{"v":2,"run":"3f9c1b7d2e5a4c6f8a0b1c2d3e4f5a6b","seq":1,"at":5,"kind":5}"#;
+    let event = Event::read(kind_not_a_string).unwrap();
+    match event.kind() {
+        Kind::Unknown { kind, .. } => assert_eq!(kind, ""),
+        other => panic!("wrong kind: {other:?}"),
+    }
+    assert_eq!(event.to_line().unwrap(), kind_not_a_string);
+}
+
 /// Every `*.jsonl` under the crate's `src/`, sorted. Today that is the
 /// example run; the golden files of the run loop join later and are covered
 /// without this test changing.

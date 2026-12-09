@@ -620,9 +620,12 @@ impl Event {
         serde_json::to_string(&Value::Object(line)).map_err(EventError::Json)
     }
 
-    /// Reads one line: one flat JSON object. A line whose `v` is not 1, or
-    /// whose kind this build does not know, reads back as [`Kind::Unknown`]
-    /// and is never interpreted.
+    /// Reads one line: one flat JSON object. The version is read before
+    /// anything else: a line whose `v` is not 1, or that has no usable `v`,
+    /// reads back as [`Kind::Unknown`] and is never interpreted, whatever
+    /// its `kind` holds; the kind's name is empty when the line has none a
+    /// reader can name. At `v` 1, a kind this build does not know reads
+    /// back as [`Kind::Unknown`] too, whole.
     ///
     /// # Errors
     /// When the line is not one JSON object, has no kind a reader can name,
@@ -630,25 +633,30 @@ impl Event {
     pub fn read(line: &str) -> Result<Self, EventError> {
         let value: Value = serde_json::from_str(line)?;
         let object = value.as_object().ok_or(EventError::NotAnObject)?;
-        let kind_name = object
-            .get("kind")
-            .and_then(Value::as_str)
-            .ok_or(EventError::NoKind)?
-            .to_owned();
         if object.get("v").and_then(Value::as_u64) != Some(FORMAT_VERSION) {
             // A line whose v is not 1 is read as an unknown kind and never
-            // interpreted: the whole object is kept, as it came.
+            // interpreted: the whole object is kept, as it came, whatever
+            // its kind holds.
             return Ok(Self {
                 run: String::new(),
                 seq: 0,
                 at: 0,
                 kind: Kind::Unknown {
-                    kind: kind_name.clone(),
+                    kind: object
+                        .get("kind")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
                     raw: value,
                 },
                 extra: serde_json::Map::new(),
             });
         }
+        let kind_name = object
+            .get("kind")
+            .and_then(Value::as_str)
+            .ok_or(EventError::NoKind)?
+            .to_owned();
         let mut run = None;
         let mut seq = None;
         let mut at = None;
