@@ -433,6 +433,20 @@ mod tests {
     }
 
     #[test]
+    fn an_exact_tool_name_does_not_name_a_tool_that_starts_with_it() {
+        // `shell` is an exact name: a tool called `shellbox` is not
+        // named by it, and the star is there for that.
+        let policy =
+            Policy::parse("[[rules]]\ntool = \"shell\"\ndecision = \"deny\"").expect("a good file");
+        assert_eq!(
+            policy.decide(&call("shellbox", &[]), false),
+            Decision::Ask {
+                rule: Rule::Default
+            }
+        );
+    }
+
+    #[test]
     fn the_trait_hands_the_core_the_rule_that_matched() {
         let policy = Policy::parse(
             "[[rules]]\ntool = \"shell\"\ncommand = \"cargo *\"\ndecision = \"allow\"",
