@@ -17,9 +17,19 @@ use crate::event::{
 const MIN_SECRET_LENGTH: usize = 8;
 
 /// The secret values a run masks.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct Secrets {
     values: Vec<String>,
+}
+
+impl std::fmt::Debug for Secrets {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The values are never shown: a `Debug` of an error or a log line
+        // must not carry the secrets it holds.
+        f.debug_struct("Secrets")
+            .field("values", &self.values.len())
+            .finish()
+    }
 }
 
 impl Secrets {
@@ -60,7 +70,7 @@ impl Secrets {
     }
 
     /// The JSON value with every listed value replaced by `***` in its
-    /// strings, in place.
+    /// strings and in the keys of its objects, in place.
     pub fn mask_json(&self, value: &mut serde_json::Value) {
         match value {
             serde_json::Value::String(text) => {
@@ -72,9 +82,16 @@ impl Secrets {
                 }
             }
             serde_json::Value::Object(fields) => {
-                for field in fields.values_mut() {
-                    self.mask_json(field);
+                // The keys are masked too: a secret in a key would reach
+                // the sinks with the event. The map is rebuilt in its own
+                // order, so nothing moves.
+                let taken = std::mem::take(fields);
+                let mut masked = serde_json::Map::with_capacity(taken.len());
+                for (key, mut field) in taken {
+                    self.mask_json(&mut field);
+                    masked.insert(self.mask(&key), field);
                 }
+                *fields = masked;
             }
             _ => {}
         }
@@ -223,6 +240,59 @@ mod tests {
     fn the_longest_secret_is_masked_first() {
         let secrets = Secrets::new(["abcdefgh", "abcdefghij"]);
         assert_eq!(secrets.mask("abcdefghij and abcdefgh"), "*** and ***");
+    }
+
+    /// `Debug` shows the count of the values and no value.
+    #[test]
+    fn debug_shows_the_count_and_no_value() {
+        let secrets = Secrets::new(["firstsecretkey", "secondsecretkey"]);
+        let shown = format!("{secrets:?}");
+        assert!(shown.contains("2"), "the count is shown: {shown}");
+        assert!(
+            !shown.contains("firstsecretkey"),
+            "no value is shown: {shown}"
+        );
+        assert!(
+            !shown.contains("secondsecretkey"),
+            "no value is shown: {shown}"
+        );
+    }
+
+    /// `mask_json` masks the keys of an object too, not only its string
+    /// values, at every depth.
+    #[test]
+    fn mask_json_masks_the_keys_of_an_object() {
+        let secrets = Secrets::new(["supersecretkey42"]);
+        let mut value = serde_json::json!({
+            "supersecretkey42": "echo supersecretkey42",
+            "count": 3,
+            "nested": { "supersecretkey42": ["supersecretkey42"] },
+        });
+        secrets.mask_json(&mut value);
+        let object = value.as_object().expect("an object");
+        assert!(object.contains_key("***"), "the key is masked");
+        assert!(
+            !object.contains_key("supersecretkey42"),
+            "the raw key is gone"
+        );
+        assert_eq!(
+            object.get("***").and_then(serde_json::Value::as_str),
+            Some("echo ***"),
+            "the value under it is masked too"
+        );
+        assert_eq!(object.get("count"), Some(&serde_json::json!(3)));
+        let nested = object
+            .get("nested")
+            .and_then(serde_json::Value::as_object)
+            .expect("the nested object");
+        assert!(nested.contains_key("***"), "the nested key is masked");
+        assert_eq!(
+            nested
+                .get("***")
+                .and_then(serde_json::Value::as_array)
+                .map(Vec::as_slice),
+            Some([serde_json::json!("***")].as_slice()),
+        );
     }
 
     /// The masking of a kind: the text fields are masked, the numbers are
