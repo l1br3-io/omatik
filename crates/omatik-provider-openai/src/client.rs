@@ -55,6 +55,25 @@ const RETRY_WAITS: [Duration; 3] = [
 /// The most requests one turn makes.
 const MAX_ATTEMPTS: usize = 3;
 
+/// How long one slice of a retry wait is. The wait sleeps in slices and
+/// looks at the cancel flag between them, so a cancel ends it at once.
+const WAIT_SLICE: Duration = Duration::from_millis(50);
+
+/// Sleeps the wait in short slices, looking at the flag between them.
+/// True when the run was cancelled during the wait.
+fn wait(duration: Duration, sleeper: &Sleeper, cancel: &Cancel) -> bool {
+    let mut remaining = duration;
+    while !remaining.is_zero() {
+        if cancel.is_cancelled() {
+            return true;
+        }
+        let slice = remaining.min(WAIT_SLICE);
+        sleeper(slice);
+        remaining = remaining.saturating_sub(slice);
+    }
+    false
+}
+
 /// The most bytes of an error body the status message is taken from.
 const ERROR_BODY_LIMIT_BYTES: usize = 64 * 1024;
 
@@ -247,7 +266,11 @@ fn attempts(
             }
         }
         if attempt_number < MAX_ATTEMPTS {
-            sleeper(RETRY_WAITS[attempt_number - 1]);
+            if wait(RETRY_WAITS[attempt_number - 1], sleeper, cancel) {
+                // The run was cancelled during the wait: the next attempt
+                // is not made.
+                return Err(ProviderError::Cancelled);
+            }
         }
     }
     Err(outcome.expect("a retryable failure ended the attempts"))
@@ -880,9 +903,18 @@ mod tests {
             .expect("the third attempt gives a turn");
         assert!(!all_pieces(&mut turn).await.is_empty(), "the turn streams");
         assert_eq!(server.requests().len(), 3, "three attempts were made");
+        // The wait sleeps in slices; the recorder holds every slice, so
+        // the totals are compared.
+        let waits = recorded.lock().expect("the waits lock holds").clone();
         assert_eq!(
-            *recorded.lock().expect("the waits lock holds"),
-            vec![Duration::from_secs(1), Duration::from_secs(2)]
+            waits.iter().sum::<Duration>(),
+            Duration::from_secs(3),
+            "the waits of one and two seconds went by in slices: {waits:?}"
+        );
+        assert_eq!(
+            waits.first().copied(),
+            Some(Duration::from_millis(50)),
+            "the first wait began with one slice"
         );
     }
 
@@ -1003,10 +1035,9 @@ mod tests {
             message.contains(address.to_string().as_str()),
             "names the address: {message}"
         );
-        assert_eq!(
-            *recorded.lock().expect("the waits lock holds"),
-            vec![Duration::from_secs(1), Duration::from_secs(2)]
-        );
+        // The waits went by in slices; their totals are the waits.
+        let waits = recorded.lock().expect("the waits lock holds").clone();
+        assert_eq!(waits.iter().sum::<Duration>(), Duration::from_secs(3));
     }
 
     /// The server holds its answer; the cancel flag ends the wait.
@@ -1212,6 +1243,38 @@ mod tests {
                 String::from_utf8_lossy(&outcome.stdout)
             );
         }
+    }
+
+    /// A cancel 100 ms into the wait between two attempts ends it at
+    /// once: the answer comes well under the wait's length, and the next
+    /// attempt is not made.
+    #[tokio::test]
+    async fn a_cancel_during_the_wait_between_attempts_is_answered_at_once() {
+        let server = FakeModelServer::start(Duration::from_secs(30)).expect("the server starts");
+        server.script(a_refusal(503));
+        let provider = a_quick_provider(&server);
+        let cancel = Cancel::new();
+
+        let started = std::time::Instant::now();
+        let attempt = tokio::spawn(provider.turn(&[a_user_message()], &[], cancel.clone()));
+        // The 503 is answered at once, so the wait of 1 s has begun.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        cancel.cancel();
+        let outcome = tokio::time::timeout(Duration::from_millis(800), attempt)
+            .await
+            .expect("the cancel ends the wait inside the wait's length")
+            .expect("the turn's task holds");
+        let AdapterError { message } = match outcome {
+            Ok(_) => panic!("the turn did not end cancelled"),
+            Err(error) => error,
+        };
+        assert_eq!(message, "", "nothing is said: the run was cancelled");
+        assert_eq!(server.requests().len(), 1, "the next attempt is not made");
+        assert!(
+            started.elapsed() < Duration::from_millis(900),
+            "the answer came well under the wait, waited {:?}",
+            started.elapsed()
+        );
     }
 
     /// A turn cancelled before it starts makes no request, and no retry.
