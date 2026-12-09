@@ -532,16 +532,18 @@ mod tests {
     }
 
     /// The duration of a call is measured, not a constant: a call that
-    /// sleeps 300 milliseconds reports between 200 and 5,000.
+    /// sleeps one second reports between 900 and 5,000. The sleep takes
+    /// a whole number of seconds: a fractional one is not POSIX, and a
+    /// BusyBox sleep without its fancy option errors on it.
     #[test]
     fn the_duration_of_a_call_is_measured() {
         let dir = TestDir::new();
         let builtin = Builtin::new(dir.path());
-        let call = a_call("shell", serde_json::json!({ "command": "/bin/sleep 0.3" }));
+        let call = a_call("shell", serde_json::json!({ "command": "/bin/sleep 1" }));
         let outcome = wait(builtin.run(&call, Cancel::new()));
         assert_eq!(outcome.error, None);
         assert!(
-            outcome.duration_ms >= 200,
+            outcome.duration_ms >= 900,
             "the duration measures the sleep: {}",
             outcome.duration_ms
         );
