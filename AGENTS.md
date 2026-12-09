@@ -4,7 +4,7 @@ This project uses the [addyosmani/agent-skills](https://github.com/addyosmani/ag
 
 ## Project state
 
-Omatik is a Rust project in the making. As of 2026-12-09 the tree holds research only: no `Cargo.toml`, no git. The `justfile` is DropTerm's, copied verbatim and not yet adapted: its gate recipes do not run here, and its other recipes act on DropTerm itself (`dev-uninstall` would delete the real DropTerm dev launcher and its dev data from this machine, and `uninstall` deletes the installed DropTerm from `/usr` wherever it has the permission), so run none of them. Where a rule below names a gate, it states the contract the scaffold installs and what holds until then.
+Omatik is a Cargo workspace of ten crates under `crates/`, under git, with its own `justfile`. The gate recipes run in this tree.
 
 ## Locations
 
@@ -49,7 +49,7 @@ Omatik is a Rust project in the making. As of 2026-12-09 the tree holds research
 
 ## Research material
 
-- `research/` holds the project's own records, dated and method-stamped: `agentic-tools-feature-survey.md` (what the surveyed coding agents ship, and the notes for a light pure-Rust agent) and `adapt-analysis.md` (the binaries and workspaces under study). Read both before `/spec`.
+- `research/` holds the project's own records, dated and method-stamped: `agentic-tools-feature-survey.md` (what the surveyed coding agents ship, and the notes for a light pure-Rust agent), `adapt-analysis.md` (the binaries and workspaces under study), `size-probes.md` (the measured floors behind the lightness budget), `tls-c-code.md` (why every build compiles C for TLS), and `musl-build.md` (how the static Linux builds are made on this Mac, and what the first probe found). Read the first two before `/spec`.
 - A research record is never edited after the fact.
 - `research/adapt/` holds downloaded release binaries and source clones of the surveyed tools. Reference only, read by path from the repo root: several carry their own `.git`, `AGENTS.md`, and `CLAUDE.md`, and those are the surveyed projects' rules, not this project's.
 
@@ -59,10 +59,10 @@ Omatik is a Rust project in the making. As of 2026-12-09 the tree holds research
 
 ## Rust project notes
 
-- **Gates run through just recipes, which the scaffold installs.** The `justfile` in the tree is DropTerm's unadapted copy and its gate recipes do not run here, so each gate's interim form is listed below until the scaffold adapts them. The recipes are silent on success and print only on failure; raw cargo prints either way.
-  - `just test <path>` runs the tests of what a task touched, and nothing wider (owner ruling, 2026-12-06). A path converts to its module filter (`src/a/b.rs` → `a::b`; a `tests/*.rs` path → `--test <stem>`); a plain word goes to libtest as a substring filter. Name the file that holds the tests, a move's parent: an area file's filter can match no test and pass on nothing. Interim: `cargo test --lib <module path>`, `cargo test --test <stem>`.
-  - `just fmt <path>` formats a file, or every `.rs` under a directory. Interim: `rustfmt --edition 2024 <file>`; `cargo fmt -- <file>` formats the whole package.
-  - `just check` (fmt-check, clippy, test, size-check, docs-check) is the full gate; `just fmt-check` / `just clippy` / `just test` / `just size-check` / `just docs-check` run one. Interim: the fallback commands under *Gates* in `rust-best-practices`.
+- **Gates run through just recipes.** The recipes are silent on success and print only on failure; raw cargo prints either way.
+  - `just test <path>` runs the tests of what a task touched, and nothing wider (owner ruling, 2026-12-06). A path converts to its module filter (`src/a/b.rs` → `a::b`; a `tests/*.rs` path → `--test <stem>`); a plain word goes to libtest as a substring filter. Name the file that holds the tests, a move's parent: an area file's filter can match no test and pass on nothing.
+  - `just fmt <path>` formats a file, or every `.rs` under a directory.
+  - `just check` (fmt-check, clippy, test, size-check, docs-check) is the full gate; `just fmt-check` / `just clippy` / `just test` / `just size-check` / `just docs-check` run one.
 - **When gates run.** `just check` runs once per module, at its checkpoint, and once before a change outside any module counts as done.
 - **Formatting is called on the change, and only where it applies** (owner ruling, 2026-12-07): when a change touches Rust source and the edit needs it, format what it touched before the task's tests run. The agent judges the need; a change that touched no Rust file runs no format. `just fmt` with no path is `cargo fmt --all`, the module's closing run: once per module that changed Rust, at its checkpoint right before `just check`.
 - **No `.rs` file exceeds 3,000 lines** — rustc's own tidy cap (`const LINES: usize = 3000`), adopted 2026-12-06. Files over it when the gate is installed are pinned at their then-current length in `scripts/file-size-allowlist.txt`: a pinned file may not grow, and its entry is deleted once it drops back to the cap. Never raise a pin; split the file.
