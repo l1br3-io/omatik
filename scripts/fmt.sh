@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # fmt: rustfmt (edition 2024) on what the path names. A .rs file formats
 # that file; a directory formats every .rs under it, recursively; no path
-# runs `cargo fmt --all`. A missing path, a non-.rs file, or a directory
-# without .rs files is an error naming it: the recipe never does nothing
-# in silence. --dry-run prints the command instead of running it.
+# runs `cargo fmt --all`. A missing path, a non-.rs file, a directory
+# without .rs files, or a folder that cannot be read is an error naming
+# it: the recipe never does nothing in silence. --dry-run prints the
+# command instead of running it.
 # --selftest checks the path table. Silent when it passes.
 set -euo pipefail
 
@@ -33,10 +34,21 @@ resolve() {
         esac
         return 0
     fi
-    local f
+    local f listing
+    listing=$(mktemp) || return 1
+    find "$path" -type f -name '*.rs' -print0 > "$listing" || {
+        rm -f "$listing"
+        echo "fmt: cannot list the files under $path" >&2
+        return 1
+    }
+    sort -z -o "$listing" "$listing" || {
+        rm -f "$listing"
+        return 1
+    }
     while IFS= read -r -d '' f; do
         FILES+=("$f")
-    done < <(find "$path" -type f -name '*.rs' -print0 | sort -z)
+    done < "$listing"
+    rm -f "$listing"
     if [ "${#FILES[@]}" -eq 0 ]; then
         echo "fmt: no .rs files under $path" >&2
         return 1
@@ -125,6 +137,25 @@ $tmp/inject/src/c\$(touch POC-FMT).rs"
     if [ -e "$tmp/POC-FMT" ]; then
         echo "selftest inject-dir failed: the file name was evaluated, POC-FMT was created"
         ok=1
+    fi
+
+    # A folder that cannot be read fails the run with find's message;
+    # when the user can read the folder anyway, the case says so and
+    # skips.
+    mkdir -p "$tmp/partial/src/hidden"
+    : > "$tmp/partial/src/ok.rs"
+    : > "$tmp/partial/src/hidden/inner.rs"
+    chmod 000 "$tmp/partial/src/hidden"
+    if [ -r "$tmp/partial/src/hidden" ]; then
+        chmod 755 "$tmp/partial/src/hidden"
+        echo "selftest partial-dir skipped: the user can read the folder anyway"
+    else
+        out=$(cd "$tmp" && PATH="$tmp/bin:$PATH" "$self" "$tmp/partial/src" 2>&1) && st=0 || st=$?
+        chmod 755 "$tmp/partial/src/hidden"
+        if [ "$st" -eq 0 ] || ! printf '%s' "$out" | grep -q 'fmt: cannot list'; then
+            echo "selftest partial-dir failed: an unreadable folder should fail the run (exit $st): $out"
+            ok=1
+        fi
     fi
 
     return "$ok"
