@@ -1106,12 +1106,8 @@ mod tests {
         store
             .append(&started(&run_early, 100, "/home/me/app"))
             .unwrap();
-        let ids: Vec<&str> = store
-            .list()
-            .unwrap()
-            .iter()
-            .map(|run| run.id.as_str())
-            .collect();
+        let runs = store.list().unwrap();
+        let ids: Vec<&str> = runs.iter().map(|run| run.id.as_str()).collect();
         assert_eq!(
             ids,
             vec![run_early.as_str(), run_middle.as_str(), run_late.as_str()]
