@@ -20,6 +20,7 @@ use omatik_core::adapter::{CallRequest, Cancel, ToolOutcome, ToolSpec, Tools, To
 use serde_json::Value;
 
 mod read_file;
+mod write_file;
 
 #[cfg(test)]
 mod testdir;
@@ -152,7 +153,7 @@ impl Builtin {
 
     /// The specs of the tools built so far.
     fn specs(&self) -> Vec<ToolSpec> {
-        vec![read_file::spec()]
+        vec![read_file::spec(), write_file::spec()]
     }
 }
 
@@ -207,6 +208,7 @@ async fn run_one(
 ) -> Result<Answer, ToolError> {
     match name {
         read_file::NAME => read_file::run(arguments, cwd).await,
+        write_file::NAME => write_file::run(arguments, cwd).await,
         other => Err(ToolError::UnknownTool {
             name: other.to_owned(),
         }),
@@ -299,18 +301,20 @@ mod tests {
         wait(builtin.run(call, Cancel::new()))
     }
 
-    /// Getting ready lists the one tool built so far, read-only, and no
-    /// problem.
+    /// Getting ready lists the tools built so far and no problem.
     #[test]
-    fn getting_ready_lists_read_file_and_no_problem() {
+    fn getting_ready_lists_the_tools_built_so_far_and_no_problem() {
         let builtin = Builtin::new("/tmp");
         let ready = wait(builtin.ready());
         assert_eq!(ready.problems, Vec::<String>::new());
-        assert_eq!(ready.tools.len(), 1);
-        let spec = ready.tools.first().expect("one tool");
-        assert_eq!(spec.name, "read_file");
-        assert!(spec.read_only, "read_file changes nothing it works on");
-        assert!(spec.schema.is_object(), "the schema is a JSON object");
+        assert_eq!(ready.tools.len(), 2);
+        let read = ready.tools.first().expect("the first tool");
+        assert_eq!(read.name, "read_file");
+        assert!(read.read_only, "read_file changes nothing it works on");
+        assert!(read.schema.is_object(), "the schema is a JSON object");
+        let write = ready.tools.get(1).expect("the second tool");
+        assert_eq!(write.name, "write_file");
+        assert!(!write.read_only, "write_file changes the file it writes");
     }
 
     /// `read_file` is the only read-only tool; every other name reads
@@ -348,5 +352,25 @@ mod tests {
         assert_eq!(outcome.error, None);
         assert_eq!(outcome.output, "1: alpha\n2: beta\n");
         assert!(!outcome.truncated);
+    }
+
+    /// A `write_file` call runs through the dispatch: the file is there
+    /// after the call.
+    #[test]
+    fn write_file_runs_through_the_dispatch() {
+        let dir = TestDir::new();
+        let builtin = Builtin::new(dir.path());
+        let outcome = run_tool(
+            &builtin,
+            &a_call(
+                "write_file",
+                serde_json::json!({ "path": "made.txt", "content": "made" }),
+            ),
+        );
+        assert_eq!(outcome.error, None);
+        assert_eq!(
+            std::fs::read_to_string(dir.file("made.txt")).expect("the file exists"),
+            "made"
+        );
     }
 }
