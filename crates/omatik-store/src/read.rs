@@ -565,7 +565,9 @@ mod tests {
     use std::thread;
 
     use omatik_core::adapter::Store;
-    use omatik_core::event::{EXAMPLE_RUN, Event, Kind, RunCompleted, RunStarted, RunStatus};
+    use omatik_core::event::{
+        EXAMPLE_RUN, Event, Kind, Prompt, Role, RunCompleted, RunStarted, RunStatus,
+    };
 
     use crate::testdir::TestDir;
     use crate::{SessionStore, StoreError};
@@ -868,6 +870,32 @@ mod tests {
             "the refusal came with {} bytes of the line held, more than about the cap plus two pieces",
             lines.line_bytes_held
         );
+    }
+
+    #[test]
+    fn a_valid_line_longer_than_one_piece_is_read_back_whole() {
+        let dir = TestDir::new();
+        let store = SessionStore::open(dir.path()).unwrap();
+        let run = "1".repeat(32);
+        // A prompt of about 100 KiB: its line spans more than one piece,
+        // and every other long line in this suite is a refused one.
+        let long_text = "x".repeat(100 * 1024);
+        let long = Event::new(
+            &run,
+            1,
+            10,
+            Kind::Prompt(Prompt {
+                role: Role::User,
+                text: long_text,
+            }),
+        );
+        store.append(&long).unwrap();
+        // A second line behind the long one: what a reader keeps of a
+        // piece between calls shows itself here.
+        let short = completed(&run, 2, 20);
+        store.append(&short).unwrap();
+        let events = store.read(&run).unwrap();
+        assert_eq!(events, vec![long, short]);
     }
 
     #[test]
