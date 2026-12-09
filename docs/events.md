@@ -63,6 +63,9 @@ example to keep it short.)
 
 - One event is one line. Text inside it never holds a raw newline; JSON
   escapes it.
+- A reader splits a stream on `\n` only. The characters U+2028, U+2029 and
+  U+0085 are written as they are, and a reader that splits on them breaks
+  one event in two.
 - Text fields hold the whole text, with secrets already replaced by `***`.
   A field is cut only where a tool caps it, and then `truncated` is true.
 - `run.completed.status` is one of `completed`, `stopped`, `limit`, `failed`.
@@ -70,6 +73,11 @@ example to keep it short.)
   the run fails at the first step.
 - `seq` order is the only order. A reader never sorts by `at`, because two
   events can share a millisecond.
+- When a line cannot be read, the error names the field or the problem, and
+  where the value itself is the problem it repeats that value. Control
+  characters in the text are written as their escape, and the whole is cut
+  at 240 characters. A program that prints that text should still drop
+  control characters and cut its length.
 
 ## What changes how
 
@@ -80,6 +88,8 @@ example to keep it short.)
   does.
 - A reader keeps what it does not know. It branches only on kinds it knows
   and ignores fields it has never seen.
+- A field a kind does not know is written back at the end of the line, so
+  such a line comes back byte for byte when the unknown field was last.
 - A line whose `v` is not 1 is read as an unknown kind, whole, and never
   interpreted.
 
