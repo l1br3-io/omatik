@@ -8,7 +8,10 @@ fn first_line() -> &'static str {
 }
 
 fn line(number: usize) -> &'static str {
-    EXAMPLE_RUN.lines().nth(number - 1).unwrap()
+    EXAMPLE_RUN
+        .lines()
+        .nth(number.checked_sub(1).expect("line numbers start at 1"))
+        .unwrap()
 }
 
 fn run_id() -> String {
@@ -916,4 +919,103 @@ fn a_line_whose_v_is_not_1_reads_as_an_unknown_kind() {
         other => panic!("wrong kind: {other:?}"),
     }
     assert_eq!(event.to_line().unwrap(), line);
+}
+
+/// Every `*.jsonl` under the crate's `src/`, sorted. Today that is the
+/// example run; the golden files of the run loop join later and are covered
+/// without this test changing.
+fn stored_runs() -> Vec<std::path::PathBuf> {
+    fn collect(dir: &std::path::Path, files: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).expect("src/ is readable") {
+            let path = entry.expect("the entry is readable").path();
+            if path.is_dir() {
+                collect(&path, files);
+            } else if path.extension().and_then(std::ffi::OsStr::to_str) == Some("jsonl") {
+                files.push(path);
+            }
+        }
+    }
+
+    let mut files = Vec::new();
+    collect(std::path::Path::new("src"), &mut files);
+    files.sort();
+    assert!(
+        !files.is_empty(),
+        "no *.jsonl under src/: the shape check has nothing to check"
+    );
+    files
+}
+
+/// The shape a stored run keeps: every line reads, `v` is 1, one run id
+/// throughout, `seq` is 1 to n with no gap, `run.started` first and
+/// `run.completed` last.
+fn check_stored_run(path: &std::path::Path) -> Result<(), String> {
+    let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let total = text.lines().count();
+    let mut run_id: Option<String> = None;
+    let mut expected_seq = 1u64;
+    for (index, line) in text.lines().enumerate() {
+        let ordinal = index
+            .checked_add(1)
+            .expect("more lines than addressable memory");
+        let line_ordinal = format!("line {ordinal}");
+        Event::read(line).map_err(|e| format!("{line_ordinal} does not read: {e}"))?;
+        let value: serde_json::Value =
+            serde_json::from_str(line).map_err(|e| format!("{line_ordinal} is not JSON: {e}"))?;
+        if value.get("v").and_then(serde_json::Value::as_u64) != Some(1) {
+            return Err(format!("{line_ordinal}: v is not 1"));
+        }
+        let this_run = value
+            .get("run")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| format!("{line_ordinal}: no run"))?
+            .to_owned();
+        match &run_id {
+            None => run_id = Some(this_run),
+            Some(one) if *one == this_run => {}
+            Some(one) => return Err(format!("{line_ordinal}: run {this_run} is not {one}")),
+        }
+        let seq = value
+            .get("seq")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| format!("{line_ordinal}: no seq"))?;
+        if seq != expected_seq {
+            return Err(format!("{line_ordinal}: seq {seq} is not {expected_seq}"));
+        }
+        expected_seq = expected_seq
+            .checked_add(1)
+            .ok_or_else(|| format!("{line_ordinal}: seq out of range"))?;
+        if index == 0 {
+            let kind = value.get("kind").and_then(serde_json::Value::as_str);
+            if kind != Some("run.started") {
+                return Err(format!("{line_ordinal}: the first line is {kind:?}"));
+            }
+        }
+        if ordinal == total {
+            let kind = value.get("kind").and_then(serde_json::Value::as_str);
+            if kind != Some("run.completed") {
+                return Err(format!("{line_ordinal}: the last line is {kind:?}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn every_stored_run_keeps_its_shape() {
+    for path in stored_runs() {
+        if let Err(problem) = check_stored_run(&path) {
+            panic!("{}: {problem}", path.display());
+        }
+    }
+}
+
+#[test]
+fn the_example_run_read_and_written_again_is_the_same_ten_lines() {
+    let rewritten: String = EXAMPLE_RUN
+        .lines()
+        .map(|line| Event::read(line).unwrap().to_line().unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(rewritten + "\n", EXAMPLE_RUN);
 }
