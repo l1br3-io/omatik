@@ -1,2 +1,23 @@
 //! Talks to any OpenAI-compatible endpoint, cloud or local, and turns what
 //! it sends into the core's pieces: streamed text and tool calls.
+#![warn(missing_docs)]
+
+pub mod settings;
+
+pub mod prelude {
+    //! The items a user of this crate almost always names.
+
+    pub use crate::ProviderError;
+    pub use crate::settings::{SettingSources, Settings};
+}
+
+/// What talking to the model went and did wrong. Each failure is one
+/// variant, so the `cli` can say what happened.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum ProviderError {
+    /// The settings are not usable: no model is set, or the base url is
+    /// not `http` or `https`.
+    #[error("{0}")]
+    Config(String),
+}
