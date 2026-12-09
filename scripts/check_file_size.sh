@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+# Gate: no .rs file under crates/ is over the 3,000-line cap (AGENTS.md).
+# A file that was over the cap when the gate arrived stays pinned at its
+# then-current length in scripts/file-size-allowlist.txt, one row per file
+# as "path lines"; a pinned file fails when it grows past its pin. The
+# list can only shrink. Silent when it passes; names the file when not.
+set -euo pipefail
+
+CAP=3000
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+ALLOWLIST="$ROOT/scripts/file-size-allowlist.txt"
+tmp="" # the selftest's throwaway tree; cleaned by the EXIT trap
+
+# $1 root whose crates/ is scanned, $2 allowlist file.
+run_gate() {
+    local root="$1" allowlist="$2" file lines pin rel bad=0
+    while IFS= read -r -d '' file; do
+        lines=$(wc -l < "$file" | tr -d '[:space:]')
+        [ "$lines" -gt "$CAP" ] || continue
+        rel="${file#"$root"/}"
+        pin=$(awk -v p="$rel" '$1 == p { print $2; exit }' "$allowlist")
+        if [ -z "$pin" ]; then
+            echo "$rel is $lines lines, over the $CAP-line cap"
+            bad=1
+        elif [ "$lines" -gt "$pin" ]; then
+            echo "$rel is $lines lines, past its pin of $pin"
+            bad=1
+        fi
+    done < <(find "$root/crates" -type f -name '*.rs' -print0 2>/dev/null)
+    return "$bad"
+}
+
+selftest() {
+    local out st ok=0 allow
+    tmp=$(mktemp -d)
+    trap 'rm -rf "$tmp"' EXIT
+    mkdir -p "$tmp/crates/fake/src" "$tmp/scripts"
+    allow="$tmp/scripts/file-size-allowlist.txt"
+    : > "$allow"
+
+    # A file of 3,000 lines passes in silence.
+    seq 1 3000 > "$tmp/crates/fake/src/at_cap.rs"
+    out=$(run_gate "$tmp" "$allow") && st=0 || st=$?
+    if [ "$st" -ne 0 ] || [ -n "$out" ]; then
+        echo "selftest case 1 failed: 3,000 lines should pass silently (exit $st)${out:+: $out}"
+        ok=1
+    fi
+
+    # A file of 3,001 lines fails and names the file.
+    seq 1 3001 > "$tmp/crates/fake/src/over.rs"
+    out=$(run_gate "$tmp" "$allow") && st=0 || st=$?
+    if [ "$st" -eq 0 ] || ! printf '%s' "$out" | grep -q 'crates/fake/src/over.rs'; then
+        echo "selftest case 2 failed: 3,001 lines should fail naming the file (exit $st): $out"
+        ok=1
+    fi
+
+    # A pinned file at its pinned length passes.
+    rm "$tmp/crates/fake/src/over.rs"
+    seq 1 3005 > "$tmp/crates/fake/src/pinned.rs"
+    printf '%s\n' 'crates/fake/src/pinned.rs 3005' > "$allow"
+    out=$(run_gate "$tmp" "$allow") && st=0 || st=$?
+    if [ "$st" -ne 0 ] || [ -n "$out" ]; then
+        echo "selftest case 3 failed: a pinned file at its length should pass silently (exit $st)${out:+: $out}"
+        ok=1
+    fi
+
+    # The same file one line longer fails.
+    seq 1 3006 > "$tmp/crates/fake/src/pinned.rs"
+    out=$(run_gate "$tmp" "$allow") && st=0 || st=$?
+    if [ "$st" -eq 0 ] || ! printf '%s' "$out" | grep -q 'crates/fake/src/pinned.rs'; then
+        echo "selftest case 4 failed: a pinned file grown by a line should fail naming it (exit $st): $out"
+        ok=1
+    fi
+
+    return "$ok"
+}
+
+case "${1:-}" in
+    --selftest) selftest ;;
+    "") run_gate "$ROOT" "$ALLOWLIST" ;;
+    *) echo "usage: $0 [--selftest]"; exit 2 ;;
+esac

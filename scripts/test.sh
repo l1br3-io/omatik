@@ -1,0 +1,163 @@
+#!/usr/bin/env bash
+# test: the tests of what a change touched, and nothing wider (owner
+# ruling, 2026-12-06). The path table:
+#   nothing                        cargo test --workspace, then --all-features
+#   crates/<c>/src/lib.rs|main.rs  cargo test -p <c>
+#   crates/<c>/src/a/b.rs          cargo test -p <c> --lib a::b
+#   crates/<c>/src/a.rs            cargo test -p <c> --lib a
+#   crates/<c>/src/a[/b]  (dir)   cargo test -p <c> --lib a[::b]
+#   crates/<c>/tests/<stem>.rs     cargo test -p <c> --test <stem>
+#   crates/<c>[, crates/<c>/src]   cargo test -p <c>
+#   a plain word                   cargo test --workspace <word>
+# A path that does not exist, or is not a Rust file under crates/, is an
+# error naming it. With no argument the self-tests run first.
+# --dry-run prints the commands; --selftest checks every row. Silent.
+set -euo pipefail
+
+tmp="" # the selftest's throwaway tree; cleaned by the EXIT trap
+
+plan() {
+    if [ "$#" -eq 0 ] || [ -z "${1:-}" ]; then
+        printf 'cargo test --workspace\ncargo test --workspace --all-features\n'
+        return 0
+    fi
+    local path="$1"
+    case "$path" in
+        # A plain word (no slash) is a test-name filter.
+        */*) ;;
+        *) echo "cargo test --workspace $path"; return 0 ;;
+    esac
+    if [ ! -e "$path" ]; then
+        echo "test: no such path: $path" >&2
+        return 1
+    fi
+    case "$path" in
+        crates/* | */crates/*) ;;
+        *) echo "test: not a path under crates/: $path" >&2; return 1 ;;
+    esac
+    local rest="${path#*crates/}"
+    local crate="${rest%%/*}"
+    local after="${rest#"$crate"}"
+    after="${after#/}"
+    if [ -z "$after" ]; then
+        echo "cargo test -p $crate"
+        return 0
+    fi
+    if [ -f "$path" ]; then
+        case "$path" in
+            *.rs) ;;
+            *) echo "test: not a Rust file under crates/: $path" >&2; return 1 ;;
+        esac
+        case "$after" in
+            src/lib.rs | src/main.rs)
+                echo "cargo test -p $crate"
+                ;;
+            tests/*.rs)
+                echo "cargo test -p $crate --test ${after#tests/}" | sed 's/\.rs$//'
+                ;;
+            src/*.rs | src/*/*.rs)
+                local mod="${after#src/}"
+                mod="${mod%.rs}"
+                echo "cargo test -p $crate --lib ${mod//\//::}"
+                ;;
+            *)
+                echo "test: no test rule for path: $path" >&2
+                return 1
+                ;;
+        esac
+        return 0
+    fi
+    # A directory.
+    case "$after" in
+        src)
+            echo "cargo test -p $crate"
+            ;;
+        src/*)
+            local mod="${after#src/}"
+            echo "cargo test -p $crate --lib ${mod//\//::}"
+            ;;
+        *)
+            echo "test: no test rule for path: $path" >&2
+            return 1
+            ;;
+    esac
+}
+
+run() {
+    local out cmd st=0
+    out=$(plan "$@") || return 1
+    while IFS= read -r cmd; do
+        eval "$cmd" || {
+            st=$?
+            break
+        }
+    done <<<"$out"
+    return "$st"
+}
+
+selftest() {
+    local ok=0 out st expected
+    tmp=$(mktemp -d)
+    trap 'rm -rf "$tmp"' EXIT
+    mkdir -p "$tmp/crates/fake/src/a" "$tmp/crates/fake/tests"
+    self="$tmp/test.sh"
+    cp "$(cd "$(dirname "$0")" && pwd)/$(basename "$0")" "$self"
+
+    check() { # $1 case name, $2 expected, $3 actual, $4 exit code, $5 want exit
+        if [ "$3" != "$2" ] || [ "$4" -ne "$5" ]; then
+            echo "selftest $1 failed: exit $4 (want $5), got '${3:-<empty>}' (want '$2')"
+            ok=1
+        fi
+    }
+
+    out=$("$self" --dry-run 2>&1) && st=0 || st=$?
+    check no-arg 'cargo test --workspace
+cargo test --workspace --all-features' "$out" "$st" 0
+
+    : > "$tmp/crates/fake/src/lib.rs"
+    out=$("$self" --dry-run "$tmp/crates/fake/src/lib.rs" 2>&1) && st=0 || st=$?
+    check lib "cargo test -p fake" "$out" "$st" 0
+
+    : > "$tmp/crates/fake/src/main.rs"
+    out=$("$self" --dry-run "$tmp/crates/fake/src/main.rs" 2>&1) && st=0 || st=$?
+    check main "cargo test -p fake" "$out" "$st" 0
+
+    : > "$tmp/crates/fake/src/a/b.rs"
+    out=$("$self" --dry-run "$tmp/crates/fake/src/a/b.rs" 2>&1) && st=0 || st=$?
+    check nested "cargo test -p fake --lib a::b" "$out" "$st" 0
+
+    out=$("$self" --dry-run "$tmp/crates/fake/src/a" 2>&1) && st=0 || st=$?
+    check src-dir "cargo test -p fake --lib a" "$out" "$st" 0
+
+    : > "$tmp/crates/fake/tests/run.rs"
+    out=$("$self" --dry-run "$tmp/crates/fake/tests/run.rs" 2>&1) && st=0 || st=$?
+    check tests-file "cargo test -p fake --test run" "$out" "$st" 0
+
+    out=$("$self" --dry-run "$tmp/crates/fake" 2>&1) && st=0 || st=$?
+    check crate-dir "cargo test -p fake" "$out" "$st" 0
+
+    out=$("$self" --dry-run "$tmp/crates/fake/src" 2>&1) && st=0 || st=$?
+    check src-itself "cargo test -p fake" "$out" "$st" 0
+
+    out=$("$self" --dry-run shell 2>&1) && st=0 || st=$?
+    check plain-word "cargo test --workspace shell" "$out" "$st" 0
+
+    out=$("$self" --dry-run "$tmp/crates/nope.rs" 2>&1) && st=0 || st=$?
+    check missing "test: no such path: $tmp/crates/nope.rs" "$out" "$st" 1
+
+    : > "$tmp/crates/fake/notes.md"
+    out=$("$self" --dry-run "$tmp/crates/fake/notes.md" 2>&1) && st=0 || st=$?
+    check not-rust "test: not a Rust file under crates/: $tmp/crates/fake/notes.md" "$out" "$st" 1
+
+    return "$ok"
+}
+
+case "${1:-}" in
+    --dry-run) shift; plan "$@" ;;
+    --selftest) selftest ;;
+    "")
+        selftest
+        run
+        ;;
+    *) run "$@" ;;
+esac
