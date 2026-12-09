@@ -918,6 +918,24 @@ fn all_thirteen_kinds_write_their_name_and_read_back() {
     }
 }
 
+/// The five kinds that carry `call` give its id through
+/// [`Event::call`]; the other eight and an unknown kind give none.
+#[test]
+fn call_gives_the_id_of_the_five_kinds_that_carry_one() {
+    for (name, event) in one_of_each_kind() {
+        let read_back = Event::read(&event.to_line().unwrap()).unwrap();
+        let expected = if CALL_KINDS.contains(&name) {
+            Some("call_1")
+        } else {
+            None
+        };
+        assert_eq!(read_back.call(), expected, "{name} reports the wrong call");
+    }
+
+    let unknown = Event::read(NEWER_KIND_LINE).unwrap();
+    assert_eq!(unknown.call(), None);
+}
+
 /// A line of a kind this build does not know, as a newer omatik might write
 /// it: its nested object holds its keys out of alphabetical order, to show
 /// that the order a line came in is the order it keeps.
