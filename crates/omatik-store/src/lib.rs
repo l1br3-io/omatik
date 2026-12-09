@@ -112,6 +112,7 @@ pub mod prelude {
     //! The items a user of `omatik-store` almost always names.
 
     pub use crate::paths::default_dir;
+    pub use crate::read::{RunSummary, SummaryStatus};
     pub use crate::{SessionStore, StoreError};
 }
 
