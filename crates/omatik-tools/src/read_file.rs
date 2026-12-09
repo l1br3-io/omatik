@@ -76,8 +76,9 @@ pub(crate) async fn run(
         })?
 }
 
-/// Reads one file: its bytes, its lines, and the piece the call asked
-/// for.
+/// Reads one file: its lines, and the piece the call asked for. The
+/// file is checked before it is opened, and read through a reader, so
+/// the work a call does does not grow with the file.
 fn read_lines(
     full: &Path,
     shown_path: &str,
@@ -96,33 +97,211 @@ fn read_lines(
             cause: "it is a directory, not a file".to_owned(),
         });
     }
-    let bytes = std::fs::read(full).map_err(|cause| ToolError::File {
+    // Links are followed by the check: what sits behind a link must be
+    // a regular file, or the path is refused without being opened. A
+    // fifo would wait for a writer forever, and a device would read.
+    if !metadata.is_file() {
+        return Err(ToolError::File {
+            tool: NAME,
+            path: shown_path.to_owned(),
+            cause: "it is not a regular file".to_owned(),
+        });
+    }
+    let file = std::fs::File::open(full).map_err(|cause| ToolError::File {
         tool: NAME,
         path: shown_path.to_owned(),
         cause: cause.to_string(),
     })?;
-    let scanned = bytes.len().min(BINARY_SCAN_BYTES);
-    if bytes.get(..scanned).is_some_and(|head| head.contains(&0)) {
-        return Err(ToolError::BinaryFile {
+    read_lines_from(file, shown_path, offset, limit)
+}
+
+/// How many bytes are pulled from the reader at a time. One call holds
+/// at most the answer's cap plus one of these pieces, whatever the
+/// file weighs.
+const PIECE_BYTES: usize = 8 * 1024;
+
+/// Reads the lines of one already-open reader: the piece the call
+/// asked for, with the numbers, and what the caps cut. The lines
+/// before `offset` are read and dropped, never held, and a file that
+/// is not UTF-8 text is refused while it is read.
+fn read_lines_from<R: std::io::Read>(
+    mut reader: R,
+    shown_path: &str,
+    offset: u64,
+    limit: usize,
+) -> Result<Answer, ToolError> {
+    let refused = |cause: &str| ToolError::File {
+        tool: NAME,
+        path: shown_path.to_owned(),
+        cause: cause.to_owned(),
+    };
+    let mut piece = vec![0u8; PIECE_BYTES];
+    let mut scanned: usize = 0;
+    let mut pending: Vec<u8> = Vec::new();
+    let mut picker = LinePicker::new(offset, limit);
+    loop {
+        let read = reader
+            .read(&mut piece)
+            .map_err(|cause| refused(&cause.to_string()))?;
+        if read == 0 {
+            break;
+        }
+        let taken = piece.get(..read).unwrap_or_default();
+        // The first 8 KiB decide whether the file is text at all, on
+        // the raw bytes, before anything else is said about them.
+        if scanned < BINARY_SCAN_BYTES {
+            let window = BINARY_SCAN_BYTES.saturating_sub(scanned);
+            let head = taken.get(..taken.len().min(window)).unwrap_or_default();
+            if head.contains(&0) {
+                return Err(ToolError::BinaryFile {
+                    tool: NAME,
+                    path: shown_path.to_owned(),
+                });
+            }
+            scanned = scanned.saturating_add(head.len());
+        }
+        // Text is checked as it comes: a valid run is handed to the
+        // picker, an invalid byte is refused, a character cut by a
+        // piece boundary is carried to the next piece.
+        pending.extend_from_slice(taken);
+        match std::str::from_utf8(&pending) {
+            Ok(text) => {
+                picker.feed(text);
+                pending.clear();
+            }
+            Err(error) => {
+                let valid = error.valid_up_to();
+                if valid > 0
+                    && let Some(head) = pending.get(..valid)
+                    && let Ok(text) = std::str::from_utf8(head)
+                {
+                    picker.feed(text);
+                    pending.drain(..valid);
+                }
+                if error.error_len().is_some() {
+                    return Err(ToolError::NotUtf8 {
+                        tool: NAME,
+                        path: shown_path.to_owned(),
+                    });
+                }
+                // The piece ends in the middle of a character: the
+                // next piece decides.
+            }
+        }
+    }
+    // Bytes left over at the end are the start of a character that
+    // never was finished: the file is not UTF-8.
+    if !pending.is_empty() {
+        return Err(ToolError::NotUtf8 {
             tool: NAME,
             path: shown_path.to_owned(),
         });
     }
-    let text = String::from_utf8(bytes).map_err(|_| ToolError::NotUtf8 {
-        tool: NAME,
-        path: shown_path.to_owned(),
-    })?;
+    picker.finish();
+    Ok(picker.answer(offset))
+}
 
-    let total = text.lines().count();
-    let start = usize::try_from(offset.saturating_sub(1)).unwrap_or(usize::MAX);
-    let mut output = String::new();
-    let mut shown = 0usize;
-    for (index, line) in text.lines().enumerate().skip(start).take(limit) {
-        let number = index.checked_add(1).expect("a line number fits usize");
-        let piece = format!("{number}: {line}\n");
-        if shown == 0 && piece.len() > BYTE_CAP {
-            // One line alone is over the byte cap: its first bytes are
-            // what fits, so the model still sees the beginning.
+/// Where a streamed read stands.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// Lines are read and dropped until the call's `offset` is reached.
+    Skip,
+    /// Lines are numbered into the answer.
+    Show,
+    /// The answer can hold no more: lines are counted only.
+    Count,
+}
+
+/// The lines of one read: which are shown, which are counted, and what
+/// the answer says. Nothing here grows with the file: the answer holds
+/// at most its cap, plus the one line being assembled.
+struct LinePicker {
+    mode: Mode,
+    /// The call's offset: the first line to show, counting from 1.
+    offset: u64,
+    limit: usize,
+    /// Lines that ended while the read went by, whether shown or not.
+    lines_done: u64,
+    shown: usize,
+    output: String,
+    /// The line being assembled, before its number.
+    carry: String,
+}
+
+impl LinePicker {
+    fn new(offset: u64, limit: usize) -> Self {
+        Self {
+            mode: if offset <= 1 { Mode::Show } else { Mode::Skip },
+            offset,
+            limit,
+            lines_done: 0,
+            shown: 0,
+            output: String::new(),
+            carry: String::new(),
+        }
+    }
+
+    /// Takes one run of text: its line endings end lines, and what is
+    /// left after the last one starts the next line.
+    fn feed(&mut self, text: &str) {
+        let mut rest = text;
+        while let Some((segment, remainder)) = rest.split_once('\n') {
+            rest = remainder;
+            self.complete_line(segment);
+        }
+        if self.mode == Mode::Show {
+            self.carry_into_answer(rest);
+        }
+    }
+
+    /// One line ended at a line ending. Like `str::lines`, a carriage
+    /// return just before the ending is not part of the line.
+    fn complete_line(&mut self, segment: &str) {
+        self.lines_done = self.lines_done.saturating_add(1);
+        match self.mode {
+            Mode::Count => {}
+            Mode::Skip => {
+                if self.lines_done == self.lines_before_offset() {
+                    self.mode = Mode::Show;
+                }
+            }
+            Mode::Show => {
+                let mut line = std::mem::take(&mut self.carry);
+                line.push_str(segment);
+                let shown = line.strip_suffix('\r').unwrap_or(line.as_str());
+                self.show_line(shown);
+            }
+        }
+    }
+
+    /// The read ended: what is left in the carry is the file's last
+    /// line, without a line ending. Like `str::lines`, its carriage
+    /// return is kept.
+    fn finish(&mut self) {
+        if !self.carry.is_empty() {
+            self.lines_done = self.lines_done.saturating_add(1);
+            let line = std::mem::take(&mut self.carry);
+            self.show_line(&line);
+        }
+    }
+
+    /// How many lines sit before the first shown one.
+    fn lines_before_offset(&self) -> u64 {
+        // The offset is a whole number of 1 or more, so this never
+        // subtracts below zero.
+        self.offset.saturating_sub(1)
+    }
+
+    /// Shows one whole line, or stops showing if the cap or the limit
+    /// says the answer is full. One line alone over the cap is cut:
+    /// its first bytes are what fits.
+    fn show_line(&mut self, line: &str) {
+        let number = self.lines_done;
+        let piece_len = prefix_len(number)
+            .saturating_add(line.len())
+            .saturating_add(1);
+        if self.shown == 0 && piece_len > BYTE_CAP {
+            let piece = format!("{number}: {line}\n");
             let mut end = 0usize;
             for (at, character) in piece.char_indices() {
                 let next = at.saturating_add(character.len_utf8());
@@ -132,42 +311,135 @@ fn read_lines(
                 end = next;
             }
             if let Some(head) = piece.get(..end) {
-                output.push_str(head);
+                self.output.push_str(head);
             }
-        } else if shown > 0 && output.len().saturating_add(piece.len()) > BYTE_CAP {
-            // Another whole line would pass the byte cap.
-            break;
+            self.shown = 1;
+            self.mode = Mode::Count;
+        } else if self.shown > 0 && self.output.len().saturating_add(piece_len) > BYTE_CAP {
+            self.mode = Mode::Count;
         } else {
-            output.push_str(&piece);
+            self.output.push_str(&format!("{number}: "));
+            self.output.push_str(line);
+            self.output.push('\n');
+            self.shown = self.shown.saturating_add(1);
+            if self.shown >= self.limit {
+                self.mode = Mode::Count;
+            }
         }
-        shown = shown.saturating_add(1);
     }
 
-    let shown = u64::try_from(shown).unwrap_or(u64::MAX);
-    let left = total
-        .saturating_sub(start)
-        .saturating_sub(usize::try_from(shown).unwrap_or(usize::MAX));
-    let mut answer = Answer::plain(output);
-    if left > 0 {
-        let next_offset = offset.saturating_add(shown);
-        answer.output.push_str(&format!(
-            "[truncated: {left} more lines in the file; call again with offset {next_offset}]\n"
-        ));
-        answer.truncated = true;
+    /// Takes the start of the next line into the carry, and stops
+    /// showing when the answer cannot hold it.
+    fn carry_into_answer(&mut self, rest: &str) {
+        if self.mode != Mode::Show || rest.is_empty() {
+            return;
+        }
+        self.carry.push_str(rest);
+        let number = self.lines_done.saturating_add(1);
+        let piece_len = prefix_len(number)
+            .saturating_add(self.carry.len())
+            .saturating_add(1);
+        if self.shown == 0 && piece_len > BYTE_CAP {
+            // The first shown line is over the cap: cut it here, so
+            // the rest of the line is never held.
+            let piece = format!("{number}: {}", self.carry);
+            let mut end = 0usize;
+            for (at, character) in piece.char_indices() {
+                let next = at.saturating_add(character.len_utf8());
+                if next > BYTE_CAP {
+                    break;
+                }
+                end = next;
+            }
+            if let Some(head) = piece.get(..end) {
+                self.output.push_str(head);
+            }
+            self.shown = 1;
+            self.carry.clear();
+            self.mode = Mode::Count;
+        } else if self.shown > 0 && self.output.len().saturating_add(piece_len) > BYTE_CAP {
+            self.carry.clear();
+            self.mode = Mode::Count;
+        }
     }
-    Ok(answer)
+
+    /// The answer: the lines shown, and what the read counted.
+    fn answer(self, offset: u64) -> Answer {
+        let left = self
+            .lines_done
+            .saturating_sub(self.lines_before_offset())
+            .saturating_sub(u64::try_from(self.shown).unwrap_or(u64::MAX));
+        let mut answer = Answer::plain(self.output);
+        if left > 0 {
+            let next_offset = offset.saturating_add(u64::try_from(self.shown).unwrap_or(u64::MAX));
+            answer.output.push_str(&format!(
+                "[truncated: {left} more lines in the file; call again with offset {next_offset}]\n"
+            ));
+            answer.truncated = true;
+        }
+        answer
+    }
+}
+
+/// How long the `N: ` before a line is, in bytes.
+fn prefix_len(number: u64) -> usize {
+    let digits = number
+        .checked_ilog10()
+        .map_or(1, |power| power.saturating_add(1));
+    usize::try_from(digits)
+        .unwrap_or(usize::MAX)
+        .saturating_add(2)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::testdir::{TestDir, block_on};
+    use std::io::Read;
+    use std::time::Duration;
 
     fn as_map(arguments: serde_json::Value) -> serde_json::Map<String, Value> {
         arguments
             .as_object()
             .cloned()
             .expect("the test arguments are an object")
+    }
+
+    /// Makes a first-in-first-out file at the path.
+    fn make_fifo(path: &Path) {
+        let named = std::ffi::CString::new(path.to_string_lossy().as_bytes())
+            .expect("the test path has no NUL byte");
+        // SAFETY: makes the fifo node at the test's own path; nothing
+        // is read or written through the call.
+        let made = unsafe { libc::mkfifo(named.as_ptr(), 0o600) };
+        assert_eq!(made, 0, "the fifo is made");
+    }
+
+    /// A reader that hands out x's from a length it counts down, and
+    /// refuses to be asked for more than one piece at a time.
+    struct Counting {
+        remaining: u64,
+        reads: u32,
+    }
+
+    impl Read for Counting {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            assert!(buf.len() <= PIECE_BYTES, "reads happen one piece at a time");
+            self.reads = self.reads.saturating_add(1);
+            if self.remaining == 0 {
+                return Ok(0);
+            }
+            let want = buf.len().min(4096);
+            let give = u64::try_from(want).unwrap_or(u64::MAX).min(self.remaining);
+            let give = usize::try_from(give).unwrap_or(usize::MAX);
+            for byte in buf.iter_mut().take(give) {
+                *byte = b'x';
+            }
+            self.remaining = self
+                .remaining
+                .saturating_sub(u64::try_from(give).unwrap_or(u64::MAX));
+            Ok(give)
+        }
     }
 
     fn read(dir: &TestDir, arguments: serde_json::Value) -> Result<Answer, ToolError> {
@@ -227,6 +499,53 @@ mod tests {
         let shown = error.to_string();
         assert!(shown.contains("read_file"), "{shown}");
         assert!(shown.contains("nope.txt"), "the path is named: {shown}");
+    }
+
+    /// A first-in-first-out file with no writer is refused at once,
+    /// without being opened: opening it for reading would wait for a
+    /// writer, so the read runs on its own thread with a time limit.
+    #[test]
+    fn a_fifo_with_no_writer_is_refused_at_once() {
+        let dir = TestDir::new();
+        make_fifo(&dir.file("pipe.fifo"));
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let answer = read(&dir, serde_json::json!({ "path": "pipe.fifo" }));
+            let _ = sender.send(answer);
+        });
+        let answer = receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the fifo is answered at once, not waited on");
+        let error = answer.expect_err("a fifo is not read");
+        let shown = error.to_string();
+        assert!(shown.contains("not a regular file"), "{shown}");
+        assert!(shown.contains("pipe.fifo"), "the path is named: {shown}");
+    }
+
+    /// A character device like `/dev/null` is refused: it is not a
+    /// regular file, so it is not opened and not read.
+    #[test]
+    fn dev_null_is_refused() {
+        let dir = TestDir::new();
+        let error = read(&dir, serde_json::json!({ "path": "/dev/null" }))
+            .expect_err("/dev/null is not read like a file");
+        let shown = error.to_string();
+        assert!(shown.contains("not a regular file"), "{shown}");
+        assert!(shown.contains("/dev/null"), "the path is named: {shown}");
+    }
+
+    /// A link to a regular file still reads: the check follows links,
+    /// and what sits behind the link is a regular file.
+    #[test]
+    fn a_link_to_a_regular_file_is_still_read() {
+        let dir = TestDir::new();
+        dir.write("real.txt", "linked\n");
+        std::os::unix::fs::symlink(dir.file("real.txt"), dir.file("link.txt"))
+            .expect("the link is made");
+        let answer = read(&dir, serde_json::json!({ "path": "link.txt" }))
+            .expect("the file behind the link is read");
+        assert_eq!(answer.output, "1: linked\n");
+        assert_eq!(answer.error, None);
     }
 
     /// A file with a NUL byte in its first 8 KiB is a binary file, and
@@ -322,6 +641,41 @@ mod tests {
         assert!(
             answer.output.starts_with("1: "),
             "the first line is numbered whole"
+        );
+    }
+
+    /// Reading a long file takes no more than the answer needs: the
+    /// counting reader hands out one piece at a time and counts what
+    /// was pulled, and the answer holds about one cap, whatever the
+    /// file weighs.
+    #[test]
+    fn reading_a_long_file_takes_no_more_than_the_answer_needs() {
+        // One line of two million x's, then its ending: long enough
+        // that a whole-file read would hold megabytes, and the answer
+        // needs the first 64 KiB only.
+        let total = 2_000_001u64;
+        let mut counting = Counting {
+            remaining: total,
+            reads: 0,
+        };
+        let limit = usize::try_from(MAX_LINES).unwrap_or(usize::MAX);
+        let answer =
+            read_lines_from(&mut counting, "long.txt", 1, limit).expect("the long file is read");
+        assert!(
+            answer.output.starts_with("1: "),
+            "{}",
+            answer.output.lines().next().unwrap_or_default()
+        );
+        assert!(
+            answer.output.len() <= BYTE_CAP + 256,
+            "the answer holds about one cap, not the file: {} bytes",
+            answer.output.len()
+        );
+        assert_eq!(counting.remaining, 0, "the file is pulled once, to its end");
+        assert!(
+            u64::from(counting.reads) >= total / 4096,
+            "the reads were small: {} calls",
+            counting.reads
         );
     }
 
