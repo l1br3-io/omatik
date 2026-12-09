@@ -16,6 +16,7 @@ use std::os::unix::io::FromRawFd;
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::{ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use omatik_core::adapter::{Cancel, ToolSpec};
@@ -178,31 +179,65 @@ async fn execute(
     // The `Command` holds the parent's copies of the write ends; they
     // must close now, or reading the pipe never sees its end.
     drop(shell);
-    // A dropped call takes the whole group with it, not only the leader.
+    // A dropped call takes the whole group with it, not only the
+    // leader, and stops the reading with it.
+    let stop = Arc::new(AtomicBool::new(false));
     let mut guard = GroupOnDrop {
         pid: child.id().and_then(|pid| i32::try_from(pid).ok()),
+        stop: Arc::clone(&stop),
     };
 
     // The output is read on its own thread, never on the run: a call
     // that is dropped mid-command cannot hold the host's runtime, and
     // a time limit ends the wait without having to end the reading.
-    let collected = Arc::new(Mutex::new(Vec::new()));
+    // The pipe is read without blocking, in small slices, so the
+    // reader can stop itself when the stop flag goes up: once the call
+    // is answered, a child that still holds the pipe cannot hold the
+    // reader too.
+    set_nonblocking(&pipe_read, true).map_err(|cause| ToolError::Spawn {
+        tool: NAME,
+        command: command.to_owned(),
+        cause: cause.to_string(),
+    })?;
+    let kept = Arc::new(Mutex::new(None));
     let (read_done, read_finished) = std::sync::mpsc::channel();
     let mut pipe = pipe_read;
-    let buffer = Arc::clone(&collected);
+    let buffer = Arc::clone(&kept);
+    let thread_stop = Arc::clone(&stop);
     std::thread::spawn(move || {
         let mut chunk = [0u8; 8 * 1024];
+        let mut keeper = OutputKeeper::new();
+        let mut pending: Vec<u8> = Vec::new();
         loop {
+            if thread_stop.load(Ordering::Relaxed) {
+                break;
+            }
             match pipe.read(&mut chunk) {
-                Ok(0) | Err(_) => break,
+                Ok(0) => break,
                 Ok(read) => {
-                    let mut taken = buffer
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    taken.extend_from_slice(chunk.get(..read).unwrap_or_default());
+                    push_bytes(
+                        &mut keeper,
+                        &mut pending,
+                        chunk.get(..read).unwrap_or_default(),
+                    );
                 }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(_) => break,
             }
         }
+        if !pending.is_empty() {
+            // The stream ended inside a character: the whole-buffer
+            // decode would say the same, one replacement.
+            keeper.push_char('\u{FFFD}');
+            pending.clear();
+        }
+        let mut taken = buffer
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *taken = Some(keeper);
+        drop(taken);
         drop(pipe);
         let _ = read_done.send(());
     });
@@ -247,16 +282,22 @@ async fn execute(
     // group whose number another process may hold by then.
     guard.pid = None;
 
-    // Take the output: normally the reader finished when the command
-    // did; give it two seconds more, then take what is there.
-    let _ = read_finished.recv_timeout(std::time::Duration::from_secs(2));
-    let text = {
-        let mut taken = collected
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        std::mem::take(&mut *taken)
+    // Take the output: normally the reader saw the pipe end when the
+    // command did. When a child of the command still holds the pipe,
+    // the stop flag ends the reading and what was kept is the answer.
+    if read_finished
+        .recv_timeout(std::time::Duration::from_millis(300))
+        .is_err()
+    {
+        stop.store(true, Ordering::Relaxed);
+        let _ = read_finished.recv_timeout(std::time::Duration::from_secs(2));
+    }
+    let (text, truncated) = {
+        let mut taken = kept.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        taken
+            .take()
+            .map_or_else(|| (String::new(), false), OutputKeeper::finish)
     };
-    let text = String::from_utf8_lossy(&text).into_owned();
     let last = match status.code() {
         Some(code) => format!("exit status: {code}"),
         // A status without a code is a signal on unix; the signal's
@@ -266,20 +307,7 @@ async fn execute(
             None => "exit status: unknown".to_owned(),
         },
     };
-    let char_count = text.chars().count();
-    let (body, truncated) = if char_count > OUTPUT_CAP_CHARS {
-        let head: String = text.chars().take(OUTPUT_HEAD_CHARS).collect();
-        let cut = char_count.saturating_sub(OUTPUT_CAP_CHARS);
-        let tail_start = char_count.saturating_sub(OUTPUT_TAIL_CHARS);
-        let tail: String = text.chars().skip(tail_start).collect();
-        (
-            format!("{head}\n[..., {cut} characters cut, ...]\n{tail}"),
-            true,
-        )
-    } else {
-        (text, false)
-    };
-    let mut output = body;
+    let mut output = text;
     if !output.is_empty() && !output.ends_with('\n') {
         output.push('\n');
     }
@@ -322,22 +350,189 @@ fn kill_group(child: &mut tokio::process::Child) {
     }
 }
 
-/// Ends the child's process group when the call goes away without an
-/// answer. Tokio kills the leader on drop; a child that outlives its
-/// leader does not die with it, so the group is signalled too.
+/// Ends the child's process group and the output reading when the call
+/// goes away without an answer. Tokio kills the leader on drop; a
+/// child that outlives its leader does not die with it, so the group
+/// is signalled too.
 struct GroupOnDrop {
     /// The child's pid while the command runs. `None` once the child
     /// is reaped, so a late drop never signals a reused pid.
     pid: Option<i32>,
+    /// Tells the reading thread to stop, so a dropped call leaves no
+    /// thread behind on a pipe that is still open.
+    stop: Arc<AtomicBool>,
 }
 
 impl Drop for GroupOnDrop {
     fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
         if let Some(pid) = self.pid {
             // SAFETY: SIGKILL to the child's own group ends the command
             // and everything it started; nothing is written through the
             // signal.
             let _ = unsafe { libc::kill(pid.wrapping_neg(), libc::SIGKILL) };
+        }
+    }
+}
+
+/// Turns the non-blocking flag of a descriptor on or off.
+fn set_nonblocking(file: &std::fs::File, on: bool) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    // SAFETY: the standard F_GETFL then F_SETFL pair on the file's own
+    // descriptor; the flags are read back and only one bit changes.
+    let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+    if flags < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let wanted = if on {
+        flags | libc::O_NONBLOCK
+    } else {
+        flags & !libc::O_NONBLOCK
+    };
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFL, wanted) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// How many bytes the tail keeps at most: ten thousand characters
+/// never take more than this, and the three slack bytes keep the last
+/// whole character of the window when the front is trimmed.
+const TAIL_BYTE_CAP: usize = OUTPUT_TAIL_CHARS.saturating_mul(4).saturating_add(3);
+
+/// The output of one command: the first ten thousand characters, the
+/// last ten thousand, and the count of everything. What is over the
+/// caps is read and dropped, never held.
+struct OutputKeeper {
+    /// The first characters, as they came.
+    head: String,
+    /// How many characters the head holds.
+    head_chars: usize,
+    /// The last characters, as bytes, always cut on character
+    /// boundaries.
+    tail: String,
+    /// Characters seen, over the caps included.
+    total: usize,
+}
+
+impl OutputKeeper {
+    fn new() -> Self {
+        Self {
+            head: String::new(),
+            head_chars: 0,
+            tail: String::new(),
+            total: 0,
+        }
+    }
+
+    /// Takes one run of text. Plain one-byte-character runs move in
+    /// bulk; anything else goes character by character.
+    fn push_str(&mut self, text: &str) {
+        if text.is_ascii() {
+            self.total = self.total.saturating_add(text.len());
+            if self.head_chars < OUTPUT_HEAD_CHARS {
+                let room = OUTPUT_HEAD_CHARS.saturating_sub(self.head_chars);
+                let (fits, rest) = text.split_at(room.min(text.len()));
+                self.head.push_str(fits);
+                self.head_chars = self.head_chars.saturating_add(fits.len());
+                self.push_tail(rest);
+            } else {
+                self.push_tail(text);
+            }
+        } else {
+            for character in text.chars() {
+                self.push_char(character);
+            }
+        }
+    }
+
+    /// Takes one character.
+    fn push_char(&mut self, character: char) {
+        self.total = self.total.saturating_add(1);
+        if self.head_chars < OUTPUT_HEAD_CHARS {
+            self.head.push(character);
+            self.head_chars = self.head_chars.saturating_add(1);
+        } else {
+            let mut encoded = [0u8; 4];
+            self.push_tail(character.encode_utf8(&mut encoded));
+        }
+    }
+
+    /// Appends to the tail and trims its front, so it holds the last
+    /// characters and nothing more.
+    fn push_tail(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        self.tail.push_str(text);
+        let over = self.tail.len().saturating_sub(TAIL_BYTE_CAP);
+        if over > 0 {
+            let mut drop = over;
+            while drop < self.tail.len() && !self.tail.is_char_boundary(drop) {
+                drop = drop.saturating_add(1);
+            }
+            self.tail.drain(..drop);
+        }
+    }
+
+    /// The answer's text: everything under the caps, or the head, the
+    /// notice, and the tail when the caps cut. The flag says whether
+    /// they cut.
+    fn finish(self) -> (String, bool) {
+        if self.total <= OUTPUT_CAP_CHARS {
+            let mut body = self.head;
+            body.push_str(&self.tail);
+            (body, false)
+        } else {
+            let cut = self.total.saturating_sub(OUTPUT_CAP_CHARS);
+            let skip = self.tail.chars().count().saturating_sub(OUTPUT_TAIL_CHARS);
+            let tail: String = self.tail.chars().skip(skip).collect();
+            (
+                format!("{}\n[..., {cut} characters cut, ...]\n{tail}", self.head),
+                true,
+            )
+        }
+    }
+}
+
+/// Feeds raw bytes to the keeper the way a whole-buffer lossy decode
+/// would: valid runs go as they are, every invalid run becomes one
+/// replacement character, and a character cut by the end of the stream
+/// is carried in `pending` until more bytes come.
+fn push_bytes(keeper: &mut OutputKeeper, pending: &mut Vec<u8>, chunk: &[u8]) {
+    if pending.is_empty()
+        && let Ok(text) = std::str::from_utf8(chunk)
+    {
+        keeper.push_str(text);
+        return;
+    }
+    pending.extend_from_slice(chunk);
+    loop {
+        match std::str::from_utf8(pending.as_slice()) {
+            Ok(text) => {
+                keeper.push_str(text);
+                pending.clear();
+                break;
+            }
+            Err(error) => {
+                let valid = error.valid_up_to();
+                if valid > 0 {
+                    if let Some(head) = pending.get(..valid)
+                        && let Ok(text) = std::str::from_utf8(head)
+                    {
+                        keeper.push_str(text);
+                    }
+                    pending.drain(..valid);
+                }
+                match error.error_len() {
+                    Some(count) => {
+                        keeper.push_char('\u{FFFD}');
+                        pending.drain(..count);
+                    }
+                    // The bytes end inside a character: more decide.
+                    None => break,
+                }
+            }
         }
     }
 }
@@ -708,6 +903,101 @@ mod tests {
             }
         }
         assert!(gone, "no process of the command is left");
+    }
+
+    /// A command that leaves a child behind holding the pipe is
+    /// answered quickly, and the call leaves no reader thread behind
+    /// once it has answered: the thread count is what it was.
+    #[test]
+    fn a_call_answers_even_when_a_child_holds_the_pipe() {
+        let dir = TestDir::new();
+        let threads_before = count_threads();
+        let started = std::time::Instant::now();
+        let answer = run(
+            dir.path(),
+            serde_json::json!({ "command": "/bin/sleep 3000 & echo $!" }),
+        )
+        .expect("the command runs");
+        assert!(
+            started.elapsed() < Duration::from_millis(1500),
+            "the call answers on its own, not after the two-second wait: {:?}",
+            started.elapsed()
+        );
+        // The background sleep is the test's: its pid is the first
+        // line, and whatever happens, the test ends it by that pid.
+        let pid_line = answer.output.lines().next().unwrap_or_default();
+        let sleep_pid: i32 = pid_line
+            .trim()
+            .parse()
+            .expect("the background sleep's pid is in the output");
+        let ends_the_sleep = EndByPid(sleep_pid);
+        // The reader stopped when the call was answered: within a few
+        // seconds the thread count is what it was.
+        let mut no_thread_left = false;
+        for _ in 0..30 {
+            if count_threads() <= threads_before {
+                no_thread_left = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        drop(ends_the_sleep);
+        assert!(no_thread_left, "the reader thread stopped on its own");
+    }
+
+    /// Ends the process by the pid it was given, when it drops.
+    struct EndByPid(i32);
+
+    impl Drop for EndByPid {
+        fn drop(&mut self) {
+            // SAFETY: ends this test's own background sleep by its pid;
+            // SIGKILL writes nothing.
+            unsafe {
+                libc::kill(self.0, libc::SIGKILL);
+            }
+        }
+    }
+
+    /// How many threads this process runs, as `ps -M` lists them.
+    fn count_threads() -> usize {
+        let pid = std::process::id().to_string();
+        let listed = std::process::Command::new("/bin/ps")
+            .arg("-M")
+            .arg("-p")
+            .arg(&pid)
+            .output()
+            .expect("ps lists the threads of this process");
+        let text = String::from_utf8_lossy(&listed.stdout);
+        text.lines()
+            .skip(1)
+            .filter(|row| row.split_whitespace().nth(1) == Some(pid.as_str()))
+            .count()
+    }
+
+    /// The keeper holds a hundred megabytes down to its caps: about
+    /// one head and one tail, under 64 KiB, whatever came in.
+    #[test]
+    fn the_keeper_holds_a_hundred_megabytes_under_the_caps() {
+        let mut keeper = OutputKeeper::new();
+        let chunk = "x".repeat(8192);
+        for _ in 0..12_208 {
+            keeper.push_str(&chunk);
+        }
+        assert!(
+            keeper.head.len().saturating_add(keeper.tail.len()) < 65_536,
+            "the keeper holds under 64 KiB: {} head, {} tail",
+            keeper.head.len(),
+            keeper.tail.len()
+        );
+        let (body, truncated) = keeper.finish();
+        assert!(truncated, "a hundred megabytes is over the cap");
+        assert!(
+            body.len() < 65_536,
+            "the answer holds under 64 KiB: {} bytes",
+            body.len()
+        );
+        assert!(body.starts_with('x'), "the head is from the start");
+        assert!(body.contains("characters cut"), "the notice names the cut");
     }
 
     /// A `timeout` over 3,600 is an error.
