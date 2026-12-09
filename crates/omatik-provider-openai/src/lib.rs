@@ -9,9 +9,10 @@
 //! prints as it was set. The proxy variables of the shell have no effect:
 //! the client is built with no proxy.
 //!
-//! One turn is one streaming chat completion. It is retried at most three
-//! times, only for the status 429, a 5xx, or a failure to connect, and
-//! only before the first byte came, with waits of 1, 2, then 4 seconds.
+//! One turn is one streaming chat completion. It makes at most three
+//! attempts, that is two retries, only for the status 429, a 5xx, or a
+//! failure to connect, and only before the first byte came, with a wait
+//! of 1 second before the second attempt and 2 seconds before the third.
 //! Its limits: 30 seconds to connect, 120 seconds without any byte, and a
 //! request whose sending stands still for as long as the read limit ends
 //! the attempt — a limit on standing still, not on the whole body. One

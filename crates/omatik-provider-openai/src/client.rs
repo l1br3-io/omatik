@@ -1158,6 +1158,56 @@ mod tests {
         );
     }
 
+    /// The waits the root doc tells: 1 second before the second attempt
+    /// and 2 seconds before the third, with three requests at most. The
+    /// recorder reads the request count at each slice, so the slices
+    /// group by the attempt they sit between: during the wait after
+    /// attempt one, one request has been made, and so on.
+    #[tokio::test]
+    async fn the_waits_are_one_second_then_two_before_at_most_three_attempts() {
+        let server = FakeModelServer::start(Duration::from_secs(30)).expect("the server starts");
+        server.script(a_refusal(503));
+        server.script(a_refusal(503));
+        server.script(a_success());
+        let slices = Arc::new(Mutex::new(Vec::<(usize, Duration)>::new()));
+        let sink = Arc::clone(&slices);
+        let scripted = server.clone();
+        let provider = a_quick_provider(&server).with_sleeper(Arc::new(move |duration| {
+            let seen = scripted.requests().len();
+            sink.lock().expect("the slices lock holds").push((seen, duration));
+        }));
+
+        let mut turn = provider
+            .turn(&[a_user_message()], &[], Cancel::new())
+            .await
+            .expect("the third attempt gives a turn");
+        assert!(!all_pieces(&mut turn).await.is_empty(), "the turn streams");
+        assert_eq!(server.requests().len(), 3, "three requests at most");
+
+        let slices = slices.lock().expect("the slices lock holds").clone();
+        let total = |group: usize| -> Duration {
+            slices
+                .iter()
+                .filter(|(seen, _)| *seen == group)
+                .map(|(_, duration)| *duration)
+                .sum()
+        };
+        assert_eq!(
+            total(1),
+            Duration::from_secs(1),
+            "one second before the second attempt: {slices:?}"
+        );
+        assert_eq!(
+            total(2),
+            Duration::from_secs(2),
+            "two seconds before the third attempt: {slices:?}"
+        );
+        assert!(
+            slices.iter().all(|(seen, _)| *seen <= 2),
+            "no wait after the third attempt: {slices:?}"
+        );
+    }
+
     /// A 429 is retried like a 5xx: the next attempt's 200 is the
     /// answer, one request was made again, and one wait went by.
     #[tokio::test]
