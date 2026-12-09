@@ -286,7 +286,9 @@ mod tests {
             env_of(&[]),
         )
         .expect_err("no model anywhere is an error");
-        let ProviderError::Config(message) = error;
+        let ProviderError::Config(message) = error else {
+            panic!("no model read as {error:?}");
+        };
         assert!(
             message.contains("--model"),
             "says how to set one: {message}"

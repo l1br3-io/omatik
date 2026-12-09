@@ -3,6 +3,7 @@
 #![warn(missing_docs)]
 
 pub mod settings;
+pub mod sse;
 pub mod wire;
 
 pub mod prelude {
@@ -21,4 +22,8 @@ pub enum ProviderError {
     /// not `http` or `https`.
     #[error("{0}")]
     Config(String),
+    /// The answer was not in the shape this crate reads: a line over its
+    /// limit, bytes that are not UTF-8, or JSON that does not fit.
+    #[error("{0}")]
+    Decode(String),
 }
