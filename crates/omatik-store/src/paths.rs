@@ -5,6 +5,8 @@ use std::fs::DirBuilder;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 
+use omatik_core::run::RunId;
+
 use crate::StoreError;
 
 /// The default place runs are kept, from a lookup that is handed in:
@@ -37,6 +39,19 @@ pub(crate) fn ensure_dir(path: &Path) -> Result<(), StoreError> {
                 source,
             }),
     }
+}
+
+/// The file one run is kept in: `sessions/<run id>.jsonl` under the
+/// store's root. A run id that is not 32 lower-case hex characters is
+/// refused, so a run id can never become a path that leaves `sessions/`.
+///
+/// # Errors
+/// When `run` is not a run id.
+pub(crate) fn session_path(root: &Path, run: &str) -> Result<PathBuf, StoreError> {
+    let id = RunId::from_text(run).ok_or_else(|| StoreError::BadRunId {
+        run: run.to_owned(),
+    })?;
+    Ok(root.join("sessions").join(format!("{id}.jsonl")))
 }
 
 #[cfg(test)]
