@@ -107,6 +107,7 @@ version = "0.1.0"
 name = "omatik-store"
 version = "0.1.0"
 dependencies = [
+ "omatik-core",
  "thiserror",
 ]
 

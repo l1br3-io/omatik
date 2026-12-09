@@ -6,4 +6,5 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+omatik-core = { path = "../omatik-core" }
 thiserror = { workspace = true }

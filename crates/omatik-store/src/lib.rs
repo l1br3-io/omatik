@@ -13,6 +13,8 @@
 
 pub mod paths;
 
+mod write;
+
 #[cfg(test)]
 mod testdir;
 
@@ -44,6 +46,20 @@ pub enum StoreError {
     /// nor `HOME`.
     #[error("no home directory: neither OMATIK_HOME nor HOME is set")]
     NoHomeDirectory,
+    /// An event that cannot be written as its line. No event of a known
+    /// kind today cannot; the shape keeps writing and reading uniform.
+    #[error("the event cannot be written as a line: {source}")]
+    UnwritableEvent {
+        /// Why the event cannot be written.
+        #[from]
+        source: omatik_core::event::EventError,
+    },
+    /// The text is not a run id: 32 lower-case hex characters.
+    #[error("not a run id: {run}")]
+    BadRunId {
+        /// The text that is not a run id.
+        run: String,
+    },
 }
 
 /// The plain-text store. One file per run under its directory:
