@@ -1,0 +1,64 @@
+# Sessions
+
+Every event of a run is saved as it happens, so the audit is complete: every
+prompt, tool call, output and usage figure is in the run's session, and a
+session can be read back to continue the run where it stopped.
+
+## Where runs are
+
+One file per run, under omatik's directory:
+
+```
+$OMATIK_HOME/sessions/<run id>.jsonl     # $OMATIK_HOME when it is set
+~/.omatik/sessions/<run id>.jsonl        # else $HOME
+```
+
+The run id is the 32 hex characters every event line carries. omatik never
+reads those variables itself to find the directory; the `omatik` binary
+does, and hands the store its directory.
+
+## What is in a session file
+
+The run's events, one per line, in the [event format](events.md) — and a
+session file is the same bytes that `omatik run --format json` prints. The
+same lines are the machine stream, the audit, and the session: `cat` a
+session file and you are reading exactly what the run reported. A line is
+flushed when it is written, and the file is synced to disk when the run
+ends, so even a killed run has every event it got to.
+
+The directory is created with mode `0700` and each file with `0600`.
+Sessions hold your prompts, code the agent read, and tool output; they have
+the secrets already replaced by `***`, and nobody else is meant to read
+them.
+
+If a run was killed mid-write, the file can end with half a line. A reader
+drops that half line and reads the events before it; nothing else in the
+file is treated leniently. A reader refuses a line longer than 16 MiB, and
+a line it cannot read names its line number.
+
+## Reading runs back
+
+- `list`: every run — its id, when it started, its working directory, its
+  model, and how it ended. A run with no final event is listed as
+  `incomplete`.
+- The latest run that started in a directory, for `omatik run --continue`,
+  which picks up the conversation the earlier run ended with.
+- One run's events, in order, whatever kinds they are. An event kind from a
+  newer omatik comes back as that unknown kind, whole, so a session written
+  today still reads completely tomorrow.
+
+There is no index file and no database: a listing reads the first and the
+last line of each session, and nothing more. SQLite can come back later as
+a second store behind the same interface if runs ever pile up enough to
+make listing slow.
+
+## Nothing is deleted
+
+omatik never deletes, rotates, or changes a saved session. The files grow
+one line per event and that is all; whoever owns the directory decides what
+happens to old runs.
+
+A session is a record, not proof: whoever can write the file can change
+what a run did, a permission answer included, and nothing in the file shows
+the change. The permissions are there to keep others from reading it, not
+to vouch for it.
