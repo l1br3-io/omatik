@@ -178,6 +178,9 @@ impl Secrets {
                 cost_micros: fields.cost_micros,
             }),
             Kind::Unknown { kind, mut raw } => {
+                // The rules have an event of an unknown kind passed
+                // through untouched; the mask wins, because the event
+                // reaches sinks.
                 self.mask_json(&mut raw);
                 Kind::Unknown { kind, raw }
             }
@@ -293,6 +296,38 @@ mod tests {
                 .map(Vec::as_slice),
             Some([serde_json::json!("***")].as_slice()),
         );
+    }
+
+    /// The mask runs inside an event of an unknown kind too: its raw
+    /// value's strings and keys are masked, though the rules have such an
+    /// event passed through untouched. The mask wins, because the event
+    /// reaches sinks.
+    #[test]
+    fn the_mask_runs_inside_an_unknown_kind() {
+        let secrets = Secrets::new(["supersecretkey42"]);
+        let kind = Kind::Unknown {
+            kind: "future.image".to_owned(),
+            raw: serde_json::json!({
+                "url": "https://host/supersecretkey42.png",
+                "note": { "deep supersecretkey42": 1 },
+            }),
+        };
+        match secrets.mask_kind(kind) {
+            Kind::Unknown { kind, raw } => {
+                assert_eq!(kind, "future.image");
+                let line = raw.to_string();
+                assert!(
+                    !line.contains("supersecretkey42"),
+                    "no raw secret in the value: {line}"
+                );
+                assert!(line.contains(r#""url":"https://host/***.png""#), "{line}");
+                assert!(
+                    line.contains(r#""note":{"deep ***":1}"#),
+                    "the key inside is masked: {line}"
+                );
+            }
+            other => panic!("the kind changed: {other:?}"),
+        }
     }
 
     /// The masking of a kind: the text fields are masked, the numbers are

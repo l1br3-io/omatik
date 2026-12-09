@@ -102,9 +102,11 @@ denial's reason, the model's own text, and the JSON of its calls'
 arguments are replaced before they are stored in the conversation and
 handed back, so nothing a secret is in goes back to the model or leaves
 with the conversation, and the tool still runs with the arguments as the
-model wrote them. One limit stays: a secret the model writes, split over
-two `message.delta` pieces, is in no piece whole, so it is replaced only
-in the completed text.
+model wrote them. The mask runs inside an event of an unknown kind too,
+where such an event is otherwise passed through untouched: the mask
+wins, because the event reaches sinks. One limit stays: a secret the
+model writes, split over two `message.delta` pieces, is in no piece
+whole, so it is replaced only in the completed text.
 
 ## Reading a run back
 
