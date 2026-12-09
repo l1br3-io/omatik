@@ -1331,6 +1331,38 @@ fn text_with_a_newline_and_a_quote_writes_as_one_line() {
     assert_eq!(Event::read(&written).unwrap(), event);
 }
 
+/// A newline and a quote inside a string nested in `arguments` write as
+/// one line and read back as the same event.
+#[test]
+fn a_newline_and_a_quote_inside_arguments_write_as_one_line() {
+    let mut args = serde_json::Map::new();
+    args.insert("command".to_owned(), Value::from("echo \"hi\"\nline two"));
+    let event = Event::new(
+        run_id(),
+        4,
+        7,
+        Kind::ToolCall(ToolCall {
+            call: "call_1".to_owned(),
+            tool: "shell".to_owned(),
+            arguments: args,
+        }),
+    );
+    let written = event.to_line().unwrap();
+    assert_eq!(written.split('\n').count(), 1);
+    assert_eq!(Event::read(&written).unwrap(), event);
+}
+
+/// A newline and a quote inside an unknown kind's raw text write as one
+/// line, byte for byte as the line came.
+#[test]
+fn a_newline_and_a_quote_inside_an_unknown_kind_writes_as_one_line() {
+    let line = r#"{"v":1,"run":"3f9c1b7d2e5a4c6f8a0b1c2d3e4f5a6b","seq":1,"at":7,"kind":"future.thing","note":"line one\n\"quoted\""}"#;
+    let event = Event::read(line).unwrap();
+    let written = event.to_line().unwrap();
+    assert_eq!(written.split('\n').count(), 1);
+    assert_eq!(written, line);
+}
+
 #[test]
 fn a_line_whose_v_is_not_1_reads_as_an_unknown_kind() {
     let run = run_id();
