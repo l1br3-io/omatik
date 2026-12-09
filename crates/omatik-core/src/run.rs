@@ -16,6 +16,7 @@ use crate::event::{
     PermissionAnswered, PermissionAsked, Prompt, Role as PromptRole, Rule, RunCompleted,
     RunStarted, RunStatus, ToolCall, ToolDenied, ToolResult, Usage,
 };
+use crate::secrets::Secrets;
 
 /// The id of a run: 16 bytes written as 32 hex characters.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -130,6 +131,8 @@ pub struct RunInput {
     pub model: String,
     /// How many turns a run may take before it stops at the limit.
     pub turn_limit: u32,
+    /// The secret values to mask everywhere the run writes.
+    pub secrets: Secrets,
     /// The clock the events are stamped with.
     pub clock: Box<dyn Clock>,
     /// The flag the host can set from anywhere.
@@ -173,6 +176,7 @@ struct Run {
     cwd: String,
     model: String,
     turn_limit: u32,
+    secrets: Secrets,
     clock: Box<dyn Clock>,
     cancel: Cancel,
     seq: u64,
@@ -191,6 +195,7 @@ pub async fn run(input: RunInput) -> RunOutput {
         cwd: input.cwd,
         model: input.model,
         turn_limit: input.turn_limit,
+        secrets: input.secrets,
         clock: input.clock,
         cancel: input.cancel,
         seq: 0,
@@ -268,16 +273,15 @@ impl Run {
             }))
             .await?;
         }
+        let prompt = self.secrets.mask(&self.prompt);
         self.emit(Kind::Prompt(Prompt {
             role: PromptRole::User,
-            text: self.prompt.clone(),
+            text: prompt.clone(),
         }))
         .await?;
         self.conversation.push(Message {
             role: Role::User,
-            parts: vec![Part::Text {
-                text: self.prompt.clone(),
-            }],
+            parts: vec![Part::Text { text: prompt }],
         });
         Ok(())
     }
@@ -555,7 +559,9 @@ impl Run {
         request: &CallRequest,
         allowed_by: AllowedBy,
     ) -> Result<ToolOutcome, AdapterError> {
-        let outcome = self.adapters.tools.run(request, self.cancel.clone()).await;
+        let mut outcome = self.adapters.tools.run(request, self.cancel.clone()).await;
+        outcome.output = self.secrets.mask(&outcome.output);
+        outcome.error = outcome.error.map(|text| self.secrets.mask(&text));
         self.totals.calls += 1;
         self.emit(Kind::ToolResult(ToolResult {
             call: request.call.clone(),
@@ -684,6 +690,7 @@ impl Run {
     /// step waits until all of them have taken it. So a saved run is
     /// always a complete run up to its last step.
     async fn emit(&mut self, kind: Kind) -> Result<(), AdapterError> {
+        let kind = self.secrets.mask_kind(kind);
         let seq = self.seq + 1;
         let at = self.clock.now_ms();
         let event = Event::new(self.run_id.as_str(), seq, at, kind);

@@ -12,6 +12,7 @@ use crate::fakes::{
     RecordingSink, ScriptedProvider, ScriptedTurn, block_on,
 };
 use crate::run::{Adapters, RunId, RunInput, run};
+use crate::secrets::Secrets;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::Poll;
@@ -94,6 +95,7 @@ fn request_with(
                 .map(|text| Box::new(FakeInstructions::text(text)) as Box<dyn Instructions>),
             context: None,
         },
+        secrets: Secrets::new(Vec::<String>::new()),
         prompt: "Fix the failing test".to_owned(),
         run: RunId::from_text(RUN_ID).expect("32 hex characters"),
         cwd: "/home/me/app".to_owned(),
@@ -1132,4 +1134,65 @@ fn a_failing_sink_stops_the_run_the_same_way() {
         other => panic!("the last event is {other:?}"),
     }
     assert_eq!(output.status, RunStatus::Failed);
+}
+
+/// Case 15, a secret in a tool's output: `***` in the event and in what
+/// the model gets.
+#[test]
+fn case_15_a_secret_in_a_tools_output_is_masked() {
+    let store = FakeStore::new();
+    let mut request = request_with(
+        vec![
+            ScriptedTurn::Items(vec![
+                a_tool_call("call_1", "shell", "echo the-key"),
+                TurnItem::Usage {
+                    input: 812,
+                    output: 10,
+                    total: 822,
+                    cost_micros: None,
+                },
+            ]),
+            ScriptedTurn::Items(vec![
+                TurnItem::Text {
+                    text: "Done.".to_owned(),
+                },
+                TurnItem::Usage {
+                    input: 492,
+                    output: 8,
+                    total: 500,
+                    cost_micros: None,
+                },
+            ]),
+        ],
+        &store,
+        Vec::new(),
+        None,
+        FakeTools::new(vec![shell_spec()]).with_outcome(ToolOutcome {
+            output: "the key is supersecretkey42 and it works".to_owned(),
+            error: None,
+            duration_ms: 2190,
+            truncated: false,
+        }),
+        Some(Box::new(FakePolicy::new().with_rule(
+            "shell",
+            Decision::Allow {
+                allowed_by: AllowedBy::Rule,
+            },
+        ))),
+        None,
+    );
+    request.secrets = Secrets::new(["supersecretkey42"]);
+    let output = block_on(run(request));
+
+    assert_events_match(&store, include_str!("golden/secret.jsonl"));
+    // What the model gets carries the same replacement.
+    let tool_message = output.conversation.get(2).expect("the tool message");
+    assert_eq!(
+        tool_message.parts.first().expect("one part"),
+        &Part::ToolResult {
+            call: "call_1".to_owned(),
+            output: "the key is *** and it works".to_owned(),
+            error: None,
+        }
+    );
 }

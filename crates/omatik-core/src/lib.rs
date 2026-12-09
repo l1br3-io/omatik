@@ -7,6 +7,7 @@ pub mod adapter;
 pub mod conversation;
 pub mod event;
 pub mod run;
+pub mod secrets;
 
 #[cfg(test)]
 mod fakes;
@@ -26,4 +27,5 @@ pub mod prelude {
         RunCompleted, RunStarted, RunStatus, ToolCall, ToolDenied, ToolResult, Usage,
     };
     pub use crate::run::{Adapters, RunId, RunInput, RunOutput, Totals};
+    pub use crate::secrets::Secrets;
 }
