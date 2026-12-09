@@ -499,6 +499,19 @@ fn rule_reads_as_a_number_or_as_the_word_default() {
     }
 }
 
+/// The rule's number counts from 1: 0 is outside the rule's set.
+#[test]
+fn a_rule_number_of_zero_is_a_reading_error() {
+    let run = run_id();
+    let line = format!(
+        "{{\"v\":1,\"run\":\"{run}\",\"seq\":5,\"at\":7,\"kind\":\"permission.asked\",\"call\":\"call_1\",\"tool\":\"shell\",\"arguments\":{{}},\"rule\":0}}"
+    );
+    match Event::read(&line) {
+        Err(EventError::Json(e)) => assert!(e.to_string().contains("rule"), "{e}"),
+        other => panic!("rule 0 read as {other:?}"),
+    }
+}
+
 #[test]
 fn a_word_outside_the_three_of_by_is_a_reading_error() {
     let run = run_id();

@@ -175,9 +175,13 @@ impl<'de> Deserialize<'de> for Rule {
             }
 
             fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Self::Value, E> {
-                u32::try_from(value)
-                    .map(Rule::Number)
-                    .map_err(serde::de::Error::custom)
+                match u32::try_from(value) {
+                    Ok(0) => Err(serde::de::Error::custom("a rule number counts from 1")),
+                    Ok(number) => Ok(Rule::Number(number)),
+                    Err(_) => Err(serde::de::Error::custom(format_args!(
+                        "a rule number fits 32 bits, got {value}"
+                    ))),
+                }
             }
 
             fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
