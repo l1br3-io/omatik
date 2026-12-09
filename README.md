@@ -1,0 +1,9 @@
+# omatik
+
+A light AI agent core that runs anywhere a shell exists: a laptop, a server, CI, a Raspberry Pi, or a robot's companion computer. It is plain-CLI first and machine-mode first: a prompt goes in over a shell, the model's answer or the run's events come out, and every prompt, tool call and output is recorded. Rich UIs are optional separate clients and never part of the core.
+
+The agent works on a codebase through built-in tools (read a file, write or edit a file, run a shell command) under a permission policy read from `omatik.toml`, with any OpenAI-compatible endpoint as the model, cloud or local. It is one static binary with zero configuration, and it sends no telemetry.
+
+## Documentation
+
+No page exists yet. The first arrives with the `events` module: the kinds of thing a run reports and the fixed JSON shape of each.
