@@ -130,9 +130,9 @@ impl SessionStore {
     /// reads as no events, so the listing skips it.
     ///
     /// # Errors
-    /// When the file cannot be read, its first complete line is not a
-    /// `run.started`, its last complete line is not UTF-8, or a complete
-    /// line of it is longer than the cap a reader takes.
+    /// When the file cannot be read, its first complete line is not UTF-8
+    /// or is not a `run.started`, its last complete line is not UTF-8, or
+    /// a complete line of it is longer than the cap a reader takes.
     fn summary_of(&self, run: &str) -> Result<Option<RunSummary>, StoreError> {
         let path = session_path(&self.root, run)?;
         let mut file = File::open(&path).map_err(|source| StoreError::Io {
@@ -939,6 +939,41 @@ mod tests {
         file.write_all(b"\n").unwrap();
         let error = store.list().unwrap_err();
         assert!(matches!(error, StoreError::LineTooLong { line: 1, .. }));
+    }
+
+    #[test]
+    fn a_first_complete_line_that_is_not_utf8_makes_the_listing_fail_naming_line_1() {
+        let dir = TestDir::new();
+        let store = SessionStore::open(dir.path()).unwrap();
+        let run = "3".repeat(32);
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(session_file(&dir, &run))
+            .unwrap();
+        // The first complete line is not UTF-8; the last one is good, so
+        // the failure can only come from the first line. Pinned: today
+        // this fails the whole listing at line 1; whether it should is
+        // the owner's decision.
+        file.write_all(&[0xff, 0xfe]).unwrap();
+        file.write_all(b"\n").unwrap();
+        file.write_all(
+            started(&run, 10, "/home/me/app")
+                .to_line()
+                .unwrap()
+                .as_bytes(),
+        )
+        .unwrap();
+        file.write_all(b"\n").unwrap();
+        let error = store.list().unwrap_err();
+        assert!(
+            matches!(error, StoreError::BadLine { line: 1, .. }),
+            "the listing gave {error}"
+        );
+        assert!(
+            error.to_string().contains("not UTF-8"),
+            "the listing gave {error}"
+        );
     }
 
     #[test]
