@@ -182,6 +182,37 @@ mod tests {
         );
     }
 
+    /// The number written out, not the crate's constant: a line of
+    /// exactly 8 * 1024 * 1024 bytes is read; one byte more is `Decode`.
+    #[test]
+    fn a_line_of_exactly_eight_mib_is_read_and_one_byte_more_is_decode() {
+        let limit = 8 * 1024 * 1024;
+        let payload = "x".repeat(limit - "data: ".len());
+        let inside = format!("data: {payload}\n");
+        assert_eq!(
+            inside.len(),
+            limit + 1,
+            "the newline is not part of the line"
+        );
+        let mut parser = SseParser::new();
+        assert_eq!(
+            parser
+                .feed(inside.as_bytes())
+                .expect("the line inside the limit holds"),
+            vec![payload.clone()]
+        );
+
+        let over = format!("data: {payload}y\n");
+        let mut parser = SseParser::new();
+        let error = parser
+            .feed(over.as_bytes())
+            .expect_err("one byte more is an error");
+        assert!(
+            matches!(error, ProviderError::Decode(_)),
+            "read as {error:?}"
+        );
+    }
+
     #[test]
     fn bytes_that_are_not_utf8_are_decode() {
         let mut parser = SseParser::new();

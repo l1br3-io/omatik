@@ -865,6 +865,54 @@ mod tests {
         assert!(message.contains("MiB"), "names the limit: {message}");
     }
 
+    /// The number written out, not the crate's constant: a turn of
+    /// exactly 16 * 1024 * 1024 bytes of JSON is read whole; one byte
+    /// more is `Decode`.
+    #[tokio::test]
+    async fn a_turn_of_exactly_sixteen_mib_is_read_and_one_byte_more_is_decode() {
+        let limit = 16 * 1024 * 1024;
+        let line: &[u8] = b"data: {\"choices\":[]}\n\n";
+        let mut body = Vec::with_capacity(limit);
+        while body.len() + line.len() <= limit {
+            body.extend_from_slice(line);
+        }
+        body.resize(limit, b'\n');
+        assert_eq!(body.len(), limit, "the body is exactly the limit");
+
+        let server = FakeModelServer::start(Duration::from_secs(30)).expect("the server starts");
+        let answer = |bytes: Vec<u8>| ScriptedResponse {
+            before: Duration::ZERO,
+            abort: false,
+            status: 200,
+            headers: vec![("content-type".to_owned(), "text/event-stream".to_owned())],
+            body: vec![Piece {
+                delay: Duration::ZERO,
+                bytes,
+            }],
+        };
+        server.script(answer(body.clone()));
+        let provider = a_slow_provider(format!("http://{}", server.address()));
+
+        let mut turn = provider
+            .turn(&[a_user_message()], &[], Cancel::new())
+            .await
+            .expect("the turn starts");
+        while let Some(piece) = turn.next().await {
+            piece.expect("a turn of exactly the limit is read whole");
+        }
+
+        let mut over = body;
+        over.push(b'x');
+        server.script(answer(over));
+        let mut turn = provider
+            .turn(&[a_user_message()], &[], Cancel::new())
+            .await
+            .expect("the turn starts");
+        let piece = turn.next().await.expect("the turn answers");
+        let AdapterError { message } = piece.expect_err("one byte more is an error");
+        assert!(message.contains("MiB"), "names the limit: {message}");
+    }
+
     /// Starts a turn that must fail, and gives the error it failed with.
     async fn a_failed_turn(provider: &OpenAiProvider) -> AdapterError {
         match provider.turn(&[a_user_message()], &[], Cancel::new()).await {
