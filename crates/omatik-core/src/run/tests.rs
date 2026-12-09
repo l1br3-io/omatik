@@ -1277,6 +1277,235 @@ fn case_13_a_shorter_conversation_is_what_the_model_gets() {
     assert_eq!(output.conversation.len(), 4);
 }
 
+/// The system text is in front of every ask: the first ask is system and
+/// user, and after a tool call the second ask is system, user, assistant,
+/// tool. It is not part of the stored conversation.
+#[test]
+fn the_system_text_is_in_front_of_every_ask() {
+    let store = FakeStore::new();
+    let provider = ScriptedProvider::new(vec![
+        ScriptedTurn::Items(vec![
+            a_tool_call("call_1", "shell", "ls"),
+            TurnItem::Usage {
+                input: 400,
+                output: 6,
+                total: 406,
+                cost_micros: None,
+            },
+        ]),
+        ScriptedTurn::Items(vec![
+            TurnItem::Text {
+                text: "Done.".to_owned(),
+            },
+            TurnItem::Usage {
+                input: 320,
+                output: 7,
+                total: 327,
+                cost_micros: None,
+            },
+        ]),
+    ]);
+    let provider_handle = provider.clone();
+    let mut request = request_with(
+        Vec::new(),
+        &store,
+        Vec::new(),
+        Some("You fix tests."),
+        FakeTools::new(vec![shell_spec()]),
+        Some(Box::new(FakePolicy::new().with_rule(
+            "shell",
+            Decision::Allow {
+                allowed_by: AllowedBy::Rule,
+            },
+        ))),
+        None,
+    );
+    request.adapters.provider = Box::new(provider);
+    let output = block_on(run(request));
+
+    let asked = provider_handle.asked_with();
+    assert_eq!(asked.len(), 2, "the model was asked twice");
+    assert_eq!(
+        asked.first().expect("the first ask"),
+        &vec![
+            Message {
+                role: MessageRole::System,
+                parts: vec![Part::Text {
+                    text: "You fix tests.".to_owned(),
+                }],
+            },
+            Message {
+                role: MessageRole::User,
+                parts: vec![Part::Text {
+                    text: "Fix the failing test".to_owned(),
+                }],
+            },
+        ],
+        "the first ask is system, user"
+    );
+    assert_eq!(
+        asked.last().expect("the second ask"),
+        &vec![
+            Message {
+                role: MessageRole::System,
+                parts: vec![Part::Text {
+                    text: "You fix tests.".to_owned(),
+                }],
+            },
+            Message {
+                role: MessageRole::User,
+                parts: vec![Part::Text {
+                    text: "Fix the failing test".to_owned(),
+                }],
+            },
+            Message {
+                role: MessageRole::Assistant,
+                parts: vec![Part::ToolCall {
+                    call: "call_1".to_owned(),
+                    tool: "shell".to_owned(),
+                    arguments: [("command".to_owned(), serde_json::json!("ls"))]
+                        .into_iter()
+                        .collect(),
+                }],
+            },
+            Message {
+                role: MessageRole::Tool,
+                parts: vec![Part::ToolResult {
+                    call: "call_1".to_owned(),
+                    output: "ok".to_owned(),
+                    error: None,
+                }],
+            },
+        ],
+        "the second ask is system, user, assistant, tool"
+    );
+    // The system text is not part of the stored conversation.
+    assert!(
+        output
+            .conversation
+            .iter()
+            .all(|message| message.role != MessageRole::System),
+        "no system message is stored"
+    );
+}
+
+/// A context that records what it was handed and keeps only the first
+/// message, so a test can see what it received and what the provider got
+/// from it. A clone shares the state.
+#[derive(Clone, Default)]
+struct FirstMessageOnly {
+    handed: Arc<std::sync::Mutex<Vec<Vec<Message>>>>,
+}
+
+impl FirstMessageOnly {
+    /// What the context was handed, in order.
+    fn handed(&self) -> Vec<Vec<Message>> {
+        self.handed
+            .lock()
+            .expect("no test holds the context")
+            .clone()
+    }
+}
+
+impl crate::adapter::Context for FirstMessageOnly {
+    fn prepare(&self, conversation: &[Message]) -> crate::adapter::BoxFut<'static, Vec<Message>> {
+        self.handed
+            .lock()
+            .expect("no test holds the context")
+            .push(conversation.to_vec());
+        let kept = conversation.first().cloned().into_iter().collect();
+        Box::pin(std::future::ready(kept))
+    }
+}
+
+/// With a `Context`, the context is handed the conversation with the
+/// system message in front, and the provider gets what the context hands
+/// back.
+#[test]
+fn a_context_is_handed_the_system_message_in_front() {
+    let store = FakeStore::new();
+    let provider = ScriptedProvider::new(vec![plain_turn()]);
+    let provider_handle = provider.clone();
+    let context = FirstMessageOnly::default();
+    let mut request = request_with(
+        Vec::new(),
+        &store,
+        Vec::new(),
+        Some("You fix tests."),
+        FakeTools::new(vec![]),
+        None,
+        None,
+    );
+    request.adapters.provider = Box::new(provider);
+    request.adapters.context = Some(Box::new(context.clone()));
+    block_on(run(request));
+
+    let handed = context.handed();
+    assert_eq!(
+        handed.first().expect("the context was handed the ask"),
+        &vec![
+            Message {
+                role: MessageRole::System,
+                parts: vec![Part::Text {
+                    text: "You fix tests.".to_owned(),
+                }],
+            },
+            Message {
+                role: MessageRole::User,
+                parts: vec![Part::Text {
+                    text: "Fix the failing test".to_owned(),
+                }],
+            },
+        ],
+        "the context got the system message in front"
+    );
+    // The provider gets what the context handed back, and nothing more.
+    assert_eq!(
+        provider_handle.asked_with().first().expect("the first ask"),
+        &vec![Message {
+            role: MessageRole::System,
+            parts: vec![Part::Text {
+                text: "You fix tests.".to_owned(),
+            }],
+        }],
+    );
+}
+
+/// A secret in the system text is `***` in the ask.
+#[test]
+fn a_secret_in_the_system_text_is_masked_in_the_ask() {
+    let store = FakeStore::new();
+    let provider = ScriptedProvider::new(vec![plain_turn()]);
+    let provider_handle = provider.clone();
+    let mut request = request_with(
+        Vec::new(),
+        &store,
+        Vec::new(),
+        Some("the key is supersecretkey42"),
+        FakeTools::new(vec![]),
+        None,
+        None,
+    );
+    request.secrets = Secrets::new(["supersecretkey42"]);
+    request.adapters.provider = Box::new(provider);
+    block_on(run(request));
+
+    let asked = provider_handle.asked_with();
+    assert_eq!(
+        asked
+            .first()
+            .expect("the first ask")
+            .first()
+            .expect("the system message"),
+        &Message {
+            role: MessageRole::System,
+            parts: vec![Part::Text {
+                text: "the key is ***".to_owned(),
+            }],
+        },
+    );
+}
+
 /// With no `Context` adapter the provider receives the conversation as it
 /// is stored.
 #[test]

@@ -188,6 +188,7 @@ struct Run {
     cancel: Cancel,
     seq: u64,
     status: RunStatus,
+    system_text: Option<String>,
     conversation: Vec<Message>,
     totals: Totals,
     tools: Vec<ToolSpec>,
@@ -208,6 +209,7 @@ pub async fn run(input: RunInput) -> RunOutput {
         cancel: input.cancel,
         seq: 0,
         status: RunStatus::Failed,
+        system_text: None,
         conversation: input.conversation,
         totals: Totals::default(),
         tools: Vec::new(),
@@ -275,6 +277,11 @@ impl Run {
         if let Some(instructions) = &self.adapters.instructions
             && let Some(text) = instructions.system_text().await
         {
+            // The text is masked once here and kept, so that every ask of
+            // the model carries the masked form; the event is masked by
+            // `emit()` like every other.
+            let text = self.secrets.mask(&text);
+            self.system_text = Some(text.clone());
             self.emit(Kind::Prompt(Prompt {
                 role: PromptRole::System,
                 text,
@@ -713,10 +720,22 @@ impl Run {
         Ok(())
     }
 
-    /// The conversation the model is asked with: the system text in front,
-    /// when there is one, then the conversation as it is stored.
+    /// The conversation the model is asked with: the system text in front
+    /// as one system message with one text part, when there is one, then
+    /// the conversation as it is stored. The system text is not part of
+    /// the stored conversation: it is asked of the instructions again on
+    /// every run, masked once at the start, and put in front here on
+    /// every turn, before the `Context` sees the conversation.
     fn model_conversation(&self) -> Vec<Message> {
-        self.conversation.clone()
+        let mut asked = Vec::with_capacity(self.conversation.len() + 1);
+        if let Some(text) = &self.system_text {
+            asked.push(Message {
+                role: Role::System,
+                parts: vec![Part::Text { text: text.clone() }],
+            });
+        }
+        asked.extend(self.conversation.clone());
+        asked
     }
 }
 

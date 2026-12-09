@@ -39,7 +39,7 @@ again on the next run.
 | `Policy` | Says allow, ask or deny for a tool call | the rules of `omatik.toml` |
 | `Ask` | Answers a question while a person is there | the terminal, or nobody in a headless run |
 | `Hooks` | Runs your scripts at the four fixed moments | your hooks file |
-| `Instructions` | Gives the text that goes in front of the prompt | `AGENTS.md` and skills |
+| `Instructions` | Gives the text that goes in front of the conversation on every turn; it is not part of the stored conversation | `AGENTS.md` and skills |
 | `Context` | May replace the conversation right before the model is asked | nothing yet |
 | `Store` | Saves every event, and reads a run back | the session files |
 | `EventSink` | Where events go, besides the store | your terminal, or a socket |
@@ -63,8 +63,11 @@ Any adapter except the provider, the tools and the store can be left out.
 2. The tools get ready: the list of tools this run has, and one `error`
    with `fatal: false` per tool source that would not start. The run goes
    on with the tools that came up.
-3. Before the model is asked, the conversation goes to the `Context`; what
-   comes back is what the model gets.
+3. Before the model is asked, the system text of the `Instructions`, when
+   there is one, is put in front of the stored conversation as one system
+   message; that conversation goes to the `Context`, and what comes back
+   is what the model gets. The system text is not part of the stored
+   conversation: it is asked of the instructions again on the next run.
 4. The model's turn: one `message.delta` per piece, then
    `message.completed`, then one `tool.call` per call the model made.
 5. No call in the turn: `usage`, and the run is over with status

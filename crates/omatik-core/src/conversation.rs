@@ -344,6 +344,7 @@ pub fn from_events(events: &[Event]) -> Result<Vec<Message>, ConversationError> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::event::{MessageCompleted, Prompt, RunStarted};
 
     /// A kind this build does not know: a future image part. Its object
     /// holds its keys out of alphabetical order, to show that the order it
@@ -483,6 +484,71 @@ mod tests {
         let written = serde_json::to_value(&message).unwrap();
         assert_eq!(written.get("role").and_then(Value::as_str), Some("user"));
         assert_eq!(serde_json::from_value::<Message>(written).unwrap(), message);
+    }
+
+    /// Events with a system prompt read back with no system message: the
+    /// system text is asked of the instructions again on every run, and it
+    /// is not part of the stored conversation.
+    #[test]
+    fn a_system_prompt_is_not_read_back_into_the_conversation() {
+        let run = "3f9c1b7d2e5a4c6f8a0b1c2d3e4f5a6b";
+        let at = 1_765_300_000_000;
+        let events = vec![
+            Event::new(
+                run,
+                1,
+                at,
+                Kind::RunStarted(RunStarted {
+                    cwd: "/home/me/app".to_owned(),
+                    model: "qwen3:8b".to_owned(),
+                    resumed: None,
+                }),
+            ),
+            Event::new(
+                run,
+                2,
+                at,
+                Kind::Prompt(Prompt {
+                    role: crate::event::Role::System,
+                    text: "You fix tests.".to_owned(),
+                }),
+            ),
+            Event::new(
+                run,
+                3,
+                at,
+                Kind::Prompt(Prompt {
+                    role: crate::event::Role::User,
+                    text: "Fix the failing test".to_owned(),
+                }),
+            ),
+            Event::new(
+                run,
+                4,
+                at,
+                Kind::MessageCompleted(MessageCompleted {
+                    text: "All five tests pass now.".to_owned(),
+                }),
+            ),
+        ];
+        let read_back = from_events(&events).expect("the events hold a conversation");
+        assert_eq!(
+            read_back,
+            vec![
+                Message {
+                    role: Role::User,
+                    parts: vec![Part::Text {
+                        text: "Fix the failing test".to_owned(),
+                    }],
+                },
+                Message {
+                    role: Role::Assistant,
+                    parts: vec![Part::Text {
+                        text: "All five tests pass now.".to_owned(),
+                    }],
+                },
+            ]
+        );
     }
 
     /// A part that is not one JSON object is an error.
