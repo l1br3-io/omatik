@@ -19,6 +19,7 @@ use std::time::Instant;
 use omatik_core::adapter::{CallRequest, Cancel, ToolOutcome, ToolSpec, Tools, ToolsReady};
 use serde_json::Value;
 
+mod edit_file;
 mod read_file;
 mod write_file;
 
@@ -105,6 +106,20 @@ pub enum ToolError {
         /// The path as the call gave it.
         path: String,
     },
+    /// `old_string` was not found exactly once and `replace_all` did
+    /// not ask for every match: the count is what the file holds.
+    #[error(
+        "{tool}: `old_string` was found {count} times in `{path}`; \
+         the edit changes one place, or every place with replace_all"
+    )]
+    Matches {
+        /// The tool that edits.
+        tool: &'static str,
+        /// The path as the call gave it.
+        path: String,
+        /// How many times the text was found.
+        count: usize,
+    },
     /// The run asked for a tool this crate does not have.
     #[error("no built-in tool is named `{name}`")]
     UnknownTool {
@@ -153,7 +168,7 @@ impl Builtin {
 
     /// The specs of the tools built so far.
     fn specs(&self) -> Vec<ToolSpec> {
-        vec![read_file::spec(), write_file::spec()]
+        vec![read_file::spec(), write_file::spec(), edit_file::spec()]
     }
 }
 
@@ -207,6 +222,7 @@ async fn run_one(
     cwd: &Path,
 ) -> Result<Answer, ToolError> {
     match name {
+        edit_file::NAME => edit_file::run(arguments, cwd).await,
         read_file::NAME => read_file::run(arguments, cwd).await,
         write_file::NAME => write_file::run(arguments, cwd).await,
         other => Err(ToolError::UnknownTool {
@@ -307,7 +323,7 @@ mod tests {
         let builtin = Builtin::new("/tmp");
         let ready = wait(builtin.ready());
         assert_eq!(ready.problems, Vec::<String>::new());
-        assert_eq!(ready.tools.len(), 2);
+        assert_eq!(ready.tools.len(), 3);
         let read = ready.tools.first().expect("the first tool");
         assert_eq!(read.name, "read_file");
         assert!(read.read_only, "read_file changes nothing it works on");
@@ -315,6 +331,9 @@ mod tests {
         let write = ready.tools.get(1).expect("the second tool");
         assert_eq!(write.name, "write_file");
         assert!(!write.read_only, "write_file changes the file it writes");
+        let edit = ready.tools.get(2).expect("the third tool");
+        assert_eq!(edit.name, "edit_file");
+        assert!(!edit.read_only, "edit_file changes the file it edits");
     }
 
     /// `read_file` is the only read-only tool; every other name reads
@@ -371,6 +390,31 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(dir.file("made.txt")).expect("the file exists"),
             "made"
+        );
+    }
+
+    /// An `edit_file` call runs through the dispatch: the text is
+    /// replaced.
+    #[test]
+    fn edit_file_runs_through_the_dispatch() {
+        let dir = TestDir::new();
+        dir.write("notes.txt", "one two\n");
+        let builtin = Builtin::new(dir.path());
+        let outcome = run_tool(
+            &builtin,
+            &a_call(
+                "edit_file",
+                serde_json::json!({
+                    "path": "notes.txt",
+                    "old_string": "two",
+                    "new_string": "three"
+                }),
+            ),
+        );
+        assert_eq!(outcome.error, None);
+        assert_eq!(
+            std::fs::read_to_string(dir.file("notes.txt")).expect("the file exists"),
+            "one three\n"
         );
     }
 }
