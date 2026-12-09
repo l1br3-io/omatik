@@ -228,6 +228,10 @@ struct LinePicker {
     carry: String,
     /// The number of the line the cap cut, if one was.
     cut_line: Option<u64>,
+    /// The read has ended inside a line: text came with no line ending
+    /// after it, and no ending has followed since. That line counts
+    /// even when nothing is shown or carried of it.
+    tail: bool,
 }
 
 impl LinePicker {
@@ -241,6 +245,7 @@ impl LinePicker {
             output: String::new(),
             carry: String::new(),
             cut_line: None,
+            tail: false,
         }
     }
 
@@ -251,9 +256,13 @@ impl LinePicker {
         while let Some((segment, remainder)) = rest.split_once('\n') {
             rest = remainder;
             self.complete_line(segment);
+            self.tail = false;
         }
-        if self.mode == Mode::Show {
-            self.carry_into_answer(rest);
+        if !rest.is_empty() {
+            self.tail = true;
+            if self.mode == Mode::Show {
+                self.carry_into_answer(rest);
+            }
         }
     }
 
@@ -279,12 +288,17 @@ impl LinePicker {
 
     /// The read ended: what is left in the carry is the file's last
     /// line, without a line ending. Like `str::lines`, its carriage
-    /// return is kept.
+    /// return is kept. The line counts whatever the mode is: a line
+    /// skipped or counted only is still a line of the file, and the
+    /// count of lines left would miss it.
     fn finish(&mut self) {
-        if self.mode == Mode::Show && !self.carry.is_empty() {
+        if self.tail {
+            self.tail = false;
             self.lines_done = self.lines_done.saturating_add(1);
-            let line = std::mem::take(&mut self.carry);
-            self.show_line(&line);
+            if self.mode == Mode::Show && !self.carry.is_empty() {
+                let line = std::mem::take(&mut self.carry);
+                self.show_line(&line);
+            }
         }
     }
 
@@ -383,8 +397,13 @@ impl LinePicker {
             // The offset named a line the file does not have: say what
             // the file has instead. No line was cut and none is left.
             answer.output.push_str(&format!(
-                "[no line {offset}: the file has {} lines]\n",
-                self.lines_done
+                "[no line {offset}: the file has {} {}]\n",
+                self.lines_done,
+                if self.lines_done == 1 {
+                    "line"
+                } else {
+                    "lines"
+                },
             ));
             return answer;
         }
@@ -817,6 +836,80 @@ mod tests {
                 .contains("[truncated: 2 more lines in the file; call again with offset 2]"),
             "the lines left are counted and the next offset is after the cut line: {}",
             answer.output.lines().next_back().unwrap_or_default()
+        );
+    }
+
+    /// A file with no newline at its end still shows its last line.
+    #[test]
+    fn a_last_line_without_a_newline_is_shown() {
+        let dir = TestDir::new();
+        dir.write("notes.txt", "alpha\nbeta");
+        let answer =
+            read(&dir, serde_json::json!({ "path": "notes.txt" })).expect("the file is read");
+        assert_eq!(answer.output, "1: alpha\n2: beta\n");
+    }
+
+    /// An `offset` past a last line without a newline counts that line:
+    /// the file has two lines, and the answer says so.
+    #[test]
+    fn an_offset_past_a_last_line_without_a_newline_counts_it() {
+        let dir = TestDir::new();
+        dir.write("notes.txt", "alpha\nbeta");
+        let answer = read(
+            &dir,
+            serde_json::json!({ "path": "notes.txt", "offset": 3 }),
+        )
+        .expect("the answer is not an error");
+        assert!(
+            answer.output.contains("no line 3"),
+            "the answer says there is no such line: {}",
+            answer.output
+        );
+        assert!(
+            answer.output.contains("the file has 2 lines"),
+            "the last line is counted: {}",
+            answer.output
+        );
+    }
+
+    /// The count of lines says `line` for one line, not `1 lines`.
+    #[test]
+    fn the_count_of_lines_says_line_for_one() {
+        let dir = TestDir::new();
+        dir.write("one.txt", "alpha");
+        let answer = read(&dir, serde_json::json!({ "path": "one.txt", "offset": 9 }))
+            .expect("the answer is not an error");
+        assert!(
+            answer.output.contains("the file has 1 line]"),
+            "one line is said as one line: {}",
+            answer.output
+        );
+        assert!(
+            !answer.output.contains("1 lines"),
+            "the count does not say '1 lines': {}",
+            answer.output
+        );
+    }
+
+    /// A last line without a newline is counted past the call's limit
+    /// too: the answer says the file has an unread line, or the model
+    /// would never ask for it.
+    #[test]
+    fn a_last_line_without_a_newline_is_counted_past_the_limit() {
+        let dir = TestDir::new();
+        dir.write("three.txt", "a\nb\nc");
+        let answer = read(
+            &dir,
+            serde_json::json!({ "path": "three.txt", "offset": 1, "limit": 2 }),
+        )
+        .expect("the file is read");
+        assert!(answer.truncated, "a line is left unread");
+        assert!(
+            answer
+                .output
+                .contains("[truncated: 1 more lines in the file; call again with offset 3]"),
+            "the unread last line is counted: {}",
+            answer.output
         );
     }
 
