@@ -53,4 +53,4 @@ An `OMATIK_` name that is set always wins over its `OPENAI_` name.
 | `Decode` | The endpoint failed inside its stream of 200, or answered 200 with something that is not an event stream, or one turn went over 16 MiB of JSON | Retry the prompt; if it repeats, the endpoint may not speak streaming chat completions as expected |
 | `Timeout` | A time limit was hit, and the message says which: 30 seconds to connect, 120 seconds without any byte, or a request that could not be sent — a write that made no progress for as long as the read limit. That last one is a limit on standing still, not on the whole body: a large conversation on a slow link is not cut | Check that the server is up and answering; a slow model may need a longer limit in a later version |
 | `Io` | The connection broke | Retry; if it repeats, check the network between omatik and the endpoint |
-| `Cancelled` | The run was cancelled | Nothing to do |
+| `Cancelled` | The run was cancelled. The cancel is answered at once wherever the turn waits, and no further attempt is made. A thread that sits in one read may stay until the read's own limit ends it | Nothing to do |
