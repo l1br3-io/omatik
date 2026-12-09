@@ -74,3 +74,24 @@ check:
     quietly just test
     quietly just size-check
     quietly just docs-check
+
+# The two static Linux binaries, built with cargo-zigbuild and zig.
+# Fails when a build fails or a binary is missing or not statically
+# linked. That the binaries run is not shown here (open question 13).
+build-linux:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    for target in x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
+        cargo zigbuild -q --release --locked -p omatik --target "$target"
+    done
+    for target in x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
+        bin="target/$target/release/omatik"
+        if [ ! -e "$bin" ]; then
+            echo "build-linux: no binary at $bin"
+            exit 1
+        fi
+        if ! file "$bin" | grep -q 'statically linked'; then
+            echo "build-linux: $bin is not statically linked: $(file "$bin")"
+            exit 1
+        fi
+    done
