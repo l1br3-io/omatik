@@ -99,28 +99,31 @@ impl SessionStore {
             if RunId::from_text(run).is_none() {
                 continue;
             }
-            runs.push(self.summary_of(run)?);
+            if let Some(summary) = self.summary_of(run)? {
+                runs.push(summary);
+            }
         }
         runs.sort_by_key(|run| run.started_at);
         Ok(runs)
     }
 
     /// One run, as its file's first and last complete lines show it.
+    /// None when the file holds no complete line: a zero-byte file, or
+    /// one whose only bytes are a half line, is not a run — a reader
+    /// drops an incomplete last line and says nothing, and an empty file
+    /// reads as no events, so the listing skips it.
     ///
     /// # Errors
-    /// When the file cannot be read, or holds no `run.started`.
-    fn summary_of(&self, run: &str) -> Result<RunSummary, StoreError> {
+    /// When the file cannot be read, or its first complete line is not a
+    /// `run.started`.
+    fn summary_of(&self, run: &str) -> Result<Option<RunSummary>, StoreError> {
         let path = session_path(&self.root, run)?;
         let mut file = File::open(&path).map_err(|source| StoreError::Io {
             path: path.clone(),
             source,
         })?;
         let Some(first) = first_complete_line(&mut file, &path, run)? else {
-            return Err(StoreError::BadLine {
-                run: run.to_owned(),
-                line: 1,
-                reason: "the session holds no complete line".to_owned(),
-            });
+            return Ok(None);
         };
         let last =
             last_complete_line(&mut file, &path, run)?.ok_or_else(|| StoreError::BadLine {
@@ -149,13 +152,13 @@ impl SessionStore {
             // known for the run.
             Err(_) => SummaryStatus::Incomplete,
         };
-        Ok(RunSummary {
+        Ok(Some(RunSummary {
             id: run.to_owned(),
             started_at: first_event.at(),
             cwd: started.cwd.clone(),
             model: started.model.clone(),
             status,
-        })
+        }))
     }
 }
 
@@ -859,6 +862,41 @@ mod tests {
         file.write_all(b"\n").unwrap();
         let error = store.list().unwrap_err();
         assert!(matches!(error, StoreError::LineTooLong { line: 1, .. }));
+    }
+
+    #[test]
+    fn a_file_with_no_complete_line_is_not_a_run_and_the_listing_skips_it() {
+        let dir = TestDir::new();
+        let store = SessionStore::open(dir.path()).unwrap();
+        let run_earlier = "1".repeat(32);
+        let run_later = "2".repeat(32);
+        store
+            .append(&started(&run_earlier, 100, "/home/me/app"))
+            .unwrap();
+        store
+            .append(&started(&run_later, 200, "/home/me/app"))
+            .unwrap();
+        // A zero-byte file, and one holding half a line: neither is a run.
+        fs::write(session_file(&dir, &"7".repeat(32)), "").unwrap();
+        fs::write(session_file(&dir, &"8".repeat(32)), "{\"v\":1,\"run\"").unwrap();
+        let runs = store.list().unwrap();
+        assert_eq!(runs.len(), 2);
+        assert!(
+            runs.iter()
+                .all(|run| run.id == run_earlier || run.id == run_later)
+        );
+        let latest = store.latest("/home/me/app").unwrap().unwrap();
+        assert_eq!(latest.id, run_later);
+    }
+
+    #[test]
+    fn with_no_good_run_the_listing_is_empty_and_latest_is_none() {
+        let dir = TestDir::new();
+        let store = SessionStore::open(dir.path()).unwrap();
+        fs::write(session_file(&dir, &"9".repeat(32)), "").unwrap();
+        fs::write(session_file(&dir, &"a".repeat(32)), "{\"v\":1").unwrap();
+        assert_eq!(store.list().unwrap(), Vec::new());
+        assert!(store.latest("/home/me/app").unwrap().is_none());
     }
 
     #[test]
