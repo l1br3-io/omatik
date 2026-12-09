@@ -709,6 +709,59 @@ mod tests {
         );
     }
 
+    /// This process's resident memory, in KiB, as `ps` reports it. The
+    /// option works on macOS and on Linux.
+    fn resident_kib() -> u64 {
+        let pid = std::process::id().to_string();
+        let listed = std::process::Command::new("/bin/ps")
+            .arg("-o")
+            .arg("rss=")
+            .arg("-p")
+            .arg(&pid)
+            .output()
+            .expect("ps reports this process's memory");
+        let text = String::from_utf8_lossy(&listed.stdout);
+        text.trim()
+            .parse::<u64>()
+            .expect("ps reports a number of KiB")
+    }
+
+    /// Reading a huge file holds no more than the answer needs, as this
+    /// process's own memory tells: the file is read in pieces, so the
+    /// resident memory does not grow by the file's size while it is
+    /// read, only by about an answer and a piece. This is the bound the
+    /// counting reader cannot see: a whole-file read also asks for
+    /// small buffers, it just keeps every one of them.
+    #[test]
+    fn reading_a_huge_file_holds_no_more_than_the_process_needs() {
+        let dir = TestDir::new();
+        // 128 MiB: a whole-file hold would sit in this process's
+        // memory as plainly as the file's own size.
+        let chunk = format!("{}\n", "x".repeat(1023));
+        {
+            use std::io::Write as _;
+            let mut out = std::io::BufWriter::new(
+                std::fs::File::create(dir.file("huge.txt")).expect("the file is created"),
+            );
+            for _ in 0..(128 * 1024) {
+                out.write_all(chunk.as_bytes())
+                    .expect("the file is written");
+            }
+            out.flush().expect("the file is written");
+        }
+        let before = resident_kib();
+        let answer =
+            read(&dir, serde_json::json!({ "path": "huge.txt" })).expect("the huge file is read");
+        let after = resident_kib();
+        assert!(answer.truncated, "the caps cut a 128 MiB file");
+        let grew = after.saturating_sub(before);
+        assert!(
+            grew <= 16 * 1024,
+            "reading a 128 MiB file grew this process's memory by {grew} KiB; \
+             holding the file whole would be about the file's own size"
+        );
+    }
+
     /// One line alone that is over the byte cap is cut, and the answer
     /// says so: which line was cut, that the rest of the line is not
     /// shown, and `truncated` is true. The notice names no offset: the
