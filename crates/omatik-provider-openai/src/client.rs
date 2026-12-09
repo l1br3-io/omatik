@@ -58,6 +58,37 @@ const MAX_ATTEMPTS: usize = 3;
 /// The most bytes of an error body the status message is taken from.
 const ERROR_BODY_LIMIT_BYTES: usize = 64 * 1024;
 
+/// How often the turn looks at the cancel flag while a blocking call
+/// holds it. Well under the second a cancel must be answered in.
+const CANCEL_WATCH: Duration = Duration::from_millis(50);
+
+/// Waits until the cancel flag is set.
+async fn cancelled_watch(cancel: &Cancel) {
+    loop {
+        if cancel.is_cancelled() {
+            return;
+        }
+        tokio::time::sleep(CANCEL_WATCH).await;
+    }
+}
+
+/// The blocking task's outcome, or `Cancelled` when the flag came first.
+///
+/// When the cancel wins, the task is left running, detached: it sits in
+/// one blocking call (sending the request, or one read), so at most one
+/// task of a turn is parked, and its own limits end it later. The reader
+/// it holds closes the connection when it ends; its attempts loop stops
+/// at the cancel check between attempts, so no further attempt is made.
+async fn until_cancelled<T>(
+    task: tokio::task::JoinHandle<T>,
+    cancel: &Cancel,
+) -> Result<Result<T, tokio::task::JoinError>, ProviderError> {
+    tokio::select! {
+        joined = task => Ok(joined),
+        _ = cancelled_watch(cancel) => Err(ProviderError::Cancelled),
+    }
+}
+
 /// Talks to one OpenAI-compatible endpoint.
 #[derive(Clone)]
 pub struct OpenAiProvider {
@@ -142,8 +173,15 @@ impl Provider for OpenAiProvider {
                     read_limit,
                 };
                 attempts(&context, &body, &sleeper, &attempt_cancel)
-            })
-            .await;
+            });
+            // Wherever the turn waits, a cancel is answered at once: the
+            // sending of the request and the connecting sit in this one
+            // blocking task, and the reads sit in the same kind of wait
+            // below. The parked task lives on until its own limits end it.
+            let joined = match until_cancelled(joined, &cancel).await {
+                Ok(joined) => joined,
+                Err(cancelled) => return Err(AdapterError::new(cancelled.to_string())),
+            };
             match joined {
                 Ok(Ok(reader)) => {
                     Ok(Box::new(HttpTurn::new(reader, cancel, read_limit)) as Box<dyn Turn>)
@@ -370,8 +408,17 @@ impl HttpTurn {
             let mut buffer = [0_u8; READ_BUFFER_BYTES];
             let read = reader.read(&mut buffer);
             (reader, read, buffer)
-        })
-        .await;
+        });
+        // A cancel ends this wait at once too. The read's task is left
+        // parked in its read, at most one per turn, until the read limit
+        // ends it; the reader it holds closes the connection then.
+        let joined = match until_cancelled(joined, &self.cancel).await {
+            Ok(joined) => joined,
+            Err(cancelled) => {
+                self.done = true;
+                return Err(cancelled);
+            }
+        };
         let (reader, read, buffer) = match joined {
             Ok(result) => result,
             Err(join_error) => {
@@ -1091,5 +1138,170 @@ mod tests {
             Ok(_) => panic!("the turn did not end cancelled"),
             Err(error) => error,
         }
+    }
+
+    /// A provider with long limits, so a test's bound is never a limit of
+    /// the provider's own.
+    fn a_slow_provider(base_url: String) -> OpenAiProvider {
+        OpenAiProvider::with_time_limits(
+            Settings {
+                base_url,
+                model: "test-model".to_owned(),
+                api_key: None,
+            },
+            Duration::from_secs(5),
+            Duration::from_secs(8),
+        )
+    }
+
+    /// Runs one async body on a runtime of the test's own, and ends the
+    /// runtime without waiting for a parked blocking thread. tokio waits
+    /// for blocking tasks when the runtime is dropped
+    /// (src/runtime/runtime.rs of tokio 1.54.1, `fn drop` calls the
+    /// blocking pool's shutdown, which joins every thread), so the end
+    /// goes through `shutdown_timeout`, which bounds the wait instead.
+    /// The body must not panic: a panic skips the shutdown and the drop
+    /// would wait on the parked thread.
+    fn on_own_runtime<F: std::future::Future>(body: F) -> F::Output {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("the runtime builds");
+        let output = runtime.block_on(body);
+        runtime.shutdown_timeout(Duration::from_millis(100));
+        output
+    }
+
+    /// The cancel 300 ms into the test, with the answer bounded at 3 s:
+    /// how the cancel tests below wait.
+    const CANCEL_AFTER: Duration = Duration::from_millis(300);
+    const CANCEL_BOUND: Duration = Duration::from_secs(3);
+
+    /// A cancel 300 ms into a read the server holds is answered at once.
+    /// The first piece is read at once; the second read is the one the
+    /// server holds, and the cancel lands inside it.
+    #[test]
+    fn a_cancel_during_a_held_read_is_answered_at_once() {
+        let server = FakeModelServer::start(Duration::from_secs(30)).expect("the server starts");
+        server.script(ScriptedResponse {
+            before: Duration::ZERO,
+            abort: false,
+            status: 200,
+            headers: vec![("content-type".to_owned(), "text/event-stream".to_owned())],
+            body: vec![
+                Piece {
+                    delay: Duration::ZERO,
+                    bytes: a_text_chunk("first"),
+                },
+                Piece {
+                    delay: Duration::from_secs(30),
+                    bytes: b"data: [DONE]\n\n".to_vec(),
+                },
+            ],
+        });
+        let provider = a_slow_provider(format!("http://{}", server.address()));
+        let (first, second, answered) = on_own_runtime(async move {
+            let cancel = Cancel::new();
+            let attempt_cancel = cancel.clone();
+            let reading = tokio::spawn(async move {
+                let mut turn = provider
+                    .turn(&[a_user_message()], &[], attempt_cancel)
+                    .await
+                    .expect("the turn starts");
+                let first = turn.next().await;
+                let second = turn.next().await;
+                (first, second)
+            });
+            tokio::time::sleep(CANCEL_AFTER).await;
+            cancel.cancel();
+            match tokio::time::timeout(CANCEL_BOUND, reading).await {
+                Ok(joined) => {
+                    let (first, second) = joined.expect("the reading task holds");
+                    (first, second, true)
+                }
+                Err(_) => (None, None, false),
+            }
+        });
+        assert!(answered, "the cancel ends the wait inside the bound");
+        assert_eq!(
+            first.expect("the first piece holds").expect("the first piece is text"),
+            TurnItem::Text {
+                text: "first".to_owned()
+            },
+            "the piece before the cancel came through"
+        );
+        let AdapterError { message } = second
+            .expect("the turn answers the cancel")
+            .expect_err("the turn was cancelled");
+        assert_eq!(message, "", "nothing is said: the run was cancelled");
+    }
+
+    /// A cancel while the server holds its whole answer (it accepts and
+    /// sends nothing) is answered at once, and no second request is made.
+    #[test]
+    fn a_cancel_during_a_held_whole_answer_is_answered_at_once() {
+        let server = FakeModelServer::start(Duration::from_secs(30)).expect("the server starts");
+        server.script(ScriptedResponse {
+            before: Duration::from_secs(30),
+            abort: false,
+            status: 200,
+            headers: vec![("content-type".to_owned(), "text/event-stream".to_owned())],
+            body: vec![Piece {
+                delay: Duration::ZERO,
+                bytes: a_text_chunk("never"),
+            }],
+        });
+        let provider = a_slow_provider(format!("http://{}", server.address()));
+        let (outcome, answered) = on_own_runtime(async move {
+            let cancel = Cancel::new();
+            let attempt = tokio::spawn(provider.turn(&[a_user_message()], &[], cancel.clone()));
+            tokio::time::sleep(CANCEL_AFTER).await;
+            cancel.cancel();
+            match tokio::time::timeout(CANCEL_BOUND, attempt).await {
+                Ok(joined) => (joined.expect("the turn's task holds"), true),
+                Err(_) => (Err(AdapterError::new("the cancel never answered")), false),
+            }
+        });
+        assert!(answered, "the cancel ends the wait inside the bound");
+        let AdapterError { message } = match outcome {
+            Ok(_) => panic!("the turn did not end cancelled"),
+            Err(error) => error,
+        };
+        assert_eq!(message, "", "nothing is said: the run was cancelled");
+        assert_eq!(server.requests().len(), 1, "no further attempt");
+    }
+
+    /// A cancel while the request is being sent to a listener that never
+    /// reads it is answered at once. The conversation is large enough that
+    /// the send cannot finish inside the kernel's buffers.
+    #[test]
+    fn a_cancel_during_a_request_that_is_never_read_is_answered_at_once() {
+        // The listener stays alive the whole test, so the client's
+        // connection holds; nothing is ever accepted or read.
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("it binds");
+        let address = listener.local_addr().expect("the address is known");
+        let provider = a_slow_provider(format!("http://{address}"));
+        let body = "x".repeat(4 * 1024 * 1024);
+        let (outcome, answered) = on_own_runtime(async move {
+            let conversation = vec![Message {
+                role: omatik_core::conversation::Role::User,
+                parts: vec![omatik_core::conversation::Part::Text { text: body }],
+            }];
+            let cancel = Cancel::new();
+            let attempt = tokio::spawn(provider.turn(&conversation, &[], cancel.clone()));
+            tokio::time::sleep(CANCEL_AFTER).await;
+            cancel.cancel();
+            match tokio::time::timeout(CANCEL_BOUND, attempt).await {
+                Ok(joined) => (joined.expect("the turn's task holds"), true),
+                Err(_) => (Err(AdapterError::new("the cancel never answered")), false),
+            }
+        });
+        assert!(answered, "the cancel ends the wait inside the bound");
+        let AdapterError { message } = match outcome {
+            Ok(_) => panic!("the turn did not end cancelled"),
+            Err(error) => error,
+        };
+        assert_eq!(message, "", "nothing is said: the run was cancelled");
+        drop(listener);
     }
 }

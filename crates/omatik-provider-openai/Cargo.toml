@@ -22,7 +22,7 @@ features = ["rustls", "json"]
 [dependencies.tokio]
 version = "1"
 default-features = false
-features = ["rt"]
+features = ["rt", "time"]
 
 [dev-dependencies]
 # The crate itself, with the `testing` feature on, so the tests of the
