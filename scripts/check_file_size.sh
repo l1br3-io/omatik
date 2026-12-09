@@ -30,12 +30,18 @@ check_rows() {
     ' "$1"
 }
 
-# $1 root whose crates/ is scanned, $2 allowlist file.
+# $1 root whose crates/ is scanned, $2 allowlist file. A tree that
+# cannot be scanned fails the gate with find's message.
 run_gate() {
-    local root="$1" allowlist="$2" file lines pin rel bad=0
+    local root="$1" allowlist="$2" file lines pin rel bad=0 listing
     if [ -f "$allowlist" ] && ! check_rows "$allowlist"; then
         return 1
     fi
+    listing=$(mktemp) || return 1
+    find "$root/crates" -type f -name '*.rs' -print0 > "$listing" || {
+        rm -f "$listing"
+        return 1
+    }
     while IFS= read -r -d '' file; do
         lines=$(wc -l < "$file" | tr -d '[:space:]')
         [ "$lines" -gt "$CAP" ] || continue
@@ -48,7 +54,8 @@ run_gate() {
             echo "$rel is $lines lines, past its pin of $pin"
             bad=1
         fi
-    done < <(find "$root/crates" -type f -name '*.rs' -print0 2>/dev/null)
+    done < "$listing"
+    rm -f "$listing"
     return "$bad"
 }
 
@@ -111,6 +118,26 @@ selftest() {
     if [ "$st" -eq 0 ] || ! printf '%s' "$out" | grep -q 'crates/fake/src/over.rs 99999999999999999999999'; then
         echo "selftest case 6 failed: an over-long pin should fail the gate naming it (exit $st): $out"
         ok=1
+    fi
+
+    # A folder that cannot be read fails the gate with find's message;
+    # when the user can read the folder anyway, the case says so and
+    # skips.
+    : > "$allow"
+    rm "$tmp/crates/fake/src/over.rs"
+    mkdir -p "$tmp/crates/fake/hidden"
+    seq 1 3001 > "$tmp/crates/fake/hidden/over.rs"
+    chmod 000 "$tmp/crates/fake/hidden"
+    if [ -r "$tmp/crates/fake/hidden" ]; then
+        chmod 755 "$tmp/crates/fake/hidden"
+        echo "selftest case 7 skipped: the user can read the folder anyway"
+    else
+        out=$(run_gate "$tmp" "$allow" 2>&1) && st=0 || st=$?
+        chmod 755 "$tmp/crates/fake/hidden"
+        if [ "$st" -eq 0 ] || ! printf '%s' "$out" | grep -q 'Permission denied'; then
+            echo "selftest case 7 failed: an unreadable folder should fail the gate (exit $st): $out"
+            ok=1
+        fi
     fi
 
     return "$ok"
