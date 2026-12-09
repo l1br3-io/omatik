@@ -1053,9 +1053,8 @@ fn a_common_field_of_the_wrong_type_is_a_reading_error() {
     let run = run_id();
     let cases = [
         (
-            format!(
-                "{{\"v\":1,\"run\":5,\"seq\":2,\"at\":5,\"kind\":\"prompt\",\"role\":\"user\",\"text\":\"hi\"}}"
-            ),
+            "{\"v\":1,\"run\":5,\"seq\":2,\"at\":5,\"kind\":\"prompt\",\"role\":\"user\",\"text\":\"hi\"}"
+                .to_owned(),
             "`run`",
         ),
         (
@@ -1084,9 +1083,8 @@ fn a_negative_common_field_is_a_reading_error() {
     let run = run_id();
     let cases = [
         (
-            format!(
-                "{{\"v\":1,\"run\":-1,\"seq\":2,\"at\":5,\"kind\":\"prompt\",\"role\":\"user\",\"text\":\"hi\"}}"
-            ),
+            "{\"v\":1,\"run\":-1,\"seq\":2,\"at\":5,\"kind\":\"prompt\",\"role\":\"user\",\"text\":\"hi\"}"
+                .to_owned(),
             "`run`",
         ),
         (
@@ -1115,9 +1113,8 @@ fn a_fractional_common_field_is_a_reading_error() {
     let run = run_id();
     let cases = [
         (
-            format!(
-                "{{\"v\":1,\"run\":1.5,\"seq\":2,\"at\":5,\"kind\":\"prompt\",\"role\":\"user\",\"text\":\"hi\"}}"
-            ),
+            "{\"v\":1,\"run\":1.5,\"seq\":2,\"at\":5,\"kind\":\"prompt\",\"role\":\"user\",\"text\":\"hi\"}"
+                .to_owned(),
             "`run`",
         ),
         (
