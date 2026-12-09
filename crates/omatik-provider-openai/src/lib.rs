@@ -2,6 +2,7 @@
 //! it sends into the core's pieces: streamed text and tool calls.
 #![warn(missing_docs)]
 
+pub mod decode;
 pub mod settings;
 pub mod sse;
 pub mod wire;
