@@ -127,18 +127,21 @@ impl Provider for OpenAiProvider {
         let conversation = conversation.to_vec();
         let tools = tools.to_vec();
         Box::pin(async move {
+            if cancel.is_cancelled() {
+                return Err(AdapterError::new(ProviderError::Cancelled.to_string()));
+            }
             let body = wire::request(&model, &conversation, &tools);
             let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
+            let attempt_cancel = cancel.clone();
             let joined = tokio::task::spawn_blocking(move || {
-                attempts(
-                    &agent,
-                    &url,
-                    &api_key,
-                    &body,
+                let context = AttemptContext {
+                    agent: &agent,
+                    url: &url,
+                    api_key: &api_key,
                     connect_limit,
                     read_limit,
-                    &sleeper,
-                )
+                };
+                attempts(&context, &body, &sleeper, &attempt_cancel)
             })
             .await;
             match joined {
@@ -154,6 +157,15 @@ impl Provider for OpenAiProvider {
     }
 }
 
+/// What one turn needs to talk to the endpoint.
+struct AttemptContext<'a> {
+    agent: &'a ureq::Agent,
+    url: &'a str,
+    api_key: &'a Option<String>,
+    connect_limit: Duration,
+    read_limit: Duration,
+}
+
 /// At most three attempts, and only before the first byte of a turn
 /// arrived: a 429, a 5xx, or a failure to connect may be retried; anything
 /// else is final.
@@ -162,17 +174,18 @@ impl Provider for OpenAiProvider {
 /// The last attempt's outcome: a reader on success, or the error that
 /// ended the turn.
 fn attempts(
-    agent: &ureq::Agent,
-    url: &str,
-    api_key: &Option<String>,
+    context: &AttemptContext<'_>,
     body: &str,
-    connect_limit: Duration,
-    read_limit: Duration,
     sleeper: &Sleeper,
+    cancel: &Cancel,
 ) -> Result<ureq::BodyReader<'static>, ProviderError> {
     let mut outcome = None;
     for attempt_number in 1..=MAX_ATTEMPTS {
-        match one_attempt(agent, url, api_key, body, connect_limit, read_limit) {
+        if attempt_number > 1 && cancel.is_cancelled() {
+            // The run was cancelled while the last wait went by: no retry.
+            return Err(ProviderError::Cancelled);
+        }
+        match one_attempt(context, body) {
             Attempt::Done(result) => return result,
             Attempt::Retry(status, message) => {
                 outcome = Some(ProviderError::Status {
@@ -183,7 +196,7 @@ fn attempts(
             }
             Attempt::Connect => {
                 outcome = Some(ProviderError::Connect {
-                    address: url.to_owned(),
+                    address: context.url.to_owned(),
                 });
             }
         }
@@ -206,23 +219,24 @@ enum Attempt {
 
 /// One attempt: the request sent, the answer judged by its status. The
 /// reader is `Send`, so it can cross into the turn.
-fn one_attempt(
-    agent: &ureq::Agent,
-    url: &str,
-    api_key: &Option<String>,
-    body: &str,
-    connect_limit: Duration,
-    read_limit: Duration,
-) -> Attempt {
-    let mut request = agent.post(url).header("content-type", "application/json");
-    if let Some(key) = api_key {
+fn one_attempt(context: &AttemptContext<'_>, body: &str) -> Attempt {
+    let mut request = context
+        .agent
+        .post(context.url)
+        .header("content-type", "application/json");
+    if let Some(key) = context.api_key {
         request = request.header("authorization", format!("Bearer {key}"));
     }
     let response = match request.send(body) {
         Ok(response) => response,
         // The request text carries no header, so no key can leak here.
         Err(error) => {
-            return match map_send_error(error, url, connect_limit, read_limit) {
+            return match map_send_error(
+                error,
+                context.url,
+                context.connect_limit,
+                context.read_limit,
+            ) {
                 ProviderError::Connect { .. } => Attempt::Connect,
                 final_error => Attempt::Done(Err(final_error)),
             };
@@ -376,6 +390,11 @@ impl HttpTurn {
             // `Error::Timeout`.
             Err(error) => {
                 self.done = true;
+                // The cancel wins over whatever the read says: the run was
+                // cancelled.
+                if self.cancel.is_cancelled() {
+                    return Err(ProviderError::Cancelled);
+                }
                 return match ureq::Error::from(error) {
                     ureq::Error::Timeout(_) => Err(ProviderError::Timeout(format!(
                         "no byte came inside the read limit of {:?}",
@@ -928,5 +947,84 @@ mod tests {
             *recorded.lock().expect("the waits lock holds"),
             vec![Duration::from_secs(1), Duration::from_secs(2)]
         );
+    }
+
+    /// The server holds its answer; the cancel flag ends the wait.
+    #[tokio::test]
+    async fn a_cancel_while_the_server_holds_its_answer_gives_cancelled() {
+        let server = FakeModelServer::start(Duration::from_secs(30)).expect("the server starts");
+        // The headers come at once; the body is held past the read limit.
+        server.script(ScriptedResponse {
+            before: Duration::ZERO,
+            abort: false,
+            status: 200,
+            headers: vec![("content-type".to_owned(), "text/event-stream".to_owned())],
+            body: vec![
+                Piece {
+                    delay: Duration::from_millis(600),
+                    bytes: a_text_chunk("late"),
+                },
+                Piece {
+                    delay: Duration::from_millis(300),
+                    bytes: a_text_chunk("later"),
+                },
+            ],
+        });
+        let provider = a_quick_provider(&server);
+        let cancel = Cancel::new();
+
+        let mut turn = provider
+            .turn(&[a_user_message()], &[], cancel.clone())
+            .await
+            .expect("the turn starts");
+        cancel.cancel();
+        let started = std::time::Instant::now();
+        let piece = turn.next().await.expect("the turn answers the cancel");
+        let AdapterError { message } = piece.expect_err("the turn was cancelled");
+        let waited = started.elapsed();
+        assert!(
+            waited < Duration::from_secs(2),
+            "the cancel ends the wait, waited {waited:?}"
+        );
+        assert_eq!(message, "", "nothing is said: the run was cancelled");
+        assert!(
+            turn.next().await.is_none(),
+            "the call after it returns none"
+        );
+
+        // The connection is closed: the server, writing its held answer
+        // later, sees its client go.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while server.clients_gone() == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(server.clients_gone(), 1, "the server saw its client go");
+    }
+
+    /// A turn cancelled before it starts makes no request, and no retry.
+    #[tokio::test]
+    async fn a_cancelled_turn_sends_no_retry() {
+        let server = FakeModelServer::start(Duration::from_secs(30)).expect("the server starts");
+        server.script(a_refusal(500));
+        server.script(a_success());
+        let (provider, recorded) = a_provider_that_records_waits(&server);
+        let cancel = Cancel::new();
+        cancel.cancel();
+
+        let AdapterError { message } = a_cancelled_turn(&provider, cancel).await;
+        assert_eq!(message, "", "nothing is said: the run was cancelled");
+        assert_eq!(server.requests().len(), 0, "no request at all");
+        assert!(
+            recorded.lock().expect("the waits lock holds").is_empty(),
+            "no wait, no retry"
+        );
+    }
+
+    /// Starts a turn that must end cancelled, and gives the empty error.
+    async fn a_cancelled_turn(provider: &OpenAiProvider, cancel: Cancel) -> AdapterError {
+        match provider.turn(&[a_user_message()], &[], cancel).await {
+            Ok(_) => panic!("the turn did not end cancelled"),
+            Err(error) => error,
+        }
     }
 }
