@@ -1,2 +1,10 @@
 //! Reads `omatik.toml` and answers one question for every tool call:
 //! allow, ask or deny. Fills the core's `Policy` slot.
+//!
+//! Nothing here reads a file: `cli` hands the text of `omatik.toml`
+//! over, and the answer goes to the core, which acts on it. This crate
+//! enforces nothing; the rule of the module is that a call nobody wrote
+//! a rule for is never silently allowed.
+#![warn(missing_docs)]
+
+pub mod pattern;

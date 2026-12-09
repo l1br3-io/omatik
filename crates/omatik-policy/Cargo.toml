@@ -4,3 +4,9 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+
+[dependencies]
+omatik-core = { path = "../omatik-core" }
+serde = { workspace = true }
+thiserror = { workspace = true }
+toml = "1.2.3"
