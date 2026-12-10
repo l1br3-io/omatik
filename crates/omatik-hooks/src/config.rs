@@ -25,6 +25,10 @@ pub enum HooksError {
     /// The text is not valid TOML.
     #[error("omatik.toml is not valid TOML: {0}")]
     Toml(#[from] toml::de::Error),
+    /// The `hooks` key is not a list of tables, as `[[hooks]]` writes
+    /// it.
+    #[error("`hooks` must be a list of tables, as `[[hooks]]` writes it")]
+    BadHooks,
     /// Hook `index`: the hook has no `event`, so no moment can ever ask
     /// for it.
     #[error("hook {index}: the hook has no `event`")]
@@ -97,9 +101,11 @@ pub struct HookList {
 /// the top is another part's and is left alone.
 #[derive(Debug, Default, Deserialize)]
 struct Document {
-    /// The `[[hooks]]` tables, in the order of the file.
+    /// The `hooks` key as the file wrote it, or none: its shape is
+    /// checked before any table is read, so a key of the wrong shape
+    /// says so by its name.
     #[serde(default)]
-    hooks: Vec<toml::Table>,
+    hooks: Option<toml::Value>,
 }
 
 /// The keys a hook may carry.
@@ -152,9 +158,18 @@ impl HookList {
     /// is over 3,600.
     pub fn parse(text: &str) -> Result<Self, HooksError> {
         let document: Document = toml::from_str(text)?;
-        let mut hooks = Vec::with_capacity(document.hooks.len());
-        for (position, table) in document.hooks.into_iter().enumerate() {
-            hooks.push(hook_from_table(table, hook_number(position))?);
+        let tables = match document.hooks {
+            // No `[[hooks]]` table: there are no hooks.
+            None => Vec::new(),
+            Some(toml::Value::Array(tables)) => tables,
+            // A key of the wrong shape says so by its name; the file
+            // itself is valid TOML.
+            Some(_) => return Err(HooksError::BadHooks),
+        };
+        let mut hooks = Vec::with_capacity(tables.len());
+        for (position, table) in tables.into_iter().enumerate() {
+            let table = table.as_table().ok_or(HooksError::BadHooks)?;
+            hooks.push(hook_from_table(table.clone(), hook_number(position))?);
         }
         Ok(Self { hooks })
     }
@@ -401,5 +416,20 @@ command = \"echo hi\"
         let at = "[[hooks]]\nevent = \"before_tool\"\ncommand = \"echo x\"\ntimeout_s = 3600\n";
         let list = HookList::parse(at).expect("3,600 seconds is the limit itself");
         assert_eq!(list.hooks().first().expect("the one hook").timeout_s, 3_600);
+    }
+
+    /// A `hooks` key that is not a list of tables says so by its name,
+    /// instead of the file being called not valid TOML.
+    #[test]
+    fn a_hooks_key_of_the_wrong_shape_says_what_is_wrong() {
+        let error = HookList::parse("hooks = 3\n").expect_err("a number is not a list of tables");
+        assert!(
+            error.to_string().contains("list of tables"),
+            "the error says what is wrong: {error}"
+        );
+        assert!(
+            !error.to_string().contains("not valid TOML"),
+            "the file is valid TOML: {error}"
+        );
     }
 }
