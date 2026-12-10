@@ -873,6 +873,14 @@ mod tests {
             timeout_s: 1,
         };
         let ran = block_on(run_one(&hook, dir.path(), &[], b"{}", &Cancel::new()));
+        // The pid is read and the guard is made before the first
+        // assert: whatever fails, the sleep ends with the test.
+        let pid_line = std::fs::read_to_string(dir.file("asleep.pid")).expect("the pid is written");
+        let pid: i32 = pid_line
+            .trim()
+            .parse()
+            .expect("the background sleep's process id is in the output");
+        let _ends_the_sleep = EndByPid(pid);
         // The bound pins the kill itself: with the group killed at the
         // limit the hook ends just past its one second, and without
         // the kill the bounded wait for a shell that never ends burns
@@ -888,11 +896,6 @@ mod tests {
             reason.contains("timed out after 1 second and was killed"),
             "the reason names the limit: {reason}"
         );
-        let pid_line = std::fs::read_to_string(dir.file("asleep.pid")).expect("the pid is written");
-        let pid: i32 = pid_line
-            .trim()
-            .parse()
-            .expect("the background sleep's process id is in the output");
         // The sleep is gone: kill with signal 0 asks whether it is
         // there, and the answer is no once it is reaped.
         let mut gone = false;
@@ -1188,8 +1191,7 @@ mod tests {
         };
         let ran = block_on(run_one(&hook, dir.path(), &[], b"{}", &Cancel::new()));
         assert!(!ran.blocked, "exit 0 goes on");
-        let said =
-            std::fs::read_to_string(dir.file("outcheck.txt")).expect("the hook reported");
+        let said = std::fs::read_to_string(dir.file("outcheck.txt")).expect("the hook reported");
         assert_eq!(
             said, "NOT_A_PIPE\n",
             "the standard output is not a pipe: {said:?}"
@@ -1212,6 +1214,11 @@ mod tests {
             timeout_s: 1,
         };
         let ran = block_on(run_one(&hook, dir.path(), &[], b"{}", &Cancel::new()));
+        // The pid is read and the guard is made before the first
+        // assert: whatever fails, the sleep ends with the test.
+        let pid_line = std::fs::read_to_string(dir.file("asleep.pid")).expect("the pid is written");
+        let pid: i32 = pid_line.trim().parse().expect("the sleep's process id");
+        let _ends_the_sleep = EndByPid(pid);
         assert!(
             started.elapsed() < Duration::from_secs(10),
             "the hook ends at its limit: {:?}",
@@ -1220,8 +1227,8 @@ mod tests {
         assert!(!ran.blocked, "the shell ended with 0: the action goes on");
         let error = ran.reason.expect("the event says what was killed");
         assert!(error.contains("killed"), "{error}");
-        let pid_line = std::fs::read_to_string(dir.file("asleep.pid")).expect("the pid is written");
-        let pid: i32 = pid_line.trim().parse().expect("the sleep's process id");
+        // The sleep is gone: kill with signal 0 asks whether it is
+        // there, and the answer is no once it is reaped.
         let mut gone = false;
         for _ in 0..50 {
             // SAFETY: asking the system whether process `pid` exists;
@@ -1250,6 +1257,11 @@ mod tests {
             timeout_s: 1,
         };
         let ran = block_on(run_one(&hook, dir.path(), &[], b"{}", &Cancel::new()));
+        // The pid is read and the guard is made before the first
+        // assert: whatever fails, the sleep ends with the test.
+        let pid_line = std::fs::read_to_string(dir.file("asleep.pid")).expect("the pid is written");
+        let pid: i32 = pid_line.trim().parse().expect("the sleep's process id");
+        let _ends_the_sleep = EndByPid(pid);
         assert!(ran.blocked, "exit 2 is a block");
         let reason = ran.reason.expect("a block has a reason");
         assert!(
@@ -1260,8 +1272,8 @@ mod tests {
             reason.contains("killed"),
             "the sentence of the kill follows it: {reason}"
         );
-        let pid_line = std::fs::read_to_string(dir.file("asleep.pid")).expect("the pid is written");
-        let pid: i32 = pid_line.trim().parse().expect("the sleep's process id");
+        // The sleep is gone: kill with signal 0 asks whether it is
+        // there, and the answer is no once it is reaped.
         let mut gone = false;
         for _ in 0..50 {
             // SAFETY: asking the system whether process `pid` exists;
