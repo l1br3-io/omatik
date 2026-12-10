@@ -11,10 +11,15 @@ The run's working directory sits in a range of directories: from the
 root of the git repository it is in, down to the working directory
 itself. The root is found by walking upward and stopping at the first
 directory that holds a `.git` entry — a directory or a file, so a
-worktree counts. No `git` command is run, and nothing above the root is
-read: a project's instructions belong to the project, and a repository
-kept in the home directory brings nothing into the projects under it.
-Without git anywhere, the working directory is the whole range.
+worktree counts, and a `.git` entry that is a link whose target is
+gone still ends the walk: the boundary is there to keep what is above
+out. No `git` command is run, and nothing above the root is read: a
+project's instructions belong to the project, and a repository kept in
+the home directory brings nothing into the projects under it. Without
+git anywhere, the working directory is the whole range. A link is
+followed only to a file inside the range: an `AGENTS.md` that points
+outside is skipped with a line saying so, and a skill that points
+outside is not listed.
 
 ## AGENTS.md
 
@@ -51,9 +56,9 @@ The body of the skill.
 A skill is never loaded into the prompt on its own: the model decides
 when it needs one and reads the file itself with `read_file`, and that
 read goes through the permission rules like any other. A skill with no
-front matter is listed with its name and no description; a file that
-cannot be read, or whose front matter is not UTF-8, is listed the same
-way.
+front matter is listed with the name of its folder and no description;
+a file that cannot be read, or whose front matter is not UTF-8, is
+listed the same way.
 
 ## The order
 
