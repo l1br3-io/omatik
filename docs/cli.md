@@ -125,3 +125,11 @@ and the next place is read.
 Interrupting a run: a first Ctrl-C ends it at its next step, with
 `stopped` last and exit code 130; a second one ends the process at
 once.
+
+A panic is different, because the build ends the process at once when
+one happens (`panic = "abort"`, kept by the size rule of the spec).
+The process ends with signal 6 — a shell shows exit 134, not a code of
+the table above. The session file holds no `run.completed` line then,
+so the run lists as incomplete. And the cleanup the shell tool does
+when a call is dropped, which tells the command's process group to
+stop, does not run: a command the tool had started can keep running.
