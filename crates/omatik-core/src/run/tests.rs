@@ -1039,6 +1039,12 @@ fn a_cancelled_run_whose_sink_fails_on_the_end_event_ends_failed() {
     let output = block_on(run(request));
 
     assert_eq!(output.status, RunStatus::Failed);
+    assert_eq!(
+        output.failure.as_deref(),
+        Some("sink bad could not take event 3"),
+        "the sink's reason is spoken: {:?}",
+        output.failure
+    );
     let events = good.events();
     match events.last().expect("the good sink holds the end").kind() {
         Kind::RunCompleted(completed) => assert_eq!(completed.status, RunStatus::Failed),
@@ -1052,6 +1058,18 @@ fn a_cancelled_run_whose_sink_fails_on_the_end_event_ends_failed() {
         ),
         "the good sink holds the error before the end: {kinds:?}"
     );
+    let error = events
+        .iter()
+        .find(|event| matches!(event.kind(), Kind::Error(_)))
+        .expect("the error event");
+    match error.kind() {
+        Kind::Error(failed) => assert_eq!(
+            failed.message,
+            output.failure.as_deref().expect("the reason is spoken"),
+            "the event says what the failure says"
+        ),
+        other => panic!("this is the error event: {other:?}"),
+    }
 }
 
 /// A cancel that comes after `tool.call` leaves nothing from that tool in
