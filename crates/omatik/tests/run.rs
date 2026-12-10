@@ -526,6 +526,111 @@ fn a_max_turns_of_one_with_a_calling_model_exits_four() {
     assert_eq!(the_last_status(&stdout), "limit");
 }
 
+/// `max_turns` in `omatik.toml` reaches the run: with `max_turns = 0`
+/// in the file and no flag, the run ends at the limit before its first
+/// turn, exit 4, and nothing asked the model. With `--max-turns 1` on
+/// the same file the flag wins, so the run asks the model once, and
+/// what one turn gives ends at the limit all the same.
+#[test]
+fn max_turns_in_the_file_ends_the_run_at_the_limit_and_the_flag_wins() {
+    let world = sandbox();
+    std::fs::write(world.work.join("omatik.toml"), "max_turns = 0\n")
+        .expect("the test's omatik.toml is written");
+    // No server is needed: with the file's 0 the run ends before its
+    // first turn, at an address nothing answers anyway.
+    let outcome = run_binary(
+        &[
+            "run",
+            "--format",
+            "json",
+            "--model",
+            "test-model",
+            "--base-url",
+            "http://127.0.0.1:9/v1",
+            "Say hello.",
+        ],
+        &[],
+        &world.work,
+        &world.home,
+        b"",
+    );
+
+    assert_eq!(
+        outcome.code, 4,
+        "the run ends at the limit: {:?}",
+        outcome.stderr
+    );
+    let stdout = String::from_utf8(outcome.stdout).expect("the events are text");
+    assert_eq!(the_last_status(&stdout), "limit");
+    let run_events = events(&stdout);
+    assert!(
+        event_of(&run_events, "error").is_none(),
+        "nothing asked the model: {stdout}"
+    );
+
+    // The flag wins over the file: the run asks the model once.
+    let server = start_server();
+    server.script(tool_call_stream(
+        "call_1",
+        "shell",
+        r#"{"command":"echo through"}"#,
+    ));
+    let outcome = run_binary(
+        &[
+            "run",
+            "--format",
+            "json",
+            "--model",
+            "test-model",
+            "--base-url",
+            &server_url(&server),
+            "--max-turns",
+            "1",
+            "Say hello.",
+        ],
+        &[],
+        &world.work,
+        &world.home,
+        b"",
+    );
+
+    assert_eq!(outcome.code, 4, "one turn, then the limit");
+    let stdout = String::from_utf8(outcome.stdout).expect("the events are text");
+    let run_events = events(&stdout);
+    assert!(
+        event_of(&run_events, "tool.call").is_some(),
+        "the flag won, so the run asked the model: {stdout}"
+    );
+    assert_eq!(the_last_status(&stdout), "limit");
+}
+
+/// `--help` for the run command names the default of `--max-turns` in
+/// the flag's own text: 50 by default.
+#[test]
+fn the_help_of_max_turns_names_the_default_of_fifty() {
+    let outcome = run(&["run", "--help"]);
+    assert_eq!(outcome.code, 0, "the help exits 0");
+    let text = String::from_utf8(outcome.stdout).expect("the help is text");
+    let lines: Vec<&str> = text.lines().collect();
+    let position = lines
+        .iter()
+        .position(|line| line.contains("--max-turns"))
+        .expect("the flag is in the help");
+    // The flag's line, and the text under it, are what `--help` shows
+    // for it.
+    let under: String = lines
+        .iter()
+        .skip(position)
+        .take(3)
+        .copied()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        under.contains("50") && under.contains("by default"),
+        "the flag's own text names the default: {under}"
+    );
+}
+
 /// A resumed run sends the model a result for a call the older run had
 /// denied: the second request holds a `tool` message for the call, so
 /// the history never carries a call without its answer.

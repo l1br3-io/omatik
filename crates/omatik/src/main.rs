@@ -48,8 +48,10 @@ enum Command {
         #[arg(long)]
         r#continue: bool,
         /// How many turns a run may take before it stops at the limit.
-        #[arg(long, default_value_t = 50, value_name = "N")]
-        max_turns: u32,
+        /// 50 by default, and `max_turns` in `omatik.toml` between this
+        /// flag and that default.
+        #[arg(long, value_name = "N")]
+        max_turns: Option<u32>,
         /// The policy file. `omatik.toml` in the run's working directory
         /// by default, and the defaults when there is none.
         #[arg(long, value_name = "PATH")]
@@ -130,7 +132,7 @@ fn dispatch(args: Args) -> anyhow::Result<ExitCode> {
                     flags: Flags {
                         model,
                         base_url,
-                        max_turns: Some(max_turns),
+                        max_turns,
                         policy,
                         cwd,
                     },
