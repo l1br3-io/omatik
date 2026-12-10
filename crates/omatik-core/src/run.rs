@@ -195,6 +195,11 @@ struct Run {
     seq: u64,
     status: RunStatus,
     failure: Option<String>,
+    /// Whether the hooks at `run_finished` have been asked on this run
+    /// already. `end()` sets the flag before it asks, so that a failure
+    /// on the way out — the hooks' own answer or the last event — makes
+    /// `fail_with` ask no second time: a user's script would run twice.
+    asked_run_finished: bool,
     system_text: Option<String>,
     conversation: Vec<Message>,
     totals: Totals,
@@ -217,6 +222,7 @@ pub async fn run(input: RunInput) -> RunOutput {
         seq: 0,
         status: RunStatus::Failed,
         failure: None,
+        asked_run_finished: false,
         system_text: None,
         conversation: input.conversation,
         totals: Totals::default(),
@@ -712,6 +718,10 @@ impl Run {
     /// Step 8: the run is over, whatever ended it. The hooks are asked at
     /// run_finished before the last event.
     async fn end(&mut self, status: RunStatus, reason: Option<String>) -> Result<(), AdapterError> {
+        // The flag goes up before the ask, so that a failure here, or on
+        // the last event below, is known to `fail_with`, which then asks
+        // the hooks no second time.
+        self.asked_run_finished = true;
         self.hooks(Moment::RunFinished, None).await?;
         self.status = status;
         let totals = self.totals.clone();
@@ -738,10 +748,26 @@ impl Run {
     /// the store took nothing of gets nothing stored, so a stored run
     /// always starts with `run.started`. Both numbers are taken even when
     /// the store could not take the event, so the pair counts on without
-    /// a gap.
+    /// a gap. A run that has started asks its `run_finished` hooks before
+    /// the pair, the way `end()` does, and only once: what `end()` has
+    /// asked on the way out is not asked again here.
     async fn fail_with(&mut self, error: AdapterError) {
         self.status = RunStatus::Failed;
         let store_holds_the_run = self.seq > 0;
+        // A run that has started asks its `run_finished` hooks before the
+        // pair, the way a run that ends any other way does — unless
+        // `end()` asked them already on the way out, which the flag
+        // remembers. The choice here: nothing the hooks do on the way may
+        // shadow the run's own failure, so this answer is dropped,
+        // whatever it is — a `hook.ran` the store or a sink refused
+        // included — and the error and the end below are still handed to
+        // the store and every sink.
+        if store_holds_the_run && !self.asked_run_finished {
+            let _ = self.hooks(Moment::RunFinished, None).await;
+            // Any ask leaves the flag up, so the rule holds in the
+            // function itself.
+            self.asked_run_finished = true;
+        }
         let totals = self.totals.clone();
         let ends = [
             Kind::Error(ErrorEvent {

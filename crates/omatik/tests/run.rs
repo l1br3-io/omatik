@@ -991,6 +991,76 @@ fn the_last_status(text: &str) -> String {
         .to_owned()
 }
 
+
+/// A run that fails still asks its hook at the end: the hook at
+/// `run_finished` runs before the fatal `error`, the run's last state
+/// is `failed` with exit 1, and the hook's own file holds the words it
+/// wrote.
+#[test]
+fn a_run_that_fails_still_asks_the_hook_at_its_end() {
+    let world = sandbox();
+    std::fs::write(
+        world.work.join("omatik.toml"),
+        "[[hooks]]\nevent = \"run_finished\"\ncommand = \"echo finished >> seen.txt\"\n",
+    )
+    .expect("the file is written");
+    let server = start_server();
+    drop(server);
+    let base_url = an_empty_address();
+    let outcome = run_binary(
+        &[
+            "run",
+            "--format",
+            "json",
+            "--model",
+            "test-model",
+            "--base-url",
+            &base_url,
+            "Say hello.",
+        ],
+        &[],
+        &world.work,
+        &world.home,
+        b"",
+    );
+    assert_eq!(outcome.code, 1, "the run failed");
+    let stdout = String::from_utf8(outcome.stdout).expect("the events are text");
+    let all = events(&stdout);
+    let hook_ran = event_of(&all, "hook.ran").expect("the hook.ran event");
+    assert_eq!(
+        hook_ran.get("event"),
+        Some(&serde_json::Value::from("run-finished")),
+        "the hook ran at the run's end: {hook_ran}"
+    );
+    // The hook ran before the fatal error, in the order of the lines.
+    let kind = |value: &serde_json::Value| {
+        value
+            .get("kind")
+            .and_then(serde_json::Value::as_str)
+            .expect("an event line names its kind")
+            .to_owned()
+    };
+    let hook_line = all
+        .iter()
+        .position(|value| kind(value) == "hook.ran")
+        .expect("the hook.ran line");
+    let error_line = all
+        .iter()
+        .position(|value| kind(value) == "error")
+        .expect("the fatal error line");
+    assert!(
+        hook_line < error_line,
+        "the hook ran before the error: hook at {hook_line}, error at {error_line}"
+    );
+    assert_eq!(
+        the_last_status(&stdout),
+        "failed",
+        "the run's last state is failed"
+    );
+    let seen = std::fs::read_to_string(world.work.join("seen.txt")).expect("the hook wrote");
+    assert_eq!(seen, "finished\n", "the hook's own file holds its words");
+}
+
 /// Case 5, nothing at the address: exit 1, and the last event says
 /// failed. The error event is in the events before the end.
 #[test]
