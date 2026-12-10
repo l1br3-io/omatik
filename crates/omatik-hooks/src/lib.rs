@@ -429,9 +429,9 @@ mod tests {
 
         // A path made from raw bytes, with nothing on disk: the JSON
         // is built from the path alone.
-        let not_utf8 = std::path::PathBuf::from(std::ffi::OsString::from_vec(
-            vec![b'/', b't', b'm', b'p', 0xFF],
-        ));
+        let not_utf8 = std::path::PathBuf::from(std::ffi::OsString::from_vec(vec![
+            b'/', b't', b'm', b'p', 0xFF,
+        ]));
         let json = super::given_json(Moment::RunStarted, RUN, &not_utf8, None);
         let given: Value = serde_json::from_str(&json).expect("the JSON is one object");
         let cwd = given
