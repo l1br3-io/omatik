@@ -1343,7 +1343,7 @@ mod tests {
         let kept: Arc<Mutex<Option<OutputKeeper>>> = Arc::new(Mutex::new(None));
         let cursor = std::io::Cursor::new(vec![b'x'; 4 * 1024 * 1024]);
         block_on(read_bounded(Some(cursor), Arc::clone(&kept)));
-        let mut slot = kept.lock().expect("the keeper lock holds");
+        let slot = kept.lock().expect("the keeper lock holds");
         let keeper = slot.as_ref().expect("the keeper holds what came");
         assert!(
             keeper.head_chars <= OUTPUT_HEAD_CHARS,
