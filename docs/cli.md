@@ -66,12 +66,16 @@ the token counts of the run, and the cost when both prices are set in
 `omatik.toml` — dollars, to the six decimals a millionth of a dollar
 names.
 
-To a terminal, a control character other than a line break and a tab is
-written in the form JSON writes it, `\u001b` and `\u000d` — the text a
-model writes, and a command printed after `shell:`; the arguments of a
-tool call are JSON already and need nothing. To anything else, a file
-or a pipe, the bytes go out as they came, so `omatik run > answer.txt`
-is the exact answer.
+To a terminal, a control character other than a line break and a tab,
+and a control of direction, are written as `\u` and four hex digits,
+`\u001b` for ESC and `\u000d` for a carriage return — the text a model
+writes, and a command printed after `shell:`. The controls of
+direction are escaped because a line that holds one of them, U+202E,
+reads reversed from where it stands in most terminals: a text can say
+one thing and show another. The arguments of a tool call are JSON
+already, and the whole line is escaped. To anything else, a file or a
+pipe, the bytes go out as they came, so `omatik run > answer.txt` is
+the exact answer.
 
 ## JSON mode
 

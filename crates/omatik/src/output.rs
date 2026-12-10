@@ -12,12 +12,17 @@
 //!
 //! Each sink of text mode is told whether its stream is a terminal,
 //! which `main` finds out once, at the edge (`std::io::IsTerminal`).
-//! To a terminal, a control character other than a line break and a tab
-//! is written in the form JSON writes it, so it cannot hide text, move
-//! the cursor or overwrite a line. To anything else the bytes go out as
-//! they came, so `omatik run > answer.txt` is the exact answer. The
-//! arguments of a tool call are printed as JSON, which already writes
-//! these characters as escapes. Nothing of this care touches JSON mode.
+//! To a terminal, a control character other than a line break and a
+//! tab, and a control of direction, are written as `\u` and four hex
+//! digits, so none of them can hide text, move the cursor, overwrite a
+//! line or read it reversed. To anything else the bytes go out as they
+//! came, so `omatik run > answer.txt` is the exact answer. The
+//! arguments of a tool call are printed as JSON, and JSON writes only
+//! the characters of U+0000 to U+001F as escapes: a control of
+//! U+007F to U+009F, and one of direction, would go through as itself.
+//! The line is safe to a terminal all the same, because
+//! `write_err_line` escapes the whole line. Nothing of this care
+//! touches JSON mode.
 
 use std::borrow::Cow;
 use std::fmt::Write as _;
@@ -246,20 +251,33 @@ fn call_shape(tool: &str, arguments: &serde_json::Map<String, serde_json::Value>
     format!("{tool} {arguments}")
 }
 
-/// The text with every control character a terminal would act on
-/// written in the form JSON writes it: the Unicode control class,
-/// U+0000 to U+001F and U+007F to U+009F, except a line break and a
-/// tab, which pass as they are.
+/// The twelve characters of the Unicode `Bidi_Control` set: they
+/// change how a line reads in a terminal from where they stand - U+202E
+/// reads the rest of it reversed - and none of them is in the control
+/// class the escape already covers.
+const BIDI_CONTROLS: [char; 12] = [
+    '\u{061C}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}',
+    '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+];
+
+/// The text with every character a terminal would act on written as
+/// `\u` and four hex digits: the Unicode control class, U+0000 to
+/// U+001F and U+007F to U+009F, except a line break and a tab, which
+/// pass as they are, and the twelve characters of `Bidi_Control`. A
+/// zero-width character and a combining mark pass as they came: they
+/// are part of honest text in some scripts, and they cannot reverse a
+/// line.
 fn escape_for_terminal(text: &str) -> Cow<'_, str> {
-    if !text
-        .chars()
-        .any(|character| character.is_control() && character != '\n' && character != '\t')
-    {
+    let escapes = |character: char| {
+        (character.is_control() && character != '\n' && character != '\t')
+            || BIDI_CONTROLS.contains(&character)
+    };
+    if !text.chars().any(escapes) {
         return Cow::Borrowed(text);
     }
     let mut escaped = String::with_capacity(text.len());
     for character in text.chars() {
-        if character.is_control() && character != '\n' && character != '\t' {
+        if escapes(character) {
             let _ = write!(escaped, "\\u{:04x}", character as u32);
         } else {
             escaped.push(character);
@@ -585,6 +603,66 @@ mod tests {
         assert!(
             error.to_string().contains("standard output"),
             "the error says which stream: {error}"
+        );
+    }
+
+    /// The escape covers the control class and the characters of
+    /// direction: U+202E, U+2066 and U+061C are escaped, U+200B, a
+    /// zero-width character, passes, and a carriage return is
+    /// `\u000d`.
+    #[test]
+    fn the_escape_covers_the_control_class_and_the_controls_of_direction() {
+        assert_eq!(escape_for_terminal("\u{202e}"), "\\u202e");
+        assert_eq!(escape_for_terminal("\u{2066}"), "\\u2066");
+        assert_eq!(escape_for_terminal("\u{061c}"), "\\u061c");
+        assert_eq!(
+            escape_for_terminal("a\u{200b}b"),
+            "a\u{200b}b",
+            "a zero-width character passes"
+        );
+        assert_eq!(escape_for_terminal("\r"), "\\u000d");
+        for character in super::BIDI_CONTROLS {
+            let text = character.to_string();
+            let escaped = escape_for_terminal(&text);
+            assert_eq!(
+                escaped,
+                format!("\\u{:04x}", character as u32),
+                "every character of direction is escaped: U+{:04X}",
+                character as u32
+            );
+        }
+    }
+
+    /// A delta that holds a control of direction: to a terminal it is
+    /// escaped, to a file it goes out as it came.
+    #[test]
+    fn a_control_of_direction_is_escaped_only_to_a_terminal() {
+        let text = "read \u{202e}this";
+        let event = Event::new(
+            "3f9c1b7d2e5a4c6f8a0b1c2d3e4f5a6b",
+            1,
+            1_765_300_000_123,
+            Kind::MessageDelta(MessageDelta {
+                text: text.to_owned(),
+            }),
+        );
+
+        let (out, err) = buffers();
+        let sink = text_sink(&out, &err, true, false, None);
+        wait(sink.sink(&event)).expect("the sink takes the event");
+        assert_eq!(
+            taken(&out),
+            "read \\u202ethis",
+            "the control of direction is written as \\u and four digits"
+        );
+
+        let (out, err) = buffers();
+        let sink = text_sink(&out, &err, false, false, None);
+        wait(sink.sink(&event)).expect("the sink takes the event");
+        assert_eq!(
+            taken(&out),
+            text,
+            "to a file the bytes come out as they came"
         );
     }
 

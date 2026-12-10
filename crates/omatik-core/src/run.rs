@@ -354,7 +354,7 @@ impl Run {
             .turn(&asked, &self.tools, self.cancel.clone())
             .await
         {
-            Err(error) if self.cancel.is_cancelled() => return Ok(TurnOutcome::Stopped),
+            Err(_) if self.cancel.is_cancelled() => return Ok(TurnOutcome::Stopped),
             turn => turn?,
         };
         let mut text = String::new();
@@ -364,7 +364,7 @@ impl Run {
             // The same rule for a piece of the stream: an error while the
             // flag is set is the provider's answer to the cancel.
             let item = match item {
-                Err(error) if self.cancel.is_cancelled() => return Ok(TurnOutcome::Stopped),
+                Err(_) if self.cancel.is_cancelled() => return Ok(TurnOutcome::Stopped),
                 item => item?,
             };
             match item {
