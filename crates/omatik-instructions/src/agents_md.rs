@@ -6,6 +6,7 @@
 //! that is not UTF-8 is skipped with a line in the header.
 #![warn(clippy::indexing_slicing, clippy::arithmetic_side_effects)]
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use crate::find;
@@ -44,7 +45,7 @@ pub fn read(directories: &[PathBuf]) -> Vec<String> {
             files.push(piece(&path, Some(OUTSIDE_NOTE), None));
             continue;
         }
-        let bytes = match std::fs::read(&path) {
+        let bytes = match std::fs::File::open(&path).and_then(|mut file| take(&mut file)) {
             Ok(bytes) => bytes,
             Err(_) => {
                 files.push(piece(&path, Some(UNREADABLE_NOTE), None));
@@ -80,6 +81,19 @@ fn piece(path: &Path, note: Option<&str>, text: Option<&str>) -> String {
     out
 }
 
+/// At most the head of a file: [`CAP`] and one byte more, the extra
+/// byte there to know that there is more. The whole file is never
+/// asked of the disk.
+///
+/// # Errors
+/// When the reader fails.
+pub(crate) fn take(reader: &mut impl Read) -> std::io::Result<Vec<u8>> {
+    let mut head = Vec::new();
+    let limit = (CAP as u64).saturating_add(1);
+    reader.take(limit).read_to_end(&mut head)?;
+    Ok(head)
+}
+
 /// The text of `bytes`, and whether the cap cut it, or none when the
 /// bytes are not UTF-8. A cut that tears a character apart at the edge
 /// leaves the torn bytes out with the rest; a whole file that ends in
@@ -103,9 +117,10 @@ fn text_of(bytes: &[u8]) -> Option<(&str, bool)> {
 
 #[cfg(test)]
 mod tests {
-    use super::{CAP, CUT_NOTE, NOT_UTF8_NOTE, read};
+    use super::{CAP, CUT_NOTE, NOT_UTF8_NOTE, read, take};
     use crate::find;
     use crate::testdir::TestDir;
+    use std::io::Read;
     use std::path::Path;
 
     /// The directory that holds the one `AGENTS.md` of the test.
@@ -257,6 +272,48 @@ mod tests {
             found,
             vec![format!("# From: {}\nthe real text\n", agents.display())],
             "the link inside is read: {found:?}"
+        );
+    }
+
+    /// A reader that counts the bytes asked of it, and fails once more
+    /// than the head were asked: the head is the cap's worth and one
+    /// byte, and the rest of the file is never asked of the disk.
+    struct Counting {
+        inner: std::io::Cursor<Vec<u8>>,
+        asked: usize,
+    }
+
+    impl Read for Counting {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.asked = self.asked.saturating_add(buf.len());
+            if self.asked > CAP + 1 {
+                panic!(
+                    "more than the head was asked of the reader: {} bytes",
+                    self.asked
+                );
+            }
+            Read::read(&mut self.inner, buf)
+        }
+    }
+
+    /// A reader over three times the cap: the head comes back whole,
+    /// the cap's worth and one byte more, and the reader was never
+    /// asked for the rest.
+    #[test]
+    fn the_head_is_read_and_not_the_whole_file() {
+        let big = vec![b'a'; CAP * 3];
+        let mut reader = Counting {
+            inner: std::io::Cursor::new(big.clone()),
+            asked: 0,
+        };
+        let head = take(&mut reader).expect("the head is read");
+        assert_eq!(head.len(), CAP + 1, "the cap's worth and one more");
+        assert_eq!(
+            head,
+            big.get(..CAP + 1)
+                .expect("the file is longer than the cap")
+                .to_vec(),
+            "the head is the file's own head"
         );
     }
 }

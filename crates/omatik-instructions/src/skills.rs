@@ -5,13 +5,15 @@
 //! when it needs it.
 //!
 //! Every file here was dropped in by a person or by another tool, so
-//! none of it is trusted: there is no indexing on its lines, and only
-//! the front matter is decoded, so a body that is not UTF-8 is never
+//! none of it is trusted: there is no indexing on its lines, and at
+//! most the first 64 KiB leave the disk, with only the lines before
+//! the second marker decoded, so a body that is not UTF-8 is never
 //! read.
 #![warn(clippy::indexing_slicing, clippy::arithmetic_side_effects)]
 
 use std::path::{Path, PathBuf};
 
+use crate::agents_md::take;
 use crate::find;
 
 /// The skills of the directories, in the order the directories come
@@ -61,12 +63,12 @@ fn line_of(directory: &Path, file: &Path) -> String {
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let (name, description) = match std::fs::read(file) {
+    let (name, description) = match std::fs::File::open(file).and_then(|mut file| take(&mut file)) {
         Ok(bytes) => front_matter(&bytes)
             .map(|text| named(&text))
             .unwrap_or((None, None)),
-        // A file that cannot be read is listed the same way: the name
-        // of its directory, no description.
+        // A file that cannot be read is listed the same way: the
+        // name of its directory, no description.
         Err(_) => (None, None),
     };
     let name = name.unwrap_or(listed_name);
@@ -76,10 +78,11 @@ fn line_of(directory: &Path, file: &Path) -> String {
     }
 }
 
-/// The text between the first `---` line of `bytes` and the next, or
-/// none when there are not two of them, or when a line between them is
-/// not UTF-8. Only these lines are decoded, so a body that is not
-/// UTF-8 is never read.
+/// The text between the first `---` line of the head of the file and
+/// the next, or none when the head holds no second one, or when a line
+/// between them is not UTF-8. At most the first 64 KiB of a file are
+/// read from disk, and only the lines before the second marker are
+/// decoded: a body that is not UTF-8 is never read.
 fn front_matter(bytes: &[u8]) -> Option<String> {
     let marker = |line: &[u8]| line.trim_ascii() == b"---";
     let mut lines = bytes.split(|byte| *byte == b'\n');
