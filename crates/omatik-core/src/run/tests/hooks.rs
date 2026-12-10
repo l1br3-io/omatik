@@ -56,20 +56,12 @@ fn hook_setup(
     request
 }
 
-/// The setup of the block cases: a hook that blocks at `before_tool`
-/// with the given reason, a policy that allows, a call turn, and an
-/// answer turn. The handle on the provider lets a test read what the
-/// model was asked with on the turn after the call.
-fn blocked_hook_setup(store: &FakeStore, reason: Option<&str>) -> (RunInput, ScriptedProvider) {
-    let hooks = FakeHooks::new().with_outcomes(
-        Moment::BeforeTool,
-        vec![HookOutcome {
-            hook: "scripts/gate.sh".to_owned(),
-            blocked: true,
-            error: reason.map(str::to_owned),
-            duration_ms: 120,
-        }],
-    );
+/// The setup of the block cases with these outcomes at `before_tool`: a
+/// policy that allows, a call turn, and an answer turn. The handle on
+/// the provider lets a test read what the model was asked with on the
+/// turn after the call.
+fn block_setup_with(store: &FakeStore, outcomes: Vec<HookOutcome>) -> (RunInput, ScriptedProvider) {
+    let hooks = FakeHooks::new().with_outcomes(Moment::BeforeTool, outcomes);
     let policy = FakePolicy::new().with_rule(
         "shell",
         Decision::Allow {
@@ -110,6 +102,22 @@ fn blocked_hook_setup(store: &FakeStore, reason: Option<&str>) -> (RunInput, Scr
     request.adapters.provider = Box::new(provider.clone());
     request.adapters.hooks = Some(Box::new(hooks));
     (request, provider)
+}
+
+/// The setup of the block cases: a hook that blocks at `before_tool`
+/// with the given reason, a policy that allows, a call turn, and an
+/// answer turn. The handle on the provider lets a test read what the
+/// model was asked with on the turn after the call.
+fn blocked_hook_setup(store: &FakeStore, reason: Option<&str>) -> (RunInput, ScriptedProvider) {
+    block_setup_with(
+        store,
+        vec![HookOutcome {
+            hook: "scripts/gate.sh".to_owned(),
+            blocked: true,
+            error: reason.map(str::to_owned),
+            duration_ms: 120,
+        }],
+    )
 }
 
 /// The `call_1` tool result the model was handed, found by the call's
@@ -240,6 +248,87 @@ fn a_secret_in_a_hooks_reason_is_masked_for_the_model() {
             error: None,
         },
         "the hook's reason is masked on the way to the model"
+    );
+}
+
+/// Of several hooks that block at `before_tool`, the first one's reason
+/// is what the model gets, and every hook that ran is in the events.
+#[test]
+fn the_first_blocking_hook_s_reason_is_what_the_model_gets() {
+    let store = FakeStore::new();
+    let (request, provider) = block_setup_with(
+        &store,
+        vec![
+            HookOutcome {
+                hook: "hooks/first.sh".to_owned(),
+                blocked: true,
+                error: Some("the first hook refused".to_owned()),
+                duration_ms: 1,
+            },
+            HookOutcome {
+                hook: "hooks/second.sh".to_owned(),
+                blocked: true,
+                error: Some("the second hook refused".to_owned()),
+                duration_ms: 2,
+            },
+        ],
+    );
+    let output = block_on(run(request));
+
+    assert_eq!(output.totals.denied, 1);
+    assert_eq!(
+        the_tool_result_the_model_got(&provider),
+        Part::ToolResult {
+            call: "call_1".to_owned(),
+            output: "the first hook refused".to_owned(),
+            error: None,
+        },
+        "the first blocked hook's reason is the result the model gets"
+    );
+    let ran_hooks: Vec<String> = store
+        .events()
+        .iter()
+        .filter_map(|event| match event.kind() {
+            Kind::HookRan(ran) => Some(ran.hook.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ran_hooks, ["hooks/first.sh", "hooks/second.sh"]);
+}
+
+/// A hook that does not block but says something is not the reason: the
+/// blocking hook's text is what the model gets.
+#[test]
+fn a_blocking_hook_s_text_beats_a_earlier_hook_s_error() {
+    let store = FakeStore::new();
+    let (request, provider) = block_setup_with(
+        &store,
+        vec![
+            HookOutcome {
+                hook: "hooks/noisy.sh".to_owned(),
+                blocked: false,
+                error: Some("the noisy hook complained".to_owned()),
+                duration_ms: 1,
+            },
+            HookOutcome {
+                hook: "hooks/gate.sh".to_owned(),
+                blocked: true,
+                error: Some("the gate refused".to_owned()),
+                duration_ms: 2,
+            },
+        ],
+    );
+    let output = block_on(run(request));
+
+    assert_eq!(output.totals.denied, 1);
+    assert_eq!(
+        the_tool_result_the_model_got(&provider),
+        Part::ToolResult {
+            call: "call_1".to_owned(),
+            output: "the gate refused".to_owned(),
+            error: None,
+        },
+        "the blocking hook's reason is the result the model gets"
     );
 }
 
