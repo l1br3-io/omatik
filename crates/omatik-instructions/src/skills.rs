@@ -1,0 +1,227 @@
+//! The skills of the directories the walk looks at: one line each,
+//! with the skill's name, its description and its path. A skill is
+//! listed, not read: only the top of its file, the front matter, is
+//! looked at, and the model reads the file itself with `read_file`
+//! when it needs it.
+//!
+//! Every file here was dropped in by a person or by another tool, so
+//! none of it is trusted: there is no indexing on its lines, and only
+//! the front matter is decoded, so a body that is not UTF-8 is never
+//! read.
+#![warn(clippy::indexing_slicing, clippy::arithmetic_side_effects)]
+
+use std::path::{Path, PathBuf};
+
+/// The skills of the directories, in the order the directories come
+/// in, one line each: `- <name>: <description> (<path>)`, the paths
+/// sorted within one directory. The name and the description come from
+/// the front matter at the top of the file, between two `---` lines;
+/// with no front matter, or with none of the two lines in it, the
+/// skill is listed with the name of its directory and no description,
+/// and so is a file that cannot be read.
+pub fn list(directories: &[PathBuf]) -> Vec<String> {
+    let mut skills: Vec<String> = Vec::new();
+    for directory in directories {
+        let skills_dir = directory.join(".agents").join("skills");
+        let entries = match std::fs::read_dir(&skills_dir) {
+            Ok(entries) => entries,
+            // No `.agents/skills` here: no skills in this directory.
+            Err(_) => continue,
+        };
+        // The order the system hands the entries back in is not fixed,
+        // so the names are sorted: the same tree reads the same every
+        // run.
+        let mut paths: Vec<PathBuf> = entries
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .collect();
+        paths.sort();
+        for path in paths {
+            let file = path.join("SKILL.md");
+            if !file.is_file() {
+                continue;
+            }
+            skills.push(line_of(&path, &file));
+        }
+    }
+    skills
+}
+
+/// One skill's line: its name and description from its front matter,
+/// its directory's name when the front matter gives none, and the path
+/// the model reads the file at.
+fn line_of(directory: &Path, file: &Path) -> String {
+    let listed_name = directory
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let (name, description) = match std::fs::read(file) {
+        Ok(bytes) => front_matter(&bytes)
+            .map(|text| named(&text))
+            .unwrap_or((None, None)),
+        // A file that cannot be read is listed the same way: the name
+        // of its directory, no description.
+        Err(_) => (None, None),
+    };
+    let name = name.unwrap_or(listed_name);
+    match description {
+        Some(description) => format!("- {name}: {description} ({})", file.display()),
+        None => format!("- {name} ({})", file.display()),
+    }
+}
+
+/// The text between the first `---` line of `bytes` and the next, or
+/// none when there are not two of them, or when a line between them is
+/// not UTF-8. Only these lines are decoded, so a body that is not
+/// UTF-8 is never read.
+fn front_matter(bytes: &[u8]) -> Option<String> {
+    let marker = |line: &[u8]| line.trim_ascii() == b"---";
+    let mut lines = bytes.split(|byte| *byte == b'\n');
+    if !lines.next().is_some_and(&marker) {
+        return None;
+    }
+    let mut text = String::new();
+    for line in lines {
+        if marker(line) {
+            return Some(text);
+        }
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(std::str::from_utf8(line).ok()?);
+    }
+    // The first marker had no second one: there is no front matter.
+    None
+}
+
+/// The name and the description in a front matter text: the values of
+/// its `name:` and `description:` lines, the first of each.
+fn named(text: &str) -> (Option<String>, Option<String>) {
+    let mut name: Option<String> = None;
+    let mut description: Option<String> = None;
+    for line in text.lines() {
+        if name.is_none()
+            && let Some(value) = line.strip_prefix("name:")
+        {
+            name = Some(value.trim().to_owned());
+        } else if description.is_none()
+            && let Some(value) = line.strip_prefix("description:")
+        {
+            description = Some(value.trim().to_owned());
+        }
+        if name.is_some() && description.is_some() {
+            break;
+        }
+    }
+    (name, description)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::list;
+    use crate::find;
+    use crate::testdir::TestDir;
+    use std::path::{Path, PathBuf};
+
+    /// Writes one skill: the directory `.agents/skills/<name>/` under
+    /// `root`, its `SKILL.md` with the given bytes.
+    fn skill(root: &Path, name: &str, file: &[u8]) -> PathBuf {
+        let directory = root.join(".agents").join("skills").join(name);
+        std::fs::create_dir_all(&directory).expect("the skill's directory is made");
+        let file_path = directory.join("SKILL.md");
+        std::fs::write(&file_path, file).expect("the skill's file is written");
+        file_path
+    }
+
+    /// A front matter with the given name and description.
+    fn front_matter_text(name: &str, description: &str) -> String {
+        format!("---\nname: {name}\ndescription: {description}\n---\n\nbody\n")
+    }
+
+    /// Two skills are listed with name, description and path, sorted
+    /// by name; one with no front matter is listed with no
+    /// description, under its directory's name.
+    #[test]
+    fn two_skills_are_listed_and_one_without_front_matter_has_no_description() {
+        let dir = TestDir::new();
+        let root = dir.file("root");
+        let alpha = skill(
+            &root,
+            "alpha",
+            front_matter_text("alpha", "the first skill.").as_bytes(),
+        );
+        let beta = skill(&root, "beta", b"# A skill with no front matter\n");
+        let found = list(&[root]);
+        assert_eq!(
+            found,
+            vec![
+                format!("- alpha: the first skill. ({})", alpha.display()),
+                format!("- beta ({})", beta.display()),
+            ],
+            "one line each: {found:?}"
+        );
+    }
+
+    /// A skill above the root of the walk is not listed; one under it,
+    /// in a directory above the working directory, is.
+    #[test]
+    fn a_skill_above_the_root_is_not_listed_and_one_under_it_is() {
+        let dir = TestDir::new();
+        let above = dir.file("above");
+        let root = above.join("root");
+        let working = root.join("project");
+        std::fs::create_dir_all(&working).expect("the test's directories are made");
+        std::fs::write(root.join(".git"), "gitdir: elsewhere\n").expect("the .git file is written");
+        let inside = skill(
+            &root,
+            "inside",
+            front_matter_text("inside", "the skill under the root.").as_bytes(),
+        );
+        skill(
+            &above,
+            "outside",
+            front_matter_text("outside", "the skill above the root.").as_bytes(),
+        );
+
+        let found = list(&find::directories(&working));
+        assert_eq!(
+            found,
+            vec![format!(
+                "- inside: the skill under the root. ({})",
+                inside.display()
+            )],
+            "only the one under the root: {found:?}"
+        );
+    }
+
+    /// A skill whose body is not UTF-8 is still listed with its name
+    /// and description: only the front matter is decoded.
+    #[test]
+    fn a_skill_whose_body_is_not_utf8_is_still_listed() {
+        let dir = TestDir::new();
+        let root = dir.file("root");
+        let mut file = front_matter_text("broken", "the body is not text.").into_bytes();
+        file.extend_from_slice(&[0xFF, 0xFE]);
+        let path = skill(&root, "broken", &file);
+        let found = list(&[root]);
+        assert_eq!(
+            found,
+            vec![format!(
+                "- broken: the body is not text. ({})",
+                path.display()
+            )],
+            "the body was never read: {found:?}"
+        );
+    }
+
+    /// A skill directory with no `SKILL.md` in it lists nothing, and
+    /// so does a directory with no skills in it at all.
+    #[test]
+    fn nothing_to_list_where_no_skill_file_is() {
+        let dir = TestDir::new();
+        let root = dir.file("root");
+        std::fs::create_dir_all(root.join(".agents").join("skills").join("empty"))
+            .expect("the skill directory without its file is made");
+        let found = list(&[root]);
+        assert_eq!(found, Vec::<String>::new(), "nothing to list: {found:?}");
+    }
+}

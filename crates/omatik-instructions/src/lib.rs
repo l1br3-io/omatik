@@ -11,6 +11,7 @@
 
 pub mod agents_md;
 pub mod find;
+pub mod skills;
 
 #[cfg(test)]
 mod testdir;
