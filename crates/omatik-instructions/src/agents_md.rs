@@ -8,6 +8,8 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::find;
+
 /// The most taken from one file: 64 KiB (SPEC-instructions.md, P24).
 pub const CAP: usize = 65_536;
 
@@ -20,17 +22,26 @@ const NOT_UTF8_NOTE: &str = "Not UTF-8; the file is skipped.";
 /// The line in the place of the text of a file that cannot be read.
 const UNREADABLE_NOTE: &str = "The file could not be read; it is skipped.";
 
+/// The line in the place of the text of a file whose link leads
+/// outside the range.
+const OUTSIDE_NOTE: &str = "A link to a file outside the range; the file is skipped.";
+
 /// The `AGENTS.md` files of the directories, in the order the
 /// directories come in, one piece each: the header line, then the
 /// text. A file over [`CAP`] is cut there, and a line under its header
 /// says so; a file that is not UTF-8 is skipped, and a line in the
 /// place of its text says so; a file that cannot be read is skipped
-/// the same way.
+/// the same way; a file whose link leads outside the range is not
+/// read, and a line in the place of its text says so.
 pub fn read(directories: &[PathBuf]) -> Vec<String> {
     let mut files: Vec<String> = Vec::new();
     for directory in directories {
         let path = directory.join("AGENTS.md");
         if !path.is_file() {
+            continue;
+        }
+        if !find::contains(directories, &path) {
+            files.push(piece(&path, Some(OUTSIDE_NOTE), None));
             continue;
         }
         let bytes = match std::fs::read(&path) {
@@ -200,6 +211,52 @@ mod tests {
             found,
             vec![format!("# From: {}\n{NOT_UTF8_NOTE}", agents.display())],
             "the note in the place of the text: {found:?}"
+        );
+    }
+
+    /// An `AGENTS.md` at the root that is a link to a file above the
+    /// root: the header and the outside line, and no word of the
+    /// target's text.
+    #[test]
+    fn an_agents_md_that_is_a_link_out_of_the_range_is_not_read() {
+        let dir = TestDir::new();
+        let root = dir.file("root");
+        std::fs::create_dir_all(&root).expect("the root is made");
+        let secret = dir.file("secret.txt");
+        std::fs::write(&secret, "the secret's text\n").expect("the file above is written");
+        let agents = root.join("AGENTS.md");
+        std::os::unix::fs::symlink(&secret, &agents).expect("the link is made");
+
+        let found = read(&[root]);
+        assert_eq!(
+            found,
+            vec![format!(
+                "# From: {}\n{}",
+                agents.display(),
+                super::OUTSIDE_NOTE
+            )],
+            "the target's text is not read: {found:?}"
+        );
+    }
+
+    /// An `AGENTS.md` that is a link to a file in its own directory is
+    /// read, with its text: the check refuses the links that leave the
+    /// range, not the links that stay in it.
+    #[test]
+    fn an_agents_md_that_is_a_link_inside_the_range_is_read() {
+        let dir = TestDir::new();
+        let root = dir.file("root");
+        std::fs::create_dir_all(&root).expect("the root is made");
+        let real = root.join("real.md");
+        std::fs::write(&real, "the real text\n").expect("the file is written");
+        let agents = root.join("AGENTS.md");
+        std::os::unix::fs::symlink(&real, &agents).expect("the link is made");
+
+        let found = read(&[root]);
+        assert_eq!(
+            found,
+            vec![format!("# From: {}\nthe real text\n", agents.display())],
+            "the link inside is read: {found:?}"
         );
     }
 }

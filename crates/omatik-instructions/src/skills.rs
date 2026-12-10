@@ -12,13 +12,17 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::find;
+
 /// The skills of the directories, in the order the directories come
 /// in, one line each: `- <name>: <description> (<path>)`, the paths
 /// sorted within one directory. The name and the description come from
 /// the front matter at the top of the file, between two `---` lines;
 /// with no front matter, or with none of the two lines in it, the
 /// skill is listed with the name of its directory and no description,
-/// and so is a file that cannot be read.
+/// and so is a file that cannot be read. A skill whose link leads
+/// outside the range is not listed, the same as a skill above the
+/// root.
 pub fn list(directories: &[PathBuf]) -> Vec<String> {
     let mut skills: Vec<String> = Vec::new();
     for directory in directories {
@@ -38,6 +42,9 @@ pub fn list(directories: &[PathBuf]) -> Vec<String> {
         for path in paths {
             let file = path.join("SKILL.md");
             if !file.is_file() {
+                continue;
+            }
+            if !find::contains(directories, &file) {
                 continue;
             }
             skills.push(line_of(&path, &file));
@@ -223,5 +230,60 @@ mod tests {
             .expect("the skill directory without its file is made");
         let found = list(&[root]);
         assert_eq!(found, Vec::<String>::new(), "nothing to list: {found:?}");
+    }
+
+    /// A skill folder that is a link to a folder above the root, with
+    /// a `SKILL.md` in it, is not listed.
+    #[test]
+    fn a_skill_folder_that_is_a_link_out_of_the_range_is_not_listed() {
+        let dir = TestDir::new();
+        let root = dir.file("root");
+        std::fs::create_dir_all(root.join(".agents").join("skills"))
+            .expect("the skills directory is made");
+        let outside = dir.file("outside").join("greet");
+        std::fs::create_dir_all(&outside).expect("the folder above is made");
+        std::fs::write(
+            outside.join("SKILL.md"),
+            front_matter_text("greet", "the skill above the root."),
+        )
+        .expect("the skill's file is written");
+        std::os::unix::fs::symlink(&outside, root.join(".agents").join("skills").join("greet"))
+            .expect("the link is made");
+
+        let found = list(&[root]);
+        assert_eq!(
+            found,
+            Vec::<String>::new(),
+            "the link out is not listed: {found:?}"
+        );
+    }
+
+    /// A `SKILL.md` that is a link to a file above the root is not
+    /// listed.
+    #[test]
+    fn a_skill_file_that_is_a_link_out_of_the_range_is_not_listed() {
+        let dir = TestDir::new();
+        let outside = dir.file("outside");
+        std::fs::create_dir_all(&outside).expect("the directory above is made");
+        let skill_file = outside.join("skill.md");
+        std::fs::write(
+            &skill_file,
+            front_matter_text("greet", "the file above the root."),
+        )
+        .expect("the file above is written");
+        let greet = dir
+            .file("root")
+            .join(".agents")
+            .join("skills")
+            .join("greet");
+        std::fs::create_dir_all(&greet).expect("the skill's directory is made");
+        std::os::unix::fs::symlink(&skill_file, greet.join("SKILL.md")).expect("the link is made");
+
+        let found = list(&[dir.file("root")]);
+        assert_eq!(
+            found,
+            Vec::<String>::new(),
+            "the link out is not listed: {found:?}"
+        );
     }
 }
