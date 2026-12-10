@@ -98,7 +98,7 @@ impl Settings {
         // built on these settings.
         if api_key.is_some() && base_url.starts_with("http://") {
             let host = host_of(&base_url);
-            if host.map_or(true, |host| !is_this_machine(host)) {
+            if host.is_none_or(|host| !is_this_machine(host)) {
                 let where_to = match host {
                     Some(host) => {
                         format!("the base url names the host `{host}`, which is not this machine")
