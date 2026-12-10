@@ -1982,3 +1982,26 @@ fn the_hook_is_given_the_runs_own_id() {
         "the moment: {given}"
     );
 }
+
+/// A `hooks` key that is not a list of tables is exit 2, and the
+/// standard error is the hooks crate's own words: the file is valid
+/// TOML, and the key's shape is what is wrong.
+#[test]
+fn a_hooks_key_of_the_wrong_shape_exits_two_saying_list_of_tables() {
+    let world = sandbox();
+    std::fs::write(world.work.join("omatik.toml"), "hooks = 3\n")
+        .expect("the file is written");
+    let outcome = run_binary(
+        &["run", "--format", "json", "--model", "test-model", "Read."],
+        &[],
+        &world.work,
+        &world.home,
+        b"",
+    );
+    assert_eq!(outcome.code, 2, "a wrong-shaped key is a usage error");
+    let stderr = String::from_utf8_lossy(&outcome.stderr);
+    assert!(
+        stderr.contains("list of tables"),
+        "the hooks crate's words are what the user sees: {stderr}"
+    );
+}
