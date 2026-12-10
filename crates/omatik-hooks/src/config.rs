@@ -171,9 +171,10 @@ impl HookList {
         };
         let mut hooks = Vec::with_capacity(tables.len());
         for (position, table) in tables.into_iter().enumerate() {
-            // The value is a table or it is not one the hook table's
-            // shape: the match takes the table as it is consumed, and
-            // nothing is cloned.
+            // A member of the list that is not a table is the same
+            // wrong shape as a key that is no list at all: the match
+            // takes the table as it is consumed, and nothing is
+            // cloned.
             let table = match table {
                 toml::Value::Table(table) => table,
                 _ => return Err(HooksError::BadHooks),

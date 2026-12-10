@@ -19,16 +19,19 @@ before a run starts in a repository that is not yours.**
 | `run_started` | After `run.started` | No |
 | `before_tool` | After the permission check allowed a call | Yes |
 | `after_tool` | After `tool.result` | No |
-| `run_finished` | Before `run.completed` | No |
+| `run_finished` | Before `run.completed`, once the run has started — a run that completed, failed or hit its turn limit asks them; a cancelled run asks none | No |
 
 Several hooks may share a moment; they run one after another, in the
 order of the file. At `before_tool`, the first block ends the matter:
 the call is denied and the hooks after it are not run. At the three
 moments that cannot block, every hook of the moment runs — and there,
-exit 2 is an error, not a block.
+exit 2 is an error, not a block. A run that fails asks its hooks at
+`run_finished` before its last two events, so a hook that cleans up
+after a run runs after a failed one too; the core page says the same
+in the order of a run.
 
 When the run is cancelled, a hook that is running is ended, and no hook
-after it at that moment runs.
+after it at that moment runs; none of the `run_finished` hooks starts.
 
 ## What a hook is given
 
@@ -44,13 +47,14 @@ after it at that moment runs.
 ```
 
 - It gets the same filtered environment a `shell` call gets: the
-  variables of the run, minus the two names a key may come under
-  (`OMATIK_API_KEY` and `OPENAI_API_KEY`, whichever the order picked)
-  and every variable named in `[secrets] env`. No key reaches a hook
-  through its environment.
+  variables of the run, minus every variable named in `[secrets] env`,
+  minus both names a key may come under — `OMATIK_API_KEY` and
+  `OPENAI_API_KEY` are both taken out, whichever one holds the key. A
+  hook sees no secret in its environment.
 - The arguments of the call it is asked about reach it as the model
   wrote them, not masked: a secret the model put into an argument is
-  there. The core page says so in the order of a run, where `Ask`,
+  there. The core page says so in "The order of a run", in the
+  paragraph after the steps that speaks of masking, where `Ask`,
   `Hooks` and `Policy` are handed the arguments; whatever leaves the
   machine through them is masked there.
 - Its standard output goes nowhere. Its standard error is kept — the
@@ -70,9 +74,10 @@ whether it blocked, its error if any, and how long it took.
 | Any other code, a script that could not start, or one that hit the time limit | An error. It is reported in `hook.ran`, and the action goes on |
 
 A block then shows as `tool.denied` with `by: "hook"`, and the model
-gets the hook's own text as the tool's result — unless the run's cancel
-flag is set, in which case the block is in `hook.ran` and goes no
-further: the run ends stopped, and the call is neither denied nor run.
+gets the hook's own text as the tool's result — unless the run has been
+cancelled meanwhile, in which case the block is in `hook.ran` and goes
+no further: the run ends stopped, and the call is neither denied nor
+run.
 
 **A hook that fails lets the action through.** That is a decision, not
 a given: in a pipeline, a broken guard would let everything by. It

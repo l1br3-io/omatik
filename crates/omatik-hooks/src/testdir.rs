@@ -119,3 +119,19 @@ pub fn block_on<F: std::future::Future>(future: F) -> F::Output {
         .expect("the test runtime builds")
         .block_on(future)
 }
+
+/// Ends the process by the pid it was given, when it drops: a test
+/// that starts a sleeper and reads its pid from the hook's own file
+/// makes one of these before its first assert, so a failing assert
+/// leaves no sleeper behind.
+pub struct EndByPid(pub i32);
+
+impl Drop for EndByPid {
+    fn drop(&mut self) {
+        // SAFETY: ending this test's own leftover sleep by its pid;
+        // SIGKILL writes nothing.
+        unsafe {
+            libc::kill(self.0, libc::SIGKILL);
+        }
+    }
+}

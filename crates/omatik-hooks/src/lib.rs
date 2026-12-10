@@ -351,6 +351,24 @@ mod tests {
             setter.cancel();
         });
         let outcomes = block_on(hooks.run(Moment::BeforeTool, Some(&a_call()), cancel));
+        // The pid is read and its guard is made before the first
+        // assert: whatever fails, the sleep ends with the test.
+        let pid_line = std::fs::read_to_string(dir.file("asleep.pid")).expect("the pid is written");
+        let pid: i32 = pid_line.trim().parse().expect("the sleep's process id");
+        let _ends_the_sleep = crate::testdir::EndByPid(pid);
+        // What the hook started is gone: the pid the hook wrote comes
+        // off the list of the living within a few seconds.
+        let mut gone = false;
+        for _ in 0..50 {
+            // SAFETY: asking the system whether process `pid` exists;
+            // signal 0 changes nothing.
+            if unsafe { libc::kill(pid, 0) } != 0 {
+                gone = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert!(gone, "the sleep is gone");
         assert_eq!(
             outcomes.len(),
             1,
@@ -366,21 +384,6 @@ mod tests {
             .as_deref()
             .expect("a hook a cancel ended is an error");
         assert!(error.contains("cancel"), "{error}");
-        // What the hook started is gone: the pid the hook wrote comes
-        // off the list of the living within a few seconds.
-        let pid_line = std::fs::read_to_string(dir.file("asleep.pid")).expect("the pid is written");
-        let pid: i32 = pid_line.trim().parse().expect("the sleep's process id");
-        let mut gone = false;
-        for _ in 0..50 {
-            // SAFETY: asking the system whether process `pid` exists;
-            // signal 0 changes nothing.
-            if unsafe { libc::kill(pid, 0) } != 0 {
-                gone = true;
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
-        assert!(gone, "the sleep is gone");
         assert!(
             !dir.file("which.txt").exists(),
             "the second hook wrote nothing"
@@ -416,22 +419,18 @@ mod tests {
     /// run's working directory: a byte of the name that is not UTF-8
     /// comes out as one replacement character, and the command still
     /// starts in the directory itself, which the adapter carries as a
-    /// path. No test can run a hook in such a directory on this
-    /// machine, so this test pins what the change keeps; there is no
-    /// red line for it.
+    /// path. No test can run a hook in such a directory where these
+    /// tests run, on macOS, which refuses such a name; on Linux, where
+    /// omatik is built too, it can. This test pins what the change
+    /// keeps; there is no red line for it.
     #[test]
     fn the_cwd_in_the_json_is_the_lossy_text_of_the_directory() {
         use std::os::unix::ffi::OsStringExt;
 
-        let dir = TestDir::new();
+        // A path made from raw bytes, with nothing on disk: the JSON
+        // is built from the path alone.
         let not_utf8 = std::path::PathBuf::from(std::ffi::OsString::from_vec(
-            dir.path()
-                .as_os_str()
-                .as_encoded_bytes()
-                .iter()
-                .copied()
-                .chain([0xFF])
-                .collect::<Vec<u8>>(),
+            vec![b'/', b't', b'm', b'p', 0xFF],
         ));
         let json = super::given_json(Moment::RunStarted, RUN, &not_utf8, None);
         let given: Value = serde_json::from_str(&json).expect("the JSON is one object");

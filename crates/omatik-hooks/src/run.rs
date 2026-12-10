@@ -647,7 +647,7 @@ mod tests {
         OUTPUT_HEAD_CHARS, OutputKeeper, TAIL_BYTE_CAP, read_bounded, run_moment, run_one,
     };
     use crate::config::Hook;
-    use crate::testdir::{TestDir, block_on};
+    use crate::testdir::{EndByPid, TestDir, block_on};
 
     /// A hook that copies its standard input to a file in the working
     /// directory, so the test can read what it was given.
@@ -1053,19 +1053,6 @@ mod tests {
         assert!(gone, "the sleep died with the dropped wait");
     }
 
-    /// Ends the process by the pid it was given, when it drops.
-    struct EndByPid(i32);
-
-    impl Drop for EndByPid {
-        fn drop(&mut self) {
-            // SAFETY: ending this test's own leftover sleep by its pid;
-            // SIGKILL writes nothing.
-            unsafe {
-                libc::kill(self.0, libc::SIGKILL);
-            }
-        }
-    }
-
     /// A hook that writes a pipeful to standard error before it reads
     /// its input still ends inside its limit, and the JSON arrives
     /// whole: the write of the input and the read of the streams go on
@@ -1335,9 +1322,10 @@ mod tests {
 
     /// What the reader holds is within the caps: a run of far more
     /// than the caps, read from memory, leaves the keeper with its
-    /// head at the head cap and its tail trimmed to the tail cap. The
-    /// trim is what keeps a hook's standard error from ever being held
-    /// whole; no process and no clock are needed to see it.
+    /// head filled exactly to the head cap and its tail trimmed to the
+    /// tail cap. The trim is what keeps a hook's standard error from
+    /// ever being held whole; no process and no clock are needed to
+    /// see it.
     #[test]
     fn the_reader_holds_only_the_caps_of_what_came() {
         let kept: Arc<Mutex<Option<OutputKeeper>>> = Arc::new(Mutex::new(None));
@@ -1345,10 +1333,9 @@ mod tests {
         block_on(read_bounded(Some(cursor), Arc::clone(&kept)));
         let slot = kept.lock().expect("the keeper lock holds");
         let keeper = slot.as_ref().expect("the keeper holds what came");
-        assert!(
-            keeper.head_chars <= OUTPUT_HEAD_CHARS,
-            "the head is within the cap: {}",
-            keeper.head_chars
+        assert_eq!(
+            keeper.head_chars, OUTPUT_HEAD_CHARS,
+            "the head is exactly the cap, no more and no less"
         );
         assert!(
             keeper.tail.len() <= TAIL_BYTE_CAP,
