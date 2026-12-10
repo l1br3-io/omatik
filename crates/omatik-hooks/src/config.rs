@@ -171,7 +171,13 @@ impl HookList {
         };
         let mut hooks = Vec::with_capacity(tables.len());
         for (position, table) in tables.into_iter().enumerate() {
-            let table = table.into_table().ok_or(HooksError::BadHooks)?;
+            // The value is a table or it is not one the hook table's
+            // shape: the match takes the table as it is consumed, and
+            // nothing is cloned.
+            let table = match table {
+                toml::Value::Table(table) => table,
+                _ => return Err(HooksError::BadHooks),
+            };
             hooks.push(hook_from_table(table, hook_number(position))?);
         }
         Ok(Self { hooks })
