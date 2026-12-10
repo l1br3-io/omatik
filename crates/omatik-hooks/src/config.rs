@@ -128,12 +128,15 @@ fn moment_from_word(word: &str) -> Option<Moment> {
 }
 
 /// The word one moment is spelled with, in the file and in the JSON a
-/// hook is given.
+/// hook is given. The core's `Moment` is a closed list of four, so a
+/// `match` on it needs no fallback word.
 pub(crate) fn moment_word(moment: Moment) -> &'static str {
-    MOMENT_WORDS
-        .iter()
-        .find(|(known, _)| *known == moment)
-        .map_or("run_started", |(_, word)| word)
+    match moment {
+        Moment::RunStarted => "run_started",
+        Moment::BeforeTool => "before_tool",
+        Moment::AfterTool => "after_tool",
+        Moment::RunFinished => "run_finished",
+    }
 }
 
 /// A hook's number, counting from 1, as the errors spell it.
@@ -430,6 +433,19 @@ command = \"echo hi\"
         assert!(
             !error.to_string().contains("not valid TOML"),
             "the file is valid TOML: {error}"
+        );
+    }
+
+    /// The default time limit is 30 seconds, spelled out once: a hook
+    /// without `timeout_s` is built with it.
+    #[test]
+    fn the_default_time_limit_is_thirty_seconds() {
+        assert_eq!(DEFAULT_TIMEOUT_SECS, 30);
+        let list = HookList::parse("[[hooks]]\nevent = \"after_tool\"\ncommand = \"echo x\"\n")
+            .expect("the hook parses");
+        assert_eq!(
+            list.hooks().first().expect("the one hook").timeout_s,
+            DEFAULT_TIMEOUT_SECS
         );
     }
 }
