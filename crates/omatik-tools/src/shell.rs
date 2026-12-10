@@ -1287,19 +1287,26 @@ mod tests {
         assert!(body.contains("characters cut"), "the notice names the cut");
     }
 
+    /// The canary the parent test plants in the child's environment.
+    /// Its name is fixed, and the child's environment is built by the
+    /// test: an empty one and this canary, nothing of this machine's.
+    const CANARY_NAME: &str = "OMATIK_CANARY_HARNESS";
+
     /// The command gets exactly the environment the host hands the
-    /// tool. That `env_clear()` is what keeps this test process's own
-    /// variables out is held in a child test process that carries a
-    /// canary: the child's environment is not this process's, so the
-    /// rule never touches the test process's environment.
+    /// tool. That `env_clear()` is what keeps anything else out is held
+    /// in a child test process the parent starts with an empty
+    /// environment and the canary alone: everything the child sees was
+    /// built by the test, so no path of this test, green or red, prints
+    /// a variable of this machine, and a machine whose environment is
+    /// not UTF-8 does not matter.
     #[test]
     fn a_command_gets_only_the_handed_environment() {
         let exe = std::env::current_exe().expect("the test binary is known");
-        let canary = format!("OMATIK_CANARY_{}", std::process::id());
         let ran = std::process::Command::new(exe)
             .arg("--exact")
             .arg("shell::tests::helper_a_command_does_not_see_the_harness_canary")
-            .env(&canary, "marker")
+            .env_clear()
+            .env(CANARY_NAME, "marker")
             .output()
             .expect("the child test process runs");
         assert!(
@@ -1311,23 +1318,33 @@ mod tests {
     }
 
     /// The helper half of `a_command_gets_only_the_handed_environment`.
-    /// It runs in a child test process that carries the canary, and
-    /// fails loudly when a command sees the canary anyway.
+    /// It tells it is the child the parent started by a plain
+    /// `/usr/bin/env` of its own, which inherits this process's
+    /// environment: the canary in its output means this process is the
+    /// child, whose environment the parent built. Without the canary
+    /// this is a plain run of the suite, and there is nothing to hold.
+    /// No variable of the environment is read through the library's
+    /// functions, and no environment but the one the test built is ever
+    /// printed.
     #[test]
     fn helper_a_command_does_not_see_the_harness_canary() {
-        let canary: Vec<(String, String)> = std::env::vars()
-            .filter(|(name, _)| name.starts_with("OMATIK_CANARY_"))
+        let own = std::process::Command::new("/usr/bin/env")
+            .output()
+            .expect("env lists the environment");
+        let own_text = String::from_utf8_lossy(&own.stdout);
+        let carried: Vec<&str> = own_text
+            .lines()
+            .filter(|line| line.starts_with(CANARY_NAME))
             .collect();
-        if canary.is_empty() {
-            // Not invoked with a canary: the parent test runs this
-            // helper again in a child process that carries one.
+        if carried.is_empty() {
             return;
         }
         assert_eq!(
-            canary.len(),
+            carried.len(),
             1,
-            "the child carries exactly one canary: {canary:?}"
+            "the child carries exactly one canary line: {carried:?}"
         );
+        let canary_line = carried.first().copied().unwrap_or_default();
         let dir = TestDir::new();
         let builtin = crate::Builtin::new(dir.path())
             .with_environment(vec![("OMATIK_HAND_TEST".to_owned(), "seen".to_owned())]);
@@ -1338,20 +1355,19 @@ mod tests {
         };
         let outcome = block_on(builtin.run(&call, Cancel::new()));
         assert_eq!(outcome.error, None);
+        // Both halves: the canary is in this helper's own environment
+        // (the plain env above showed it), and it is not in the
+        // command's.
         assert!(
             outcome.output.contains("OMATIK_HAND_TEST=seen"),
             "the handed variable arrives: {}",
             outcome.output
         );
-        let canary_name = canary
-            .first()
-            .map(|(name, _)| name.clone())
-            .unwrap_or_default();
         assert!(
-            !outcome.output.contains(&canary_name),
+            !outcome.output.contains(canary_line),
             "THE CANARY LEAKED INTO THE COMMAND: {} contains {}",
             outcome.output,
-            canary_name
+            canary_line
         );
     }
 
