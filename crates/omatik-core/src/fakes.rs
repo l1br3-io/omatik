@@ -101,6 +101,13 @@ pub enum ScriptedTurn {
     /// The turn pends until the cancel flag is set, then yields its
     /// pieces, then ends.
     UntilCancelled(Vec<TurnItem>),
+    /// The provider sets the cancel flag itself with the handle it was
+    /// given when it is asked, yields these pieces, then fails: the
+    /// error that comes back is the cancel the provider answered with.
+    /// No thread and no timing: the run loop checks the flag before each
+    /// turn, so the flag is clear at that check and set when the error
+    /// comes back.
+    CancelsThen(Vec<TurnItem>, AdapterError),
 }
 
 /// A provider that hands out scripted turns, one per call of `turn`, and
@@ -165,6 +172,10 @@ impl Provider for ScriptedProvider {
             Some(ScriptedTurn::Items(items)) => Ok(scripted(items, None, None)),
             Some(ScriptedTurn::FailsAfter(items, error)) => Ok(scripted(items, Some(error), None)),
             Some(ScriptedTurn::UntilCancelled(items)) => Ok(scripted(items, None, Some(cancel))),
+            Some(ScriptedTurn::CancelsThen(items, error)) => {
+                cancel.cancel();
+                Ok(scripted(items, Some(error), None))
+            }
             Some(ScriptedTurn::Fails(error)) => Err(error),
             None => Err(AdapterError::new("the scripted provider has no turns left")),
         }))
