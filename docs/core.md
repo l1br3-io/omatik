@@ -77,7 +77,8 @@ Any adapter except the provider, the tools and the store can be left out.
    `completed`.
 6. Each call, one at a time, in the order the model gave them. `Policy`
    says allow, ask or deny. An allow runs the hooks at `before_tool` — a
-   block ends the matter with `tool.denied`, by `hook` — and then the tool,
+   block ends the matter with `tool.denied`, by `hook`, and the hook's
+   own text is the reason — and then the tool,
    inside its time limit, and `tool.result`. An ask writes
    `permission.asked`, hands the question to `Ask`, and writes
    `permission.answered`; the answer runs the call or denies it, and with

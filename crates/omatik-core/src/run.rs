@@ -631,22 +631,21 @@ impl Run {
     }
 
     /// The call passed the permission check: the hooks are asked at
-    /// before_tool, and a block ends the matter before the tool runs.
-    /// Hooks are never asked about a call the policy denied.
+    /// before_tool, and a block ends the matter before the tool runs,
+    /// the hook's own reason becoming what the model gets. Hooks are
+    /// never asked about a call the policy denied.
     async fn checked_run(
         &mut self,
         request: &CallRequest,
         allowed_by: AllowedBy,
     ) -> Result<ToolOutcome, AdapterError> {
         let outcomes = self.hooks(Moment::BeforeTool, Some(request)).await?;
-        if outcomes.iter().any(|outcome| outcome.blocked) {
-            return self
-                .deny(
-                    request,
-                    DeniedBy::Hook,
-                    "a hook blocked the call".to_owned(),
-                )
-                .await;
+        if let Some(blocked) = outcomes.iter().find(|outcome| outcome.blocked) {
+            let reason = blocked
+                .error
+                .clone()
+                .unwrap_or_else(|| "a hook blocked the call".to_owned());
+            return self.deny(request, DeniedBy::Hook, reason).await;
         }
         self.run_allowed(request, allowed_by).await
     }

@@ -718,6 +718,71 @@ fn hook_setup(
     request
 }
 
+/// The setup of the block cases: a hook that blocks at `before_tool`
+/// with the given reason, a policy that allows, a call turn, and an
+/// answer turn. The handle on the provider lets a test read what the
+/// model was asked with on the turn after the call.
+fn blocked_hook_setup(store: &FakeStore, reason: Option<&str>) -> (RunInput, ScriptedProvider) {
+    let hooks = FakeHooks::new().with_outcomes(
+        Moment::BeforeTool,
+        vec![HookOutcome {
+            hook: "scripts/gate.sh".to_owned(),
+            blocked: true,
+            error: reason.map(str::to_owned),
+            duration_ms: 120,
+        }],
+    );
+    let policy = FakePolicy::new().with_rule(
+        "shell",
+        Decision::Allow {
+            allowed_by: AllowedBy::Rule,
+        },
+    );
+    let provider = ScriptedProvider::new(vec![
+        ScriptedTurn::Items(vec![
+            a_tool_call("call_1", "shell", "cargo test"),
+            TurnItem::Usage {
+                input: 812,
+                output: 10,
+                total: 822,
+                cost_micros: None,
+            },
+        ]),
+        ScriptedTurn::Items(vec![
+            TurnItem::Text {
+                text: "Skipping it.".to_owned(),
+            },
+            TurnItem::Usage {
+                input: 492,
+                output: 8,
+                total: 500,
+                cost_micros: None,
+            },
+        ]),
+    ]);
+    let mut request = request_with(
+        Vec::new(),
+        store,
+        Vec::new(),
+        None,
+        FakeTools::new(vec![shell_spec()]),
+        Some(Box::new(policy)),
+        None,
+    );
+    request.adapters.provider = Box::new(provider.clone());
+    request.adapters.hooks = Some(Box::new(hooks));
+    (request, provider)
+}
+
+/// The `call_1` tool result the model was handed on the turn after the
+/// call, read from the provider's last ask.
+fn the_tool_result_the_model_got(provider: &ScriptedProvider) -> Part {
+    let asked = provider.asked_with();
+    let second = asked.last().expect("the second ask");
+    let tool_message = second.get(2).expect("the tool message");
+    tool_message.parts.first().expect("one part").clone()
+}
+
 /// Case 10, a hook blocks a call: the events equal the golden file, and
 /// the tool never runs.
 #[test]
@@ -752,6 +817,66 @@ fn case_10_a_hook_blocks_a_call() {
     assert!(tools.ran().is_empty(), "the tool never runs");
     assert_eq!(output.totals.calls, 0);
     assert_eq!(output.totals.denied, 1);
+}
+
+/// A hook's block hands the model the hook's own reason as the result of
+/// the call on the turn after it.
+#[test]
+fn a_hooks_block_hands_the_model_the_hooks_reason() {
+    let store = FakeStore::new();
+    let (request, provider) = blocked_hook_setup(&store, Some("the hook refused"));
+    let output = block_on(run(request));
+
+    assert_eq!(output.totals.denied, 1);
+    assert_eq!(
+        the_tool_result_the_model_got(&provider),
+        Part::ToolResult {
+            call: "call_1".to_owned(),
+            output: "the hook refused".to_owned(),
+            error: None,
+        },
+        "the hook's own reason is the result of the call the model gets"
+    );
+}
+
+/// A hook that blocks and says nothing hands the model the fixed text.
+#[test]
+fn a_hook_that_blocks_without_a_reason_hands_the_fixed_text() {
+    let store = FakeStore::new();
+    let (request, provider) = blocked_hook_setup(&store, None);
+    let output = block_on(run(request));
+
+    assert_eq!(output.totals.denied, 1);
+    assert_eq!(
+        the_tool_result_the_model_got(&provider),
+        Part::ToolResult {
+            call: "call_1".to_owned(),
+            output: "a hook blocked the call".to_owned(),
+            error: None,
+        },
+        "with no reason from the hook, the fixed text is the result"
+    );
+}
+
+/// A secret in a hook's reason is masked in the result the model gets.
+#[test]
+fn a_secret_in_a_hooks_reason_is_masked_for_the_model() {
+    let store = FakeStore::new();
+    let (mut request, provider) =
+        blocked_hook_setup(&store, Some("the gate leaked supersecretkey42"));
+    request.secrets = Secrets::new(["supersecretkey42"]);
+    let output = block_on(run(request));
+
+    assert_eq!(output.totals.denied, 1);
+    assert_eq!(
+        the_tool_result_the_model_got(&provider),
+        Part::ToolResult {
+            call: "call_1".to_owned(),
+            output: "the gate leaked ***".to_owned(),
+            error: None,
+        },
+        "the hook's reason is masked on the way to the model"
+    );
 }
 
 /// Case 11: with a deny from the policy, the hooks were asked at the two
