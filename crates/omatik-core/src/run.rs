@@ -760,10 +760,13 @@ impl Run {
         // remembers. The choice here: nothing the hooks do on the way may
         // shadow the run's own failure, so this answer is dropped,
         // whatever it is — a `hook.ran` the store or a sink refused
-        // included — and the error and the end below still reach the
-        // store and every sink.
+        // included — and the error and the end below are still handed to
+        // the store and every sink.
         if store_holds_the_run && !self.asked_run_finished {
             let _ = self.hooks(Moment::RunFinished, None).await;
+            // Any ask leaves the flag up, so the rule holds in the
+            // function itself.
+            self.asked_run_finished = true;
         }
         let totals = self.totals.clone();
         let ends = [
