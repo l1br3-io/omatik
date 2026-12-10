@@ -593,8 +593,12 @@ fn continue_twice_holds_the_whole_line() {
 }
 
 /// A run further back on the line that the store no longer has ends
-/// the walk there: `--resume` of run 2, whose run 1 is gone, exits 0,
-/// and its request holds run 2's prompt and nothing of run 1.
+/// A run further back on the line that the store no longer has ends
+/// the walk there, and the walk reads what is after that run: a line
+/// of three runs, each resumed from the one before, with the oldest
+/// removed. `--resume` of the third holds the second run's prompt and
+/// the third's, and nothing of the first - which no walk holds either,
+/// so this is red without the walk.
 #[test]
 fn a_run_of_the_line_that_is_gone_ends_the_walk_there() {
     let world = sandbox();
@@ -607,6 +611,7 @@ fn a_run_of_the_line_that_is_gone_ends_the_walk_there() {
     server.script(text_stream("The call was denied, so I stopped."));
     server.script(text_stream("Second answer."));
     server.script(text_stream("Third answer."));
+    server.script(text_stream("Fourth answer."));
 
     let args = json_run(&server, "Clean the build.");
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -615,25 +620,25 @@ fn a_run_of_the_line_that_is_gone_ends_the_walk_there() {
     let run_one = run_id_of(&String::from_utf8(first.stdout).expect("the events are text"));
     let second = resumed_run(&server, &world, &run_one, "What next?");
     assert_eq!(second.code, 0);
+    let run_two = run_id_of(&String::from_utf8(second.stdout).expect("the events are text"));
+    let third = resumed_run(&server, &world, &run_two, "And after that?");
+    assert_eq!(third.code, 0);
+    let run_three = run_id_of(&String::from_utf8(third.stdout).expect("the events are text"));
 
     std::fs::remove_file(world.home.join("sessions").join(format!("{run_one}.jsonl")))
         .expect("run 1's session file is removed");
-    let third = resumed_run(
-        &server,
-        &world,
-        &run_id_of(&String::from_utf8(second.stdout).expect("the events are text")),
-        "And after that?",
-    );
+    let fourth = resumed_run(&server, &world, &run_three, "And one more?");
     assert_eq!(
-        third.code, 0,
+        fourth.code, 0,
         "the walk ends at the missing run: {:?}",
-        third.stderr
+        fourth.stderr
     );
 
     let requests = server.requests();
-    let asked = String::from_utf8(requests[3].body.clone()).expect("the body is text");
+    let asked = String::from_utf8(requests[4].body.clone()).expect("the body is text");
     assert!(asked.contains("What next?"), "run 2's prompt is in it");
     assert!(asked.contains("And after that?"), "run 3's prompt is in it");
+    assert!(asked.contains("And one more?"), "run 4's prompt is in it");
     assert!(
         !asked.contains("Clean the build.") && !asked.contains("tool_call_id"),
         "nothing of run 1 is in it: {asked}"
