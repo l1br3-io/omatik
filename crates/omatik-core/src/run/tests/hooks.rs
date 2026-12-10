@@ -635,6 +635,108 @@ fn a_sink_that_cannot_take_the_hook_ran_stops_not_the_failure() {
     assert_eq!(store.events().len(), 9, "the store holds every event");
 }
 
+/// A run that completes with one `run_finished` hook, and a sink that
+/// refuses the given take: the sink's tenth take is the `hook.ran` of
+/// `run_finished`, its eleventh is `run.completed`.
+fn a_completing_run_whose_sink_refuses(
+    store: &FakeStore,
+    failing_on: u64,
+) -> (RunInput, FakeHooks) {
+    let hooks = FakeHooks::new().with_outcomes(
+        Moment::RunFinished,
+        vec![HookOutcome {
+            hook: "hooks/end.sh".to_owned(),
+            blocked: false,
+            error: None,
+            duration_ms: 2,
+        }],
+    );
+    let handle = hooks.clone();
+    let bad = RecordingSink::new("bad").failing_on(failing_on);
+    let sinks: Vec<Box<dyn EventSink>> = vec![Box::new(bad)];
+    let mut request = hook_setup(
+        store,
+        hooks,
+        FakeTools::new(vec![shell_spec()]),
+        Some(Box::new(FakePolicy::new().with_rule(
+            "shell",
+            Decision::Allow {
+                allowed_by: AllowedBy::Rule,
+            },
+        ))),
+        "Done.",
+    );
+    request.adapters.sinks = sinks;
+    (request, handle)
+}
+
+/// A run that completes, whose sink cannot take the `hook.ran` of
+/// `run_finished` (the sink's tenth take): the hooks are asked at
+/// `run_finished` once, the store holds one such `hook.ran`, and the
+/// run's failure is still the sink's.
+#[test]
+fn a_run_asks_its_run_finished_hooks_once_when_the_sink_refuses_the_hook_ran() {
+    let store = FakeStore::new();
+    let (request, hooks_handle) = a_completing_run_whose_sink_refuses(&store, 10);
+    let output = block_on(run(request));
+
+    let asked_moments: Vec<Moment> = hooks_handle
+        .asked()
+        .into_iter()
+        .map(|(moment, _)| moment)
+        .collect();
+    assert_eq!(
+        asked_moments,
+        [
+            Moment::RunStarted,
+            Moment::BeforeTool,
+            Moment::AfterTool,
+            Moment::RunFinished
+        ],
+        "the hooks of run_finished are asked once"
+    );
+    let run_finished_hooks = store
+        .events()
+        .iter()
+        .filter(|event| matches!(event.kind(), Kind::HookRan(ran) if ran.event == "run-finished"))
+        .count();
+    assert_eq!(
+        run_finished_hooks, 1,
+        "one hook.ran of run_finished, stored once"
+    );
+    assert_eq!(
+        output.failure.as_deref(),
+        Some("sink bad could not take event 10"),
+        "the run's failure is still the sink's"
+    );
+}
+
+/// The same run with the sink refusing `run.completed` instead (the
+/// sink's eleventh take): the hooks are asked at `run_finished` once all
+/// the same.
+#[test]
+fn a_run_asks_its_run_finished_hooks_once_when_the_sink_refuses_the_end() {
+    let store = FakeStore::new();
+    let (request, hooks_handle) = a_completing_run_whose_sink_refuses(&store, 11);
+    block_on(run(request));
+
+    let asked_moments: Vec<Moment> = hooks_handle
+        .asked()
+        .into_iter()
+        .map(|(moment, _)| moment)
+        .collect();
+    assert_eq!(
+        asked_moments,
+        [
+            Moment::RunStarted,
+            Moment::BeforeTool,
+            Moment::AfterTool,
+            Moment::RunFinished
+        ],
+        "the hooks of run_finished are asked once"
+    );
+}
+
 /// The provider fails mid-turn: with nothing scripted at
 /// `run_finished`, the hooks are asked at both run moments and no
 /// `hook.ran` is written.
