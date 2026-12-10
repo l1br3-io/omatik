@@ -141,9 +141,7 @@ mod tests {
     fn a_taken_first_candidate_is_passed_over_for_the_next_one() {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let target = target_dir();
-        let name = |n: u64| {
-            target.join(format!("omatik-tools-taken-{}-{n}", std::process::id()))
-        };
+        let name = |n: u64| target.join(format!("omatik-tools-taken-{}-{n}", std::process::id()));
         let first = name(NEXT.fetch_add(1, Ordering::Relaxed));
         std::fs::create_dir(&first).expect("the test's own directory is made");
         let second = name(NEXT.fetch_add(1, Ordering::Relaxed));
