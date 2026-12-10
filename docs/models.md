@@ -25,9 +25,12 @@ with no proxy, and omatik always talks to the base url directly.
 The key is an exception: it has no flag and no place in `omatik.toml`,
 because the agent can read that file. It comes from the environment alone,
 and it is never printed — not in an error, not in an event. Put it in
-`OMATIK_API_KEY` or `OPENAI_API_KEY`, and never in the base url: a failure
-to connect prints the address the request went to, which is built on the
-base url, so a secret in the base url would come out in it.
+`OMATIK_API_KEY` or `OPENAI_API_KEY`, and never in the base url. Two
+refusals stand before anything is sent: a base url that carries a password
+in it is refused, with no part of it in the error — a failure to connect
+prints the address the request went to, which is built on the base url —
+and a key never goes over plain `http` to another machine: `localhost`,
+an address in `127.x.x.x`, and `::1` are this machine.
 
 ## The two sets of names
 
@@ -47,7 +50,7 @@ An `OMATIK_` name that is set always wins over its `OPENAI_` name.
 
 | Error | What it means | What to do |
 |---|---|---|
-| `Config` | No model is set, or the base url is not `http` or `https` | Set `--model`, `OMATIK_MODEL` or `model` in `omatik.toml`; for the base url, keep the `http://` or `https://` |
+| `Config` | No model is set, the base url is not `http` or `https`, the base url carries a password in it, or a key would go over plain `http` to another machine (`localhost`, an address in `127.x.x.x`, and `::1` are this machine) | Set `--model`, `OMATIK_MODEL` or `model` in `omatik.toml`; keep the `http://` or `https://`; put the key in `OMATIK_API_KEY` or `OPENAI_API_KEY`, never in the base url; with a key set, use `https` or a server on this machine |
 | `Connect` | Nothing answers at the address | Check that the server is running, and that the base url points at it — it usually ends in `/v1` |
 | `Status` | The endpoint answered with an error status, and the message says which | 401: the key was refused, check `OMATIK_API_KEY` or `OPENAI_API_KEY`. 404: the address is likely wrong, the base url usually ends in `/v1`. 429 or 5xx: the endpoint is busy or failing; omatik retries these twice before giving up |
 | `Decode` | The endpoint failed inside its stream of 200, or answered 200 with something that is not an event stream, or a line of the stream went over 8 MiB, or one turn went over 16 MiB of JSON | Retry the prompt; if it repeats, the endpoint may not speak streaming chat completions as expected |
