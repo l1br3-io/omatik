@@ -41,7 +41,7 @@ impl RunId {
     /// sensible to hand back.
     pub fn random() -> Self {
         let mut bytes = [0u8; 16];
-        getrandom::getrandom(&mut bytes).expect("the operating system's random source answered");
+        getrandom::fill(&mut bytes).expect("the operating system's random source answered");
         Self::from_bytes(bytes)
     }
 
