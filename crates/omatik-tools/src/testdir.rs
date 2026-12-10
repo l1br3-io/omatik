@@ -136,20 +136,29 @@ mod tests {
     /// asks for the next candidate and makes the directory there.
     #[test]
     fn a_taken_first_candidate_is_passed_over_for_the_next_one() {
+        /// Removes its directory when the test unwinds past it.
+        struct RemoveDirOnDrop(std::path::PathBuf);
+        impl Drop for RemoveDirOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let beside = binary_dir();
         let name = |n: u64| beside.join(format!("omatik-tools-taken-{}-{n}", std::process::id()));
         let first = name(NEXT.fetch_add(1, Ordering::Relaxed));
         std::fs::create_dir(&first).expect("the test's own directory is made");
         let second = name(NEXT.fetch_add(1, Ordering::Relaxed));
+        // Two guards, one per directory, made before the first
+        // assertion: a test that unwinds leaves no directory behind.
+        let _first = RemoveDirOnDrop(first.clone());
+        let _second = RemoveDirOnDrop(second.clone());
         let made = take_free_dir(first.clone(), || second.clone());
         assert_eq!(
             made, second,
             "the directory was made at the taken name {:?}",
             made
         );
-        let _ = std::fs::remove_dir_all(&first);
-        let _ = std::fs::remove_dir_all(&second);
     }
 
     /// A `TestDir` is made in the directory that holds the test

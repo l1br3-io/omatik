@@ -19,7 +19,7 @@ impl SessionStore {
     /// system (an unbuffered file has nothing to flush), so the
     /// operating system holds every line once its write answers; the
     /// file is on disk only when the run ends, which is when it is
-    /// synced, and the `sessions/` folder is synced once more, right
+    /// synced, and the `sessions/` folder is synced once, right
     /// after the file is made, so the file's name is on disk from the
     /// first event on. A file that ends behind a half line takes
     /// nothing behind it.
