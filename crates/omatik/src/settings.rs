@@ -433,7 +433,7 @@ pub fn cost_micros(tokens: u64, price: u64) -> u64 {
 mod tests {
     use super::{
         FileSettings, Flags, PolicyPath, SettingsError, cost_micros, parse_settings, price_of,
-        resolve,
+        read_policy_file, resolve,
     };
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
@@ -968,6 +968,126 @@ output_price = "0.60"
         );
     }
 
+    /// A fresh directory beside the test binary, removed when the value
+    /// drops, for the policy files a test reads: the copy of the helper
+    /// of `crates/omatik-tools/src/testdir.rs` that these tests use.
+    /// That this is another copy of it is a finding for the end of the
+    /// run.
+    struct TestDir {
+        path: PathBuf,
+    }
+
+    impl TestDir {
+        /// Makes the directory.
+        ///
+        /// # Panics
+        ///
+        /// When the test binary's path is not known, or no name is free.
+        fn new() -> Self {
+            let exe = std::env::current_exe().expect("the test binary's path is known");
+            let beside = exe
+                .parent()
+                .expect("the test binary's directory is known")
+                .to_path_buf();
+            for ordinal in 0..1_000u64 {
+                let path = beside.join(format!(
+                    "omatik-cli-settings-{}-{ordinal}",
+                    std::process::id()
+                ));
+                match std::fs::create_dir(&path) {
+                    Ok(()) => return Self { path },
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(error) => panic!("a fresh temporary directory is created: {error}"),
+                }
+            }
+            panic!("1,000 names for a fresh temporary directory were taken already");
+        }
+
+        /// The directory itself.
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    /// A named file that is there is read, whole: its settings come out.
+    #[test]
+    fn a_named_file_that_is_there_is_read() {
+        let dir = TestDir::new();
+        let path = dir.path().join("mine.toml");
+        std::fs::write(&path, "model = \"from-the-file\"\n")
+            .expect("the test's policy file is written");
+        let file = read_policy_file(&PolicyPath::Named(path))
+            .expect("a named file that is there is read")
+            .expect("the file is read");
+        assert_eq!(
+            file.settings.model.as_deref(),
+            Some("from-the-file"),
+            "the settings come out of it"
+        );
+    }
+
+    /// A named file that is missing is an error that names the path.
+    #[test]
+    fn a_named_file_that_is_missing_is_an_error_that_names_the_path() {
+        let dir = TestDir::new();
+        let path = dir.path().join("no-such-file.toml");
+        let error = read_policy_file(&PolicyPath::Named(path.clone()))
+            .expect_err("a named file that is missing is an error");
+        assert!(matches!(error, SettingsError::ReadFile { .. }), "{error}");
+        assert!(
+            error.to_string().contains(&path.display().to_string()),
+            "names the path: {error}"
+        );
+    }
+
+    /// A named file that is a directory is an error that names the
+    /// path.
+    #[test]
+    fn a_named_file_that_is_a_directory_is_an_error_that_names_the_path() {
+        let dir = TestDir::new();
+        let path = dir.path().join("a-directory");
+        std::fs::create_dir(&path).expect("the test's directory is made");
+        let error = read_policy_file(&PolicyPath::Named(path.clone()))
+            .expect_err("a directory is an error");
+        assert!(matches!(error, SettingsError::ReadFile { .. }), "{error}");
+        assert!(
+            error.to_string().contains(&path.display().to_string()),
+            "names the path: {error}"
+        );
+    }
+
+    /// The default file that is missing is none: the defaults stand.
+    #[test]
+    fn a_default_file_that_is_missing_is_none() {
+        let dir = TestDir::new();
+        let file = read_policy_file(&PolicyPath::Default(dir.path().join("omatik.toml")))
+            .expect("a missing default file is no error");
+        assert!(file.is_none(), "the defaults stand: {file:?}");
+    }
+
+    /// The default file that is there is read.
+    #[test]
+    fn a_default_file_that_is_there_is_read() {
+        let dir = TestDir::new();
+        let path = dir.path().join("omatik.toml");
+        std::fs::write(&path, "model = \"from-the-default-file\"\n")
+            .expect("the test's policy file is written");
+        let file = read_policy_file(&PolicyPath::Default(path))
+            .expect("a default file that is there is read")
+            .expect("the file is read");
+        assert_eq!(
+            file.settings.model.as_deref(),
+            Some("from-the-default-file"),
+            "the settings come out of it"
+        );
+    }
+
     /// `api_key` is refused in every form it can take: a string, empty
     /// or not, a table, a number. The refusal tells where the key
     /// belongs, and the parser's message never shows instead.
@@ -1018,6 +1138,33 @@ output_price = "0.60"
     #[test]
     fn tokens_times_the_price_rounded_cost_122() {
         assert_eq!(cost_micros(812, 150_000), 122);
+    }
+
+    /// The price forms nothing pinned: `"1."` is accepted, as 1;
+    /// `"01.5"` is accepted, as 1.5.
+    #[test]
+    fn a_price_of_one_dot_and_a_leading_zero_are_accepted() {
+        assert_eq!(
+            price_of(Some("1."), "input_price").expect("1. is a price"),
+            Some(1_000_000),
+            "\"1.\" is 1 dollar"
+        );
+        assert_eq!(
+            price_of(Some("01.5"), "input_price").expect("01.5 is a price"),
+            Some(1_500_000),
+            "\"01.5\" is 1.5 dollars"
+        );
+    }
+
+    /// `cost_micros` at its limit does not overflow: the product and
+    /// the rounding are saturated, and a number comes out.
+    #[test]
+    fn the_cost_at_its_limit_does_not_overflow() {
+        assert_eq!(
+            cost_micros(u64::MAX, u64::MAX),
+            u64::MAX / 1_000_000,
+            "saturated, then divided"
+        );
     }
 
     /// More than six decimals, and a negative price, are errors that

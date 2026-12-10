@@ -330,10 +330,12 @@ mod tests {
         }
     }
 
-    /// No model is an error at the settings, so assemble is never
-    /// reached and nothing is started.
+    /// No model anywhere is an error at the settings: resolve refuses,
+    /// so assemble is never reached and nothing is started. The check
+    /// is the refusal itself; that nothing starts follows from where
+    /// it sits.
     #[test]
-    fn no_model_is_an_error_and_nothing_is_started() {
+    fn no_model_anywhere_is_an_error_at_the_settings() {
         let error = resolve(
             &Flags::default(),
             &FileSettings::default(),

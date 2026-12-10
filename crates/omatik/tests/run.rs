@@ -364,6 +364,129 @@ fn a_resume_text_that_is_not_a_run_id_is_refused_before_the_store() {
     );
 }
 
+/// `--policy` names a file in another directory, with a rule that
+/// allows a call the defaults would ask for: the call runs, the exit
+/// code is 0, and the `tool.result` says a rule allowed it. The
+/// current directory has no `omatik.toml`, so without the file the
+/// call would have been denied.
+#[test]
+fn a_policy_file_in_another_directory_allows_a_call_the_defaults_ask_for() {
+    let world = sandbox();
+    let elsewhere = world.root().join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).expect("the other directory is made");
+    std::fs::write(
+        elsewhere.join("allow.toml"),
+        "[[rules]]\ntool = \"shell\"\ncommand = \"pwd\"\ndecision = \"allow\"\n",
+    )
+    .expect("the policy file is written");
+    let server = start_server();
+    server.script(tool_call_stream("call_1", "shell", r#"{"command":"pwd"}"#));
+    server.script(text_stream("There you are."));
+    let outcome = run_binary(
+        &[
+            "run",
+            "--format",
+            "json",
+            "--model",
+            "test-model",
+            "--base-url",
+            &server_url(&server),
+            "--policy",
+            &elsewhere.join("allow.toml").display().to_string(),
+            "Where are we?",
+        ],
+        &[],
+        &world.work,
+        &world.home,
+        b"",
+    );
+
+    assert_eq!(
+        outcome.code, 0,
+        "the call was allowed: {:?}",
+        outcome.stderr
+    );
+    let run_events = events(&String::from_utf8(outcome.stdout).expect("the events are text"));
+    let result = event_of(&run_events, "tool.result").expect("the call ran");
+    assert_eq!(
+        result.get("allowed_by").and_then(serde_json::Value::as_str),
+        Some("rule"),
+        "a rule of the named file allowed it: {result}"
+    );
+}
+
+/// A relative `--cwd` with `..` in it is joined on the current
+/// directory and not normalised: the `run.started` event spells the
+/// working directory as it was joined, and the run goes on.
+#[test]
+fn a_relative_cwd_with_dotdot_is_joined_and_not_normalised() {
+    let world = sandbox();
+    std::fs::create_dir_all(world.work.join("sub")).expect("the sub directory is made");
+    let server = start_server();
+    server.script(text_stream("All done."));
+    let outcome = run_binary(
+        &[
+            "run",
+            "--format",
+            "json",
+            "--model",
+            "test-model",
+            "--base-url",
+            &server_url(&server),
+            "--cwd",
+            "sub/../sub",
+            "Say hello.",
+        ],
+        &[],
+        &world.work,
+        &world.home,
+        b"",
+    );
+
+    assert_eq!(outcome.code, 0, "the run completed: {:?}", outcome.stderr);
+    let run_events = events(&String::from_utf8(outcome.stdout).expect("the events are text"));
+    let started = run_events.first().expect("the run starts");
+    let expected = format!("{}/sub/../sub", world.work.display());
+    assert_eq!(
+        started.get("cwd").and_then(serde_json::Value::as_str),
+        Some(expected.as_str()),
+        "spelled as joined, not normalised: {started}"
+    );
+}
+
+/// With only one of the two prices set, the last line of text mode
+/// gives the counts and no cost: the cost is shown when both prices
+/// are set, and not when one is missing.
+#[test]
+fn with_only_one_price_set_the_last_line_shows_no_cost() {
+    let world = sandbox();
+    std::fs::write(world.work.join("omatik.toml"), "input_price = \"0.15\"\n")
+        .expect("the test's omatik.toml is written");
+    let server = start_server();
+    server.script(text_stream("All done."));
+    let outcome = run_binary(
+        &[
+            "run",
+            "--model",
+            "test-model",
+            "--base-url",
+            &server_url(&server),
+            "Say hello.",
+        ],
+        &[],
+        &world.work,
+        &world.home,
+        b"",
+    );
+
+    assert_eq!(outcome.code, 0, "the run completed: {:?}", outcome.stderr);
+    let stderr = String::from_utf8(outcome.stderr).expect("the activity is text");
+    assert!(
+        stderr.ends_with("tokens: in 1304, out 150\n"),
+        "the counts, and no cost: {stderr:?}"
+    );
+}
+
 /// The run's id, from the first event of a JSON-mode run.
 fn run_id_of(text: &str) -> String {
     let first = text.lines().next().expect("the run wrote events");
@@ -752,6 +875,21 @@ fn a_max_turns_of_one_with_a_calling_model_exits_four() {
     assert_eq!(outcome.code, 4, "the run stopped at its limit");
     let stdout = String::from_utf8(outcome.stdout).expect("the events are text");
     assert_eq!(the_last_status(&stdout), "limit");
+    // The call is denied by the default: no omatik.toml is in the
+    // world, so the built-in default asks, and nobody is there to
+    // answer.
+    let run_events = events(&stdout);
+    let denied = event_of(&run_events, "tool.denied").expect("the call was denied");
+    assert_eq!(
+        denied.get("by").and_then(serde_json::Value::as_str),
+        Some("ask"),
+        "the default asked, and nobody answered: {denied}"
+    );
+    assert_eq!(
+        denied.get("reason").and_then(serde_json::Value::as_str),
+        Some("nobody is there to answer"),
+        "the reason is the default's own: {denied}"
+    );
 }
 
 /// `max_turns` in `omatik.toml` reaches the run: with `max_turns = 0`
