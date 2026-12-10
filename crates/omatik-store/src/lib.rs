@@ -57,7 +57,7 @@ pub enum StoreError {
     },
     /// The lookup that finds the default place has neither `OMATIK_HOME`
     /// nor `HOME`.
-    #[error("no home directory: neither OMATIK_HOME nor HOME is set")]
+    #[error("no home directory: neither OMATIK_HOME nor HOME has a value")]
     NoHomeDirectory,
     /// An event that cannot be written as its line. No event of a known
     /// kind today cannot; the shape keeps writing and reading uniform.
@@ -211,6 +211,22 @@ mod tests {
         assert!(
             shown.chars().count() <= 240 + "not a run id: ".chars().count(),
             "the text is longer than the cut allows: {shown:?}"
+        );
+    }
+
+    /// The no-home message says a value is what is missing, not that the
+    /// variables are unset: both set and empty is the case too, and the
+    /// cli's own error carries the same words.
+    #[test]
+    fn the_no_home_message_says_a_value_is_what_is_missing() {
+        let shown = StoreError::NoHomeDirectory.to_string();
+        assert!(
+            shown.contains("has a value"),
+            "says what is missing: {shown}"
+        );
+        assert!(
+            shown.contains("OMATIK_HOME") && shown.contains("HOME"),
+            "names the two variables: {shown}"
         );
     }
 }

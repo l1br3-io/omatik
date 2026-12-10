@@ -33,7 +33,7 @@ pub enum SettingsError {
     )]
     NoModel,
     /// Neither `OMATIK_HOME` nor `HOME` names where runs are kept.
-    #[error("no home directory: neither OMATIK_HOME nor HOME is set")]
+    #[error("no home directory: neither OMATIK_HOME nor HOME has a value")]
     NoHomeDirectory,
     /// The policy file could not be read.
     #[error("{}: {source}", path.display())]
