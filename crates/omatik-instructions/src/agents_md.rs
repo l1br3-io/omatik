@@ -374,7 +374,7 @@ mod tests {
         let mut permissions = std::fs::metadata(&agents)
             .expect("the file is there")
             .permissions();
-        permissions.set_mode(0);
+        permissions.set_mode(0o0);
         std::fs::set_permissions(&agents, permissions).expect("the mode is set");
         let _mode_back = ModeBack(agents.clone());
         if std::fs::File::open(&agents).is_ok() {
