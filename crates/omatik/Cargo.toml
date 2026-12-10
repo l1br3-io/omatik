@@ -5,6 +5,19 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[dependencies]
+# The command line: arguments, help, and exit code 2 on a usage error.
+clap = { version = "4.6.10", features = ["derive"] }
+# Errors in the binary.
+anyhow = "1.0.105"
+
+[dev-dependencies]
+# The fake model server the end-to-end tests start, built only with the
+# `testing` feature on. The normal build keeps the feature off.
+omatik-provider-openai = { path = "../omatik-provider-openai", features = ["testing"] }
+# The harness writes the fake server's stream bodies as JSON.
+serde_json.workspace = true
+
 [features]
 default = ["mcp"]
 mcp = []
