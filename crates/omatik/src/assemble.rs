@@ -76,8 +76,8 @@ impl Instructions for BaseText {
 /// Puts an agent together from the resolved settings, the policy file
 /// the settings read (when there is one), the output mode, whether
 /// standard error is a terminal, and the environment `main` read at
-/// the edge. Nothing is started before the
-/// provider's own settings are known to be usable.
+/// the edge. Nothing is started before the provider's own settings
+/// are known to be usable.
 ///
 /// # Errors
 /// `AssembleError::Provider` when the provider's settings are not
