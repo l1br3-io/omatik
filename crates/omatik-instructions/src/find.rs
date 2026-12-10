@@ -4,10 +4,12 @@
 //!
 //! The root is found by walking upward and taking the first directory
 //! that holds a `.git` entry, a file or a directory (a worktree and a
-//! submodule keep a file). A `.git` above that one is not looked past,
-//! and no `git` command is run (SPEC-instructions.md, "What is read,
-//! in order"). With no `.git` anywhere above, the working directory is
-//! the root.
+//! submodule keep a file). Any `.git` entry stops the walk, whatever
+//! it is and whether its target is there: a link whose target is gone
+//! still says that a repository starts here. A `.git` above that one
+//! is not looked past, and no `git` command is run
+//! (SPEC-instructions.md, "What is read, in order"). With no `.git`
+//! anywhere above, the working directory is the root.
 
 use std::path::{Path, PathBuf};
 
@@ -41,7 +43,10 @@ fn range(ancestors: &[PathBuf]) -> Vec<PathBuf> {
     let mut walked: Vec<PathBuf> = Vec::new();
     for directory in ancestors {
         walked.push(directory.clone());
-        if directory.join(".git").exists() {
+        // Any `.git` entry stops the walk, whatever it is and whether
+        // its target is there: `symlink_metadata` asks about the entry
+        // itself, so a link whose target is gone is one too.
+        if directory.join(".git").symlink_metadata().is_ok() {
             walked.reverse();
             return walked;
         }
@@ -173,5 +178,26 @@ mod tests {
     #[test]
     fn an_empty_list_gives_no_directory() {
         assert!(range(&[]).is_empty());
+    }
+
+    /// A `.git` that is a link whose target is gone still stops the
+    /// walk: two directories up, with a `.git` above it, the walk stops
+    /// at the broken link's directory, and the top one is not in the
+    /// list. A `.git` entry says that a repository starts here even
+    /// when it is broken, and the boundary is there to keep what is
+    /// above out.
+    #[test]
+    fn a_git_link_whose_target_is_gone_still_stops_the_walk() {
+        let dir = TestDir::new();
+        let (top, mid, leaf) = levels(&dir, "broken");
+        std::fs::create_dir(top.join(".git")).expect("the upper .git is made");
+        std::os::unix::fs::symlink(dir.file("nowhere"), mid.join(".git"))
+            .expect("the broken link is made");
+        let found = directories(&leaf);
+        assert_eq!(
+            found,
+            vec![mid, leaf],
+            "the broken link is the root: {found:?}"
+        );
     }
 }
