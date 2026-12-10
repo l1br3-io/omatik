@@ -184,6 +184,17 @@ fn json_mode_equals_the_session_file_and_the_golden_file() {
     assert_eq!(actual, golden, "the run is the golden run");
 }
 
+/// The run's id, from the first event of a JSON-mode run.
+fn run_id_of(text: &str) -> String {
+    let first = text.lines().next().expect("the run wrote events");
+    serde_json::from_str::<serde_json::Value>(first)
+        .expect("the first line is one JSON object")
+        .get("run")
+        .and_then(serde_json::Value::as_str)
+        .expect("the first line names the run")
+        .to_owned()
+}
+
 /// The events of a JSON-mode run, as their lines' JSON objects.
 fn events(text: &str) -> Vec<serde_json::Value> {
     text.lines()
@@ -512,4 +523,178 @@ fn a_max_turns_of_one_with_a_calling_model_exits_four() {
     assert_eq!(outcome.code, 4, "the run stopped at its limit");
     let stdout = String::from_utf8(outcome.stdout).expect("the events are text");
     assert_eq!(the_last_status(&stdout), "limit");
+}
+
+/// Case 9, resume: a second run with `--resume <run id>` starts from
+/// the first run's conversation, its first event names the old run in
+/// `resumed`, and what the model is asked carries the older
+/// conversation.
+#[test]
+fn a_second_run_resumes_from_the_first_ones_conversation() {
+    let world = sandbox();
+    let server = start_server();
+    server.script(text_stream("First answer."));
+    server.script(text_stream("Second answer."));
+    let args = json_run(&server, "Say hello.");
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let first = run_binary(&refs, &[], &world.work, &world.home, b"");
+    assert_eq!(first.code, 0, "the first run completed");
+    let run_id = run_id_of(&String::from_utf8(first.stdout).expect("the events are text"));
+
+    let args = json_run(&server, "What next?");
+    let mut argv: Vec<&str> = Vec::new();
+    for argument in &args {
+        argv.push(argument);
+        if *argument == "json" {
+            argv.push("--resume");
+            argv.push(&run_id);
+        }
+    }
+    let second = run_binary(&argv, &[], &world.work, &world.home, b"");
+    assert_eq!(second.code, 0, "the second run completed");
+
+    let second_events = events(&String::from_utf8(second.stdout).expect("the events are text"));
+    let started = second_events.first().expect("the run starts");
+    assert_eq!(
+        started.get("resumed").and_then(serde_json::Value::as_str),
+        Some(run_id.as_str()),
+        "the first event names the old run: {started}"
+    );
+
+    // What the model is asked: the older conversation, then the new
+    // prompt. The first request was the first run's own.
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2, "one request per turn");
+    let asked = String::from_utf8(requests[1].body.clone()).expect("the body is text");
+    assert!(
+        asked.contains("Say hello.") && asked.contains("First answer."),
+        "the older conversation is in it: {asked}"
+    );
+    assert!(asked.contains("What next?"), "the new prompt is in it");
+}
+
+/// Case 9, continue: `--continue` picks the latest run started in that
+/// directory, and a run that cannot be found is exit 2.
+#[test]
+fn continue_picks_the_latest_run_and_a_missing_run_exits_two() {
+    let world = sandbox();
+    let server = start_server();
+    server.script(text_stream("First answer."));
+    server.script(text_stream("Second answer."));
+    server.script(text_stream("Third answer."));
+    let args = json_run(&server, "First prompt.");
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let first = run_binary(&refs, &[], &world.work, &world.home, b"");
+    assert_eq!(first.code, 0);
+    let args = json_run(&server, "Second prompt.");
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let second = run_binary(&refs, &[], &world.work, &world.home, b"");
+    assert_eq!(second.code, 0);
+    let latest = run_id_of(&String::from_utf8(second.stdout).expect("the events are text"));
+
+    let args = json_run(&server, "Third prompt.");
+    let mut argv: Vec<&str> = Vec::new();
+    for argument in &args {
+        argv.push(argument);
+        if *argument == "json" {
+            argv.push("--continue");
+        }
+    }
+    let third = run_binary(&argv, &[], &world.work, &world.home, b"");
+    assert_eq!(third.code, 0, "the continued run completed");
+    let started = events(&String::from_utf8(third.stdout).expect("the events are text"))
+        .first()
+        .expect("the run starts")
+        .clone();
+    assert_eq!(
+        started.get("resumed").and_then(serde_json::Value::as_str),
+        Some(latest.as_str()),
+        "the latest run is the one continued: {started}"
+    );
+
+    // A run that cannot be found is a usage error: one that is not a
+    // run id, and an empty directory.
+    let missing = run_binary(
+        &[
+            "run",
+            "--model",
+            "test-model",
+            "--base-url",
+            &server_url(&server),
+            "--resume",
+            "not-a-run-id",
+            "Say hello.",
+        ],
+        &[],
+        &world.work,
+        &world.home,
+        b"",
+    );
+    assert_eq!(missing.code, 2);
+    assert!(missing.stdout.is_empty());
+    let empty = run_binary(
+        &[
+            "run",
+            "--format",
+            "json",
+            "--model",
+            "test-model",
+            "--base-url",
+            &server_url(&server),
+            "--continue",
+            "Say hello.",
+        ],
+        &[],
+        &world.home,
+        &world.home,
+        b"",
+    );
+    assert_eq!(empty.code, 2, "no run started in that directory");
+}
+
+/// Case 10: the prompt on standard input, with `-` and with no
+/// argument, gives the same answer as the same prompt given as an
+/// argument.
+#[test]
+fn the_prompt_on_standard_input_gives_the_same_answer_as_the_argument() {
+    let world = sandbox();
+    let server = start_server();
+    server.script(text_stream("All done."));
+    server.script(text_stream("All done."));
+    server.script(text_stream("All done."));
+    let base = vec![
+        "run".to_owned(),
+        "--model".to_owned(),
+        "test-model".to_owned(),
+        "--base-url".to_owned(),
+        server_url(&server),
+    ];
+    let mut as_argument = base.clone();
+    as_argument.push("Say hello.".to_owned());
+    let mut with_dash = base.clone();
+    with_dash.push("-".to_owned());
+    let on_stdin = base;
+
+    let as_argument_refs: Vec<&str> = as_argument.iter().map(String::as_str).collect();
+    let with_dash_refs: Vec<&str> = with_dash.iter().map(String::as_str).collect();
+    let on_stdin_refs: Vec<&str> = on_stdin.iter().map(String::as_str).collect();
+
+    let as_argument = run_binary(&as_argument_refs, &[], &world.work, &world.home, b"");
+    let with_dash = run_binary(
+        &with_dash_refs,
+        &[],
+        &world.work,
+        &world.home,
+        b"Say hello.",
+    );
+    let on_stdin = run_binary(&on_stdin_refs, &[], &world.work, &world.home, b"Say hello.");
+
+    for (name, outcome) in [("with -", &with_dash), ("on stdin", &on_stdin)] {
+        assert_eq!(outcome.code, 0, "{name}: the run completed");
+        assert_eq!(
+            String::from_utf8_lossy(&outcome.stdout),
+            String::from_utf8_lossy(&as_argument.stdout),
+            "{name}: the same answer as the same prompt as an argument"
+        );
+    }
 }

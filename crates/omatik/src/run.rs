@@ -10,8 +10,12 @@ use std::process::ExitCode;
 use std::time::SystemTime;
 
 use omatik_core::adapter::{Cancel, Clock};
-use omatik_core::event::RunStatus;
+use omatik_core::conversation::{Message, Part};
+use omatik_core::event::{
+    Event, Kind, MessageCompleted, Prompt, Role as PromptRole, RunStatus, ToolCall, ToolResult,
+};
 use omatik_core::run::{RunId, RunInput, RunOutput};
+use omatik_store::{SessionStore, StoreError};
 
 use crate::assemble::{Agent, assemble};
 use crate::output::Mode;
@@ -60,6 +64,13 @@ pub enum RunError {
     /// The agent could not be put together.
     #[error(transparent)]
     Assemble(#[from] crate::assemble::AssembleError),
+    /// The run to resume cannot be read: it is not a run id, it is not
+    /// in the store, or no run started in the directory.
+    #[error("this run cannot be resumed: {0}")]
+    Resume(String),
+    /// The store could not open for the run to resume.
+    #[error(transparent)]
+    Store(#[from] StoreError),
     /// The runtime that runs the run could not start.
     #[error("the runtime could not start: {0}")]
     Runtime(#[source] std::io::Error),
@@ -112,24 +123,137 @@ pub fn run(
         });
     }
 
+    // The run to resume, before anything runs: a run that cannot be
+    // found is a usage error. `--resume` names the run; `--continue`
+    // takes the latest one started in the working directory, and with
+    // both, the named one wins.
+    let resumed = if let Some(id) = &request.resume {
+        let store = SessionStore::open(&resolved.home)?;
+        Some(resume_from(&store, id)?)
+    } else if request.continue_latest {
+        let store = SessionStore::open(&resolved.home)?;
+        let summary = store
+            .latest(&resolved.working_directory.display().to_string())?
+            .ok_or_else(|| RunError::Resume("no run started in this directory".to_owned()))?;
+        Some(resume_from(&store, &summary.id)?)
+    } else {
+        None
+    };
+
     let agent = assemble(&resolved, file_text.as_ref(), request.mode, environment)?;
-    run_agent(agent, &prompt, &working_directory)
+    let (conversation, resumed) = resumed
+        .map(|(id, conversation)| (conversation, Some(id)))
+        .unwrap_or_else(|| (Vec::new(), None));
+    run_agent(agent, &prompt, &working_directory, conversation, resumed)
+}
+
+/// The run to start from: its id, and the conversation its events
+/// hold.
+///
+/// # Errors
+/// `RunError::Resume` when the run is not a run id, or cannot be read
+/// from the store.
+fn resume_from(store: &SessionStore, id: &str) -> Result<(RunId, Vec<Message>), RunError> {
+    let events = store
+        .read(id)
+        .map_err(|error| RunError::Resume(error.to_string()))?;
+    let id =
+        RunId::from_text(id).ok_or_else(|| RunError::Resume("it is not a run id".to_owned()))?;
+    Ok((id, conversation_of(&events)))
+}
+
+/// The conversation a stored run ended with, read back from its
+/// events: the user's prompt, then each turn's assistant text and tool
+/// calls, and what came of the calls. The system text is not part of a
+/// stored conversation; the events' text is as it was stored, masked.
+fn conversation_of(events: &[Event]) -> Vec<Message> {
+    let mut conversation = Vec::new();
+    let mut assistant_parts: Vec<Part> = Vec::new();
+    let assistant_is_whole = |conversation: &mut Vec<Message>, parts: &mut Vec<Part>| {
+        if !parts.is_empty() {
+            conversation.push(Message {
+                role: omatik_core::conversation::Role::Assistant,
+                parts: std::mem::take(parts),
+            });
+        }
+    };
+    for event in events {
+        match event.kind() {
+            Kind::Prompt(Prompt {
+                role: PromptRole::User,
+                text,
+            }) => {
+                conversation.push(Message {
+                    role: omatik_core::conversation::Role::User,
+                    parts: vec![Part::Text { text: text.clone() }],
+                });
+            }
+            Kind::MessageCompleted(MessageCompleted { text }) => {
+                if !text.is_empty() {
+                    assistant_parts.push(Part::Text { text: text.clone() });
+                }
+            }
+            Kind::ToolCall(ToolCall {
+                call,
+                tool,
+                arguments,
+            }) => {
+                assistant_parts.push(Part::ToolCall {
+                    call: call.clone(),
+                    tool: tool.clone(),
+                    arguments: arguments.clone(),
+                });
+            }
+            Kind::ToolResult(ToolResult {
+                call,
+                output,
+                error,
+                ..
+            }) => {
+                // The turn's assistant message is whole before its
+                // results arrive.
+                assistant_is_whole(&mut conversation, &mut assistant_parts);
+                conversation.push(Message {
+                    role: omatik_core::conversation::Role::Tool,
+                    parts: vec![Part::ToolResult {
+                        call: call.clone(),
+                        output: output.clone(),
+                        error: error.clone(),
+                    }],
+                });
+            }
+            // The turn is whole: its usage is the last thing it emits.
+            Kind::Usage(_) => {
+                assistant_is_whole(&mut conversation, &mut assistant_parts);
+            }
+            _ => {}
+        }
+    }
+    assistant_is_whole(&mut conversation, &mut assistant_parts);
+    conversation
 }
 
 /// Runs a ready agent on a runtime of several worker threads, with all
 /// of its drivers, and maps how the run ended to the exit code. The
 /// tools' futures need a runtime, and the shell tool's wait after a
 /// command needs more than one thread (question 45, on the owner's
-/// standing word).
-fn run_agent(agent: Agent, prompt: &str, working_directory: &Path) -> Result<ExitCode, RunError> {
+/// standing word). A run that continues one starts from the
+/// conversation read back, and its first event names the older run.
+fn run_agent(
+    agent: Agent,
+    prompt: &str,
+    working_directory: &Path,
+    conversation: Vec<Message>,
+    resumed: Option<RunId>,
+) -> Result<ExitCode, RunError> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .map_err(RunError::Runtime)?;
     let output = runtime.block_on(omatik_core::run::run(RunInput {
         adapters: agent.adapters,
-        conversation: Vec::new(),
-        resumed: None,
+        conversation,
+        resumed,
         prompt: prompt.to_owned(),
         run: RunId::random(),
         cwd: working_directory.display().to_string(),
