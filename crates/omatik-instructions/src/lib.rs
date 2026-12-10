@@ -46,7 +46,11 @@ pub struct ProjectInstructions {
 }
 
 impl ProjectInstructions {
-    /// The piece over one working directory.
+    /// The piece over one working directory. The directory is
+    /// absolute, as `current_dir` gives it; the cli never hands a
+    /// relative one. A relative one is walked at most up to the
+    /// directory the process is in: a relative path has no ancestors
+    /// above that.
     pub fn new(working_directory: PathBuf) -> Self {
         Self { working_directory }
     }
