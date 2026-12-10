@@ -6,6 +6,7 @@
 #![warn(clippy::indexing_slicing, clippy::arithmetic_side_effects)]
 
 use std::ffi::OsStr;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -27,10 +28,7 @@ impl TestDir {
     /// test is not running from a built tree, and the helper says so.
     pub fn new() -> Self {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let name = format!("omatik-tools-{}-{unique}", std::process::id());
-        let path = target_dir().join(name);
-        std::fs::create_dir_all(&path).expect("a fresh temporary directory is created");
+        let path = take_free_dir(next_candidate(&COUNTER), || next_candidate(&COUNTER));
         Self { path }
     }
 
@@ -83,6 +81,32 @@ fn target_dir() -> PathBuf {
         .to_path_buf()
 }
 
+/// The next candidate path for a fresh temporary directory: the shared
+/// `target` directory, a name that carries the process id and the next
+/// value of the counter.
+fn next_candidate(counter: &AtomicU64) -> PathBuf {
+    let unique = counter.fetch_add(1, Ordering::Relaxed);
+    target_dir().join(format!("omatik-tools-{}-{unique}", std::process::id()))
+}
+
+/// Makes the directory at `first`, or, when a name is taken already,
+/// at the next candidate the given source offers, and returns the path
+/// that was made. A run that was killed leaves its directory behind,
+/// and a later process that draws the same process id would share it;
+/// so a name that exists is never used.
+fn take_free_dir(first: PathBuf, mut next: impl FnMut() -> PathBuf) -> PathBuf {
+    let tries = 1_000;
+    let mut candidate = first;
+    for _ in 0..tries {
+        match std::fs::create_dir(&candidate) {
+            Ok(()) => return candidate,
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => candidate = next(),
+            Err(error) => panic!("a fresh temporary directory is created: {error}"),
+        }
+    }
+    panic!("{tries} names for a fresh temporary directory were taken already");
+}
+
 /// Runs one future to its end. The crate has no runtime of its own; a
 /// test brings a current-thread one up for the call.
 pub fn block_on<F: std::future::Future>(future: F) -> F::Output {
@@ -95,7 +119,30 @@ pub fn block_on<F: std::future::Future>(future: F) -> F::Output {
 
 #[cfg(test)]
 mod tests {
-    use super::TestDir;
+    use super::{TestDir, take_free_dir, target_dir};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// A first candidate that exists already is passed over: the taker
+    /// asks for the next candidate and makes the directory there.
+    #[test]
+    fn a_taken_first_candidate_is_passed_over_for_the_next_one() {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let target = target_dir();
+        let name = |n: u64| {
+            target.join(format!("omatik-tools-taken-{}-{n}", std::process::id()))
+        };
+        let first = name(NEXT.fetch_add(1, Ordering::Relaxed));
+        std::fs::create_dir(&first).expect("the test's own directory is made");
+        let second = name(NEXT.fetch_add(1, Ordering::Relaxed));
+        let made = take_free_dir(first.clone(), || second.clone());
+        assert_eq!(
+            made, second,
+            "the directory was made at the taken name {:?}",
+            made
+        );
+        let _ = std::fs::remove_dir_all(&first);
+        let _ = std::fs::remove_dir_all(&second);
+    }
 
     /// A `TestDir`'s path lies under the `target` directory that holds
     /// the test binary, whatever way the finder takes.
