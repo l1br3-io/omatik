@@ -439,4 +439,68 @@ mod tests {
             "the link out is not listed: {found:?}"
         );
     }
+
+    /// A tree with a link in the middle of the range, the same shape
+    /// the `AGENTS.md` tests build: the root, the middle directory
+    /// behind a link, and the working directory under the link.
+    fn a_range_with_a_middle_link(dir: &TestDir) -> (Vec<std::path::PathBuf>, std::path::PathBuf) {
+        let root = dir.file("root");
+        std::fs::create_dir_all(&root).expect("the root is made");
+        std::fs::write(root.join(".git"), "gitdir: elsewhere\n").expect("the .git file is written");
+        let elsewhere = dir.file("elsewhere");
+        std::fs::create_dir_all(&elsewhere).expect("the folder the link names is made");
+        let middle = root.join("between");
+        std::os::unix::fs::symlink(&elsewhere, &middle).expect("the link is made");
+        let working = middle.join("working");
+        std::fs::create_dir_all(&working).expect("the working directory is made");
+        (crate::find::directories(&working), middle)
+    }
+
+    /// A skill in the middle, behind the link, is listed: its real
+    /// path is under the real path of the middle, a directory of the
+    /// range.
+    #[test]
+    fn a_skill_in_a_middle_directory_behind_a_link_is_listed() {
+        let dir = TestDir::new();
+        let (directories, middle) = a_range_with_a_middle_link(&dir);
+        let skill_dir = middle.join(".agents").join("skills").join("greet");
+        std::fs::create_dir_all(&skill_dir).expect("the skill's directory is made");
+        let skill_file = skill_dir.join("SKILL.md");
+        std::fs::write(
+            &skill_file,
+            "---\nname: greet\ndescription: the middle's skill.\n---\n\nbody\n",
+        )
+        .expect("the skill's file is written");
+
+        let found = list(&directories);
+        assert_eq!(
+            found,
+            vec![format!(
+                "- greet: the middle's skill. ({})",
+                skill_file.display()
+            )],
+            "a skill of the range is listed: {found:?}"
+        );
+    }
+
+    /// A `SKILL.md` behind the middle's link that leads to a file
+    /// under no real path of the range is not listed.
+    #[test]
+    fn a_skill_behind_a_middle_link_out_of_the_range_is_not_listed() {
+        let dir = TestDir::new();
+        let (directories, middle) = a_range_with_a_middle_link(&dir);
+        let secret = dir.file("secret.md");
+        std::fs::write(&secret, "the secret's text\n").expect("the file above is written");
+        let skill_dir = middle.join(".agents").join("skills").join("greet");
+        std::fs::create_dir_all(&skill_dir).expect("the skill's directory is made");
+        let skill_file = skill_dir.join("SKILL.md");
+        std::os::unix::fs::symlink(&secret, &skill_file).expect("the link is made");
+
+        let found = list(&directories);
+        assert_eq!(
+            found,
+            Vec::<String>::new(),
+            "the link out is not listed: {found:?}"
+        );
+    }
 }

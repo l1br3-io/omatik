@@ -254,6 +254,64 @@ mod tests {
         );
     }
 
+    /// A tree with a link in the middle of the range: the root, the
+    /// middle directory behind a link to a folder outside the root,
+    /// and the working directory under the link. The three paths of
+    /// the range, top first.
+    fn a_range_with_a_middle_link(dir: &TestDir) -> (Vec<std::path::PathBuf>, std::path::PathBuf) {
+        let root = dir.file("root");
+        std::fs::create_dir_all(&root).expect("the root is made");
+        std::fs::write(root.join(".git"), "gitdir: elsewhere\n").expect("the .git file is written");
+        let elsewhere = dir.file("elsewhere");
+        std::fs::create_dir_all(&elsewhere).expect("the folder the link names is made");
+        let middle = root.join("between");
+        std::os::unix::fs::symlink(&elsewhere, &middle).expect("the link is made");
+        let working = middle.join("working");
+        std::fs::create_dir_all(&working).expect("the working directory is made");
+        (crate::find::directories(&working), middle)
+    }
+
+    /// The middle's own `AGENTS.md` is read, with its text: its real
+    /// path is under the real path of the middle, a directory of the
+    /// range, whatever the two ends' real paths say.
+    #[test]
+    fn an_agents_md_in_a_middle_directory_behind_a_link_is_read() {
+        let dir = TestDir::new();
+        let (directories, middle) = a_range_with_a_middle_link(&dir);
+        let agents = middle.join("AGENTS.md");
+        std::fs::write(&agents, "the middle's text\n").expect("the middle file is written");
+
+        let found = read(&directories);
+        assert_eq!(
+            found,
+            vec![format!("# From: {}\nthe middle's text\n", agents.display())],
+            "a file of the range is read: {found:?}"
+        );
+    }
+
+    /// A link from the middle to a file that is under no real path of
+    /// the range is refused: the header and the outside line.
+    #[test]
+    fn an_agents_md_behind_a_middle_link_out_of_the_range_is_refused() {
+        let dir = TestDir::new();
+        let (directories, middle) = a_range_with_a_middle_link(&dir);
+        let secret = dir.file("secret.txt");
+        std::fs::write(&secret, "the secret's text\n").expect("the file above is written");
+        let agents = middle.join("AGENTS.md");
+        std::os::unix::fs::symlink(&secret, &agents).expect("the link is made");
+
+        let found = read(&directories);
+        assert_eq!(
+            found,
+            vec![format!(
+                "# From: {}\n{}",
+                agents.display(),
+                super::OUTSIDE_NOTE
+            )],
+            "the link out is refused: {found:?}"
+        );
+    }
+
     /// An `AGENTS.md` at the root that is a link to a file above the
     /// root: the header and the outside line, and no word of the
     /// target's text.

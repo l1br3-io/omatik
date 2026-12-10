@@ -59,11 +59,12 @@ fn range(ancestors: &[PathBuf]) -> Vec<PathBuf> {
 }
 
 /// Whether `path` is inside the range, as the disk has it: the real
-/// path of the file, what `canonicalize` gives, is under the real path
-/// of the range's first directory or of its last. Two edges, not one,
-/// because the working directory can lead through a link: it can be
-/// inside while the root, as the disk has it, lies elsewhere. A real
-/// path that cannot be read (a link whose target is gone) is outside.
+/// path of the file, what `canonicalize` gives, is under the real
+/// path of any directory of the range. Any directory, not only the
+/// two ends: a link can sit in the middle of the range, and the
+/// middle's real path is under neither end's, while the files behind
+/// it are the range's own. A real path that cannot be read (a link
+/// whose target is gone) is outside.
 ///
 /// This is where the check lives because this module knows the range;
 /// the two readers call this one function, and the policy judges the
@@ -73,14 +74,11 @@ pub fn contains(directories: &[PathBuf], path: &Path) -> bool {
         Ok(real) => real,
         Err(_) => return false,
     };
-    [directories.first(), directories.last()]
-        .into_iter()
-        .flatten()
-        .any(|edge| {
-            std::fs::canonicalize(edge)
-                .map(|edge| real.starts_with(edge))
-                .unwrap_or(false)
-        })
+    directories.iter().any(|edge| {
+        std::fs::canonicalize(edge)
+            .map(|edge| real.starts_with(edge))
+            .unwrap_or(false)
+    })
 }
 
 #[cfg(test)]
