@@ -774,13 +774,17 @@ fn blocked_hook_setup(store: &FakeStore, reason: Option<&str>) -> (RunInput, Scr
     (request, provider)
 }
 
-/// The `call_1` tool result the model was handed on the turn after the
-/// call, read from the provider's last ask.
+/// The `call_1` tool result the model was handed, found by the call's
+/// id in the provider's last ask.
 fn the_tool_result_the_model_got(provider: &ScriptedProvider) -> Part {
     let asked = provider.asked_with();
     let second = asked.last().expect("the second ask");
-    let tool_message = second.get(2).expect("the tool message");
-    tool_message.parts.first().expect("one part").clone()
+    second
+        .iter()
+        .flat_map(|message| message.parts.iter())
+        .find(|part| matches!(part, Part::ToolResult { call, .. } if call == "call_1"))
+        .expect("the tool result for call_1")
+        .clone()
 }
 
 /// Case 10, a hook blocks a call: the events equal the golden file, and
