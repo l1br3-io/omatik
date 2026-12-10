@@ -7,8 +7,8 @@
 mod harness;
 
 use harness::{
-    FakeModelServer, Piece, RunOutcome, ScriptedResponse, run_binary, sandbox, spawn_binary,
-    start_server, text_stream, tool_call_stream,
+    FakeModelServer, Piece, RunOutcome, ScriptedResponse, run_binary, run_binary_with_environment,
+    sandbox, spawn_binary, start_server, text_stream, tool_call_stream,
 };
 use std::path::Path;
 
@@ -628,6 +628,49 @@ fn the_help_of_max_turns_names_the_default_of_fifty() {
     assert!(
         under.contains("50") && under.contains("by default"),
         "the flag's own text names the default: {under}"
+    );
+}
+
+/// With only `HOME` set, and no `OMATIK_HOME`, the session is at
+/// `<home>/.omatik/sessions/<run id>.jsonl`, and no `sessions`
+/// directory is directly under `<home>`. The child's environment is
+/// the test's own: `HOME` at a directory of the test's, a literal
+/// `PATH`, nothing else.
+#[test]
+fn with_only_home_set_the_session_is_at_omatik_under_home() {
+    let world = sandbox();
+    let server = start_server();
+    server.script(text_stream("All done."));
+    let outcome = run_binary_with_environment(
+        &[
+            "run",
+            "--format",
+            "json",
+            "--model",
+            "test-model",
+            "--base-url",
+            &server_url(&server),
+            "Say hello.",
+        ],
+        &[("HOME".to_owned(), world.home.display().to_string())],
+        &world.work,
+        b"",
+    );
+
+    assert_eq!(outcome.code, 0, "the run completed: {:?}", outcome.stderr);
+    let run_id = run_id_of(&String::from_utf8(outcome.stdout).expect("the events are text"));
+    let session = std::fs::read_to_string(
+        world
+            .home
+            .join(".omatik")
+            .join("sessions")
+            .join(format!("{run_id}.jsonl")),
+    )
+    .expect("the session file is at <home>/.omatik/sessions");
+    assert!(session.contains("\"run.started\""), "the session is there");
+    assert!(
+        !world.home.join("sessions").exists(),
+        "no sessions directory directly under <home>"
     );
 }
 

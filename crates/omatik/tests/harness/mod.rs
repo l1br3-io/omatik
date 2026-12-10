@@ -179,14 +179,46 @@ pub fn run_binary(
     home: &Path,
     stdin: &[u8],
 ) -> RunOutcome {
+    let mut environment = vec![("OMATIK_HOME".to_owned(), home.display().to_string())];
+    environment.extend(env.iter().cloned());
+    run_binary_with_environment(args, &environment, work, stdin)
+}
+
+/// Starts the binary and hands it back running, with the environment
+/// run_binary builds and the bytes of standard input written and
+/// closed. A test that signals the child takes this one, waits for it
+/// with its own handle, and reads its output after it has ended.
+pub fn spawn_binary(
+    args: &[&str],
+    env: &[(String, String)],
+    work: &Path,
+    home: &Path,
+    stdin: &[u8],
+) -> std::process::Child {
+    let mut environment = vec![("OMATIK_HOME".to_owned(), home.display().to_string())];
+    environment.extend(env.iter().cloned());
+    spawn_binary_with_environment(args, &environment, work, stdin)
+}
+
+/// Starts the binary and waits for it to end, with the environment the
+/// test passes as the whole environment of the child, plus the literal
+/// `PATH`. A test that names where the home directory is itself, or
+/// names none of it, takes this one. Nothing of the machine's
+/// environment reaches the child, and no variable of the machine is
+/// read.
+pub fn run_binary_with_environment(
+    args: &[&str],
+    environment: &[(String, String)],
+    work: &Path,
+    stdin: &[u8],
+) -> RunOutcome {
     let mut command = Command::new(omatik_bin());
     command.args(args).current_dir(work);
     command.env_clear();
-    command.env("OMATIK_HOME", home);
     // A literal, not a variable of the machine: a shell command a later
     // task runs through the `shell` tool finds /bin/sh by it.
     command.env("PATH", "/bin:/usr/bin");
-    for (name, value) in env {
+    for (name, value) in environment {
         command.env(name, value);
     }
     command
@@ -212,22 +244,21 @@ pub fn run_binary(
 }
 
 /// Starts the binary and hands it back running, with the environment
-/// run_binary builds and the bytes of standard input written and
-/// closed. A test that signals the child takes this one, waits for it
-/// with its own handle, and reads its output after it has ended.
-pub fn spawn_binary(
+/// run_binary_with_environment builds and the bytes of standard input
+/// written and closed. A test that signals the child takes this one,
+/// waits for it with its own handle, and reads its output after it has
+/// ended.
+pub fn spawn_binary_with_environment(
     args: &[&str],
-    env: &[(String, String)],
+    environment: &[(String, String)],
     work: &Path,
-    home: &Path,
     stdin: &[u8],
 ) -> std::process::Child {
     let mut command = Command::new(omatik_bin());
     command.args(args).current_dir(work);
     command.env_clear();
-    command.env("OMATIK_HOME", home);
     command.env("PATH", "/bin:/usr/bin");
-    for (name, value) in env {
+    for (name, value) in environment {
         command.env(name, value);
     }
     command

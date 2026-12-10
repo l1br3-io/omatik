@@ -19,6 +19,7 @@
 
 use std::path::{Path, PathBuf};
 
+use omatik_store::StoreError;
 use serde::Deserialize;
 
 /// What went wrong while resolving the settings, or while reading
@@ -182,7 +183,14 @@ pub fn resolve(
         .max_turns
         .or(file.max_turns)
         .unwrap_or(DEFAULT_MAX_TURNS);
-    let home = home_of(&env_value)?;
+    // The rule of where runs are kept lives in the store: `OMATIK_HOME`
+    // when the lookup has it, else `.omatik` under `HOME`, else no home
+    // directory. The store hands back no other error for it, and its
+    // message is this one.
+    let home = match omatik_store::paths::default_dir(&env_value) {
+        Ok(home) => home,
+        Err(_) => return Err(SettingsError::NoHomeDirectory),
+    };
     let (working_directory, policy_path) = paths(flags, current_directory);
     Ok(Settings {
         model,
@@ -196,17 +204,7 @@ pub fn resolve(
     })
 }
 
-/// The home directory runs are kept at: `OMATIK_HOME` when the lookup
-/// has it, else `HOME`, else an error. An empty value is not set.
-fn home_of(env: &impl Fn(&str) -> Option<String>) -> Result<PathBuf, SettingsError> {
-    env("OMATIK_HOME")
-        .or_else(|| env("HOME"))
-        .map(PathBuf::from)
-        .ok_or(SettingsError::NoHomeDirectory)
-}
-
-/// The run's working directory, made absolute, and the policy file to
-/// read: what the flags and the current directory make of the two
+/// The run's working directory, made absolute, and the policy file to/// read: what the flags and the current directory make of the two
 /// paths. The run command calls this before it resolves, to read the
 /// policy file once, and [`resolve`] calls it again for its own
 /// settings; both read the same two paths, from the same two inputs.
@@ -757,10 +755,10 @@ mod tests {
         assert_eq!(settings.api_key, None, "no variable, no key");
     }
 
-    /// The home directory is `OMATIK_HOME`, else `HOME`, else an error.
-    /// An empty value is not set.
+    /// The home directory is `OMATIK_HOME`, else `.omatik` under `HOME`,
+    /// else an error. An empty value is not set.
     #[test]
-    fn the_home_directory_is_omatik_home_then_home() {
+    fn the_home_directory_is_omatik_home_then_omatik_under_home() {
         let env = |name: &str| match name {
             "OMATIK_HOME" => Some("/data/omatik".to_owned()),
             "HOME" => Some("/home/me".to_owned()),
@@ -788,7 +786,7 @@ mod tests {
             home_only,
         )
         .expect("the settings resolve");
-        assert_eq!(settings.home, PathBuf::from("/home/me"));
+        assert_eq!(settings.home, PathBuf::from("/home/me").join(".omatik"));
 
         let error = resolve(
             &flags_with_model(),
@@ -812,7 +810,7 @@ mod tests {
             empty_omatik,
         )
         .expect("an empty OMATIK_HOME is not set");
-        assert_eq!(settings.home, PathBuf::from("/home/me"));
+        assert_eq!(settings.home, PathBuf::from("/home/me").join(".omatik"));
     }
 
     /// The run's working directory handed on is absolute: with no

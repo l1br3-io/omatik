@@ -109,8 +109,8 @@ and the next place is read.
   [Models](models.md).
 - `max_turns` comes from `--max-turns`, then `max_turns` in
   `omatik.toml`, and is 50 by default.
-- Where runs are kept is `OMATIK_HOME`, then `HOME`. Without either,
-  there is no place to keep a run, and the run stops.
+- Where runs are kept is `OMATIK_HOME`, else `.omatik` under `HOME`.
+  Without either, there is no place to keep a run, and the run stops.
 - The policy file is `--policy`, else `omatik.toml` in the run's
   working directory; with no file, the defaults stand.
 - The run's working directory is `--cwd`, else the current directory,
