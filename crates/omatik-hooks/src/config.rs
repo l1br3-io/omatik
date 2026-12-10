@@ -188,8 +188,10 @@ fn hook_from_table(mut table: toml::Table, number: u32) -> Result<Hook, HooksErr
     let command = match table.remove("command") {
         None => return Err(HooksError::MissingCommand { index: number }),
         Some(value) => match value.as_str() {
-            Some(command) => command.to_owned(),
-            None => return Err(HooksError::BadCommand { index: number }),
+            // A command that is empty or blank names nothing, and is
+            // refused like one that is missing.
+            Some(command) if !command.trim().is_empty() => command.to_owned(),
+            _ => return Err(HooksError::BadCommand { index: number }),
         },
     };
     let timeout_s = match table.remove("timeout_s") {
@@ -361,5 +363,18 @@ command = \"echo hi\"
         let error = HookList::parse(text).expect_err("a word is not a time limit");
         assert!(matches!(error, HooksError::BadTimeout { .. }), "{error}");
         assert!(error.to_string().contains("hook 1"), "{error}");
+    }
+
+    /// A `command` that is empty or blank names nothing, and is
+    /// refused like one that is missing.
+    #[test]
+    fn an_empty_or_blank_command_is_refused() {
+        for command in ["", "   "] {
+            let text =
+                format!("[[hooks]]\nevent = \"before_tool\"\ncommand = \"{command}\"\n");
+            let error = HookList::parse(&text).expect_err("a blank command is refused");
+            assert!(matches!(error, HooksError::BadCommand { .. }), "{error}");
+            assert!(error.to_string().contains("hook 1"), "{error}");
+        }
     }
 }
