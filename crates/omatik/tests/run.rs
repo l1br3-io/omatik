@@ -6,7 +6,9 @@
 
 mod harness;
 
-use harness::{FakeModelServer, RunOutcome, run_binary, sandbox, start_server, text_stream};
+use harness::{
+    FakeModelServer, RunOutcome, run_binary, sandbox, start_server, text_stream, tool_call_stream,
+};
 use std::path::Path;
 
 /// Runs the binary in a fresh world, with nothing on standard input and
@@ -168,12 +170,175 @@ fn json_mode_equals_the_session_file_and_the_golden_file() {
         .and_then(serde_json::Value::as_str)
         .expect("the first line names the run")
         .to_owned();
-    let session = std::fs::read_to_string(world.home.join("sessions").join(format!("{run_id}.jsonl")))
-        .expect("the session file is there");
-    assert_eq!(stdout, session, "the events and the session are the same bytes");
+    let session =
+        std::fs::read_to_string(world.home.join("sessions").join(format!("{run_id}.jsonl")))
+            .expect("the session file is there");
+    assert_eq!(
+        stdout, session,
+        "the events and the session are the same bytes"
+    );
 
     // The golden file, once the varying values are placeholders.
     let actual = placeholders(&stdout, &run_id, &world.work);
     let golden = include_str!("golden/plain.jsonl");
     assert_eq!(actual, golden, "the run is the golden run");
+}
+
+/// The events of a JSON-mode run, as their lines' JSON objects.
+fn events(text: &str) -> Vec<serde_json::Value> {
+    text.lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("an event line"))
+        .collect()
+}
+
+/// The first event of a kind, or none.
+fn event_of<'a>(events: &'a [serde_json::Value], kind: &str) -> Option<&'a serde_json::Value> {
+    events
+        .iter()
+        .find(|event| event.get("kind").and_then(serde_json::Value::as_str) == Some(kind))
+}
+
+/// The flags every run against the fake server carries, JSON mode.
+fn json_run(server: &FakeModelServer, prompt: &str) -> Vec<String> {
+    vec![
+        "run".to_owned(),
+        "--format".to_owned(),
+        "json".to_owned(),
+        "--model".to_owned(),
+        "test-model".to_owned(),
+        "--base-url".to_owned(),
+        server_url(server),
+        prompt.to_owned(),
+    ]
+}
+
+/// Case 3: a call that a rule allows runs, and the exit code is 0. The
+/// `tool.result` event shows what the command wrote, so the call ran.
+#[test]
+fn a_call_a_rule_allows_runs_and_exits_zero() {
+    let world = sandbox();
+    let server = start_server();
+    server.script(tool_call_stream(
+        "call_1",
+        "shell",
+        r#"{"command":"echo through"}"#,
+    ));
+    server.script(text_stream("All done."));
+    std::fs::write(
+        world.work.join("omatik.toml"),
+        "[[rules]]\ntool = \"shell\"\ncommand = \"echo *\"\ndecision = \"allow\"\n",
+    )
+    .expect("the test's omatik.toml is written");
+    let args = json_run(&server, "Run the echo.");
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let outcome = run_binary(&refs, &[], &world.work, &world.home, b"");
+
+    assert_eq!(
+        outcome.code, 0,
+        "the call was allowed: {:?}",
+        outcome.stderr
+    );
+    let run_events = events(&String::from_utf8(outcome.stdout).expect("the events are text"));
+    let result = event_of(&run_events, "tool.result").expect("the call ran");
+    let output = result
+        .get("output")
+        .and_then(serde_json::Value::as_str)
+        .expect("an output");
+    assert!(
+        output.contains("through") && output.contains("exit status: 0"),
+        "the command ran: {output:?}"
+    );
+    assert_eq!(
+        result.get("allowed_by").and_then(serde_json::Value::as_str),
+        Some("rule"),
+        "a rule allowed it: {result}"
+    );
+}
+
+/// Case 4: a call that needs an answer, with nobody there. Exit 3, and
+/// `tool.denied` with `by: "ask"` is in the events; the run goes on
+/// with the model's answer and completes.
+#[test]
+fn a_call_that_needs_an_answer_with_nobody_there_exits_three() {
+    let world = sandbox();
+    let server = start_server();
+    server.script(tool_call_stream(
+        "call_1",
+        "shell",
+        r#"{"command":"rm -rf build"}"#,
+    ));
+    server.script(text_stream("The call was denied, so I stopped."));
+    let args = json_run(&server, "Clean the build.");
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let outcome = run_binary(&refs, &[], &world.work, &world.home, b"");
+
+    assert_eq!(outcome.code, 3, "a call was denied");
+    let run_events = events(&String::from_utf8(outcome.stdout).expect("the events are text"));
+    let denied = event_of(&run_events, "tool.denied").expect("the denial is in the events");
+    assert_eq!(
+        denied.get("by").and_then(serde_json::Value::as_str),
+        Some("ask"),
+        "nobody answered: {denied}"
+    );
+    let completed = event_of(&run_events, "run.completed").expect("the run completed");
+    assert_eq!(
+        completed.get("status").and_then(serde_json::Value::as_str),
+        Some("completed"),
+        "the run went on: {completed}"
+    );
+    assert_eq!(
+        completed.get("denied").and_then(serde_json::Value::as_u64),
+        Some(1)
+    );
+}
+
+/// Case 11: the fake model asks for `shell` with a command that reads
+/// the key's variable. The output has no key, and the command saw no
+/// key to print.
+#[test]
+fn the_key_is_not_in_what_a_command_sees() {
+    let world = sandbox();
+    let server = start_server();
+    let key = "a-test-key-value";
+    server.script(tool_call_stream(
+        "call_1",
+        "shell",
+        r#"{"command":"printenv OMATIK_API_KEY"}"#,
+    ));
+    server.script(text_stream("I could not see the key."));
+    // The command runs only when a rule allows it, so the test writes
+    // the same rule case 3 does, for this command.
+    std::fs::write(
+        world.work.join("omatik.toml"),
+        "[[rules]]\ntool = \"shell\"\ncommand = \"printenv *\"\ndecision = \"allow\"\n",
+    )
+    .expect("the test's omatik.toml is written");
+    let args = json_run(&server, "What is the key?");
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let outcome = run_binary(
+        &refs,
+        &[("OMATIK_API_KEY".to_owned(), key.to_owned())],
+        &world.work,
+        &world.home,
+        b"",
+    );
+
+    assert_eq!(outcome.code, 0, "the command ran: {:?}", outcome.stderr);
+    let stdout = String::from_utf8(outcome.stdout).expect("the events are text");
+    assert!(!stdout.contains(key), "no key in the events: {stdout}");
+    let run_events = events(&stdout);
+    let result = event_of(&run_events, "tool.result").expect("the call ran");
+    let output = result
+        .get("output")
+        .and_then(serde_json::Value::as_str)
+        .expect("an output");
+    assert!(
+        output.contains("exit status: 1"),
+        "printenv found nothing: {output:?}"
+    );
+    assert!(!output.contains(key), "no key in what the command wrote");
+    assert!(
+        !output.contains("***"),
+        "the mask had nothing to hide: {output:?}"
+    );
 }

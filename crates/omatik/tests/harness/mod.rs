@@ -238,6 +238,43 @@ fn usage_chunk(input: u64, output: u64) -> Vec<u8> {
     format!("data: {payload}\n\n").into_bytes()
 }
 
+/// A streamed turn that asks for one tool call: the id and the tool as
+/// the model spelled them, the arguments as the JSON text the wire
+/// carries, and the usage of the turn.
+pub fn tool_call_stream(call: &str, tool: &str, arguments: &str) -> ScriptedResponse {
+    let payload = serde_json::json!({
+        "choices": [{
+            "delta": {
+                "tool_calls": [{
+                    "index": 0,
+                    "id": call,
+                    "function": { "name": tool, "arguments": arguments },
+                }],
+            },
+        }],
+    });
+    ScriptedResponse {
+        before: Duration::ZERO,
+        abort: false,
+        status: 200,
+        headers: vec![("content-type".to_owned(), "text/event-stream".to_owned())],
+        body: vec![
+            Piece {
+                delay: Duration::ZERO,
+                bytes: format!("data: {payload}\n\n").into_bytes(),
+            },
+            Piece {
+                delay: Duration::ZERO,
+                bytes: usage_chunk(1304, 150),
+            },
+            Piece {
+                delay: Duration::ZERO,
+                bytes: b"data: [DONE]\n\n".to_vec(),
+            },
+        ],
+    }
+}
+
 /// A plain streamed answer: one chunk with the whole text, the usage of
 /// the turn, and the end mark. The usage is the numbers of the example
 /// in the `cli` spec, so the golden file of a run reads like it.
