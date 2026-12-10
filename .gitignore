@@ -1,5 +1,5 @@
 # Local spec/task working state — per checkout, never committed (owner ruling, 2026-11-19)
-SPEC*.md
+/SPEC*.md
 /tasks/
 
 # Downloaded survey binaries and source clones — reference only, read by path
