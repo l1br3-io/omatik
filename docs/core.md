@@ -78,9 +78,9 @@ Any adapter except the provider, the tools and the store can be left out.
 6. Each call, one at a time, in the order the model gave them. `Policy`
    says allow, ask or deny. An allow runs the hooks at `before_tool`,
    handing them the run's cancel flag as the tool gets it — a block ends
-   the matter with `tool.denied`, by `hook`, and the hook's own text is
-   the reason, an empty or blank one counting as none — and then the
-   tool,
+   the matter with `tool.denied`, by `hook`, and the first blocking
+   hook's own text is the reason, an empty or blank one counting as
+   none — and then the tool,
    inside its time limit, and `tool.result`. An ask writes
    `permission.asked`, hands the question to `Ask`, and writes
    `permission.answered`; the answer runs the call or denies it, and with
@@ -89,9 +89,11 @@ Any adapter except the provider, the tools and the store can be left out.
    given a result that says so, and the run goes on.
 7. `usage` for the turn, the turn added to the conversation, and back to
    step 3.
-8. At the turn limit the run ends with status `limit`; a set cancel flag
-   ends it with status `stopped`, and a call whose hooks were cut by a
-   cancel does not run. The hooks at `run_finished`, and
+8. At the turn limit the run ends with status `limit`; a cancel the run
+   sees on its way ends it with status `stopped`, and a call whose hooks
+   were cut by a cancel does not run. The status is decided before the
+   hooks at `run_finished` are asked, so a flag one of them sets keeps
+   the status as it is. The hooks at `run_finished`, and
    `run.completed`, last of all. A run that fails runs no hook at
    `run_finished`.
 
