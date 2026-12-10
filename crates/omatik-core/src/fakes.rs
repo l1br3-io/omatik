@@ -23,7 +23,7 @@ use crate::adapter::{
     Tools, ToolsReady, Turn, TurnItem,
 };
 use crate::conversation::Message;
-use crate::event::{Answer, Event};
+use crate::event::{Answer, Event, Kind};
 
 /// A shared log of arrivals, for a test that needs the order of events
 /// across the store and the sinks.
@@ -583,8 +583,19 @@ pub struct RecordingSink {
     takes: Arc<AtomicU64>,
     fail_from: Option<u64>,
     fail_on: Option<u64>,
+    /// The first event of a kind this sink refuses.
+    refuse: Option<Refusal>,
     gate: Option<Arc<AtomicBool>>,
     journal: Option<Journal>,
+}
+
+/// The first event of a kind a sink refuses: the label names the event
+/// in the refusal, and the flag says the refusal has been spent.
+#[derive(Debug, Clone)]
+struct Refusal {
+    spent: Arc<AtomicBool>,
+    label: &'static str,
+    of_kind: fn(&Kind) -> bool,
 }
 
 impl RecordingSink {
@@ -596,6 +607,7 @@ impl RecordingSink {
             takes: Arc::new(AtomicU64::new(0)),
             fail_from: None,
             fail_on: None,
+            refuse: None,
             gate: None,
             journal: None,
         }
@@ -616,6 +628,19 @@ impl RecordingSink {
             fail_on: Some(ordinal),
             ..self
         }
+    }
+
+    /// The sink refuses the first event of this kind it is handed — the
+    /// label names it in the refusal — and takes again from the next one
+    /// on. Refusal by kind, not by the count of takes: an event added to
+    /// the run cannot move the refusal onto another event.
+    pub fn refusing_first_of(mut self, label: &'static str, of_kind: fn(&Kind) -> bool) -> Self {
+        self.refuse = Some(Refusal {
+            spent: Arc::new(AtomicBool::new(false)),
+            label,
+            of_kind,
+        });
+        self
     }
 
     /// The sink does not finish taking an event until this flag is set.
@@ -646,6 +671,15 @@ impl EventSink for RecordingSink {
             return Box::pin(std::future::ready(Err(AdapterError::new(format!(
                 "sink {} could not take event {ordinal}",
                 self.name
+            )))));
+        }
+        if let Some(refusal) = &self.refuse
+            && (refusal.of_kind)(event.kind())
+            && !refusal.spent.swap(true, Ordering::Relaxed)
+        {
+            return Box::pin(std::future::ready(Err(AdapterError::new(format!(
+                "sink {} could not take the {}",
+                self.name, refusal.label
             )))));
         }
         let name = self.name.to_owned();

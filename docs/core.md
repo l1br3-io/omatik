@@ -94,8 +94,9 @@ Any adapter except the provider, the tools and the store can be left out.
    were cut by a cancel does not run. The status is decided before the
    hooks at `run_finished` are asked, so a flag one of them sets keeps
    the status as it is. The hooks at `run_finished`, and
-   `run.completed`, last of all. A run that fails runs no hook at
-   `run_finished`.
+   `run.completed`, last of all. A run that fails asks the same hooks at
+   `run_finished` before its last two events, once it has started, and
+   nothing they do there keeps the failure from being reported.
 
 Every event goes to the store first, then to every sink, and the next step
 waits until all of them have taken it. A store that cannot write stops the
