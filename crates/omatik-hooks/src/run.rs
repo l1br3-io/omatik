@@ -1251,4 +1251,23 @@ mod tests {
         }
         assert!(gone, "the sleep is gone");
     }
+
+    /// A hook that ends by a signal is an error: never a block, and
+    /// never a go-on. Here the hook kills its own shell with TERM.
+    #[test]
+    fn a_hook_killed_by_a_signal_is_an_error() {
+        let dir = TestDir::new();
+        let hook = Hook {
+            event: Moment::BeforeTool,
+            command: String::from("kill -s TERM $$"),
+            timeout_s: 30,
+        };
+        let ran = block_on(run_one(&hook, dir.path(), &[], b"{}", &Cancel::new()));
+        assert!(!ran.blocked, "a signal is an error, never a block");
+        let reason = ran.reason.expect("a signal is an error");
+        assert!(
+            reason.contains("signal"),
+            "the reason names the signal: {reason}"
+        );
+    }
 }
