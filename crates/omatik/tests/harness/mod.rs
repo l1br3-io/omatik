@@ -217,9 +217,26 @@ pub fn spawn_binary(
     home: &Path,
     stdin: &[u8],
 ) -> std::process::Child {
-    let mut environment = vec![("OMATIK_HOME".to_owned(), home.display().to_string())];
-    environment.extend(env.iter().cloned());
-    spawn_binary_with_environment(args, &environment, work, stdin)
+    let mut command = Command::new(omatik_bin());
+    command.args(args).current_dir(work);
+    command.env_clear();
+    command.env("OMATIK_HOME", home);
+    command.env("PATH", "/bin:/usr/bin");
+    for (name, value) in env {
+        command.env(name, value);
+    }
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().expect("the binary starts");
+    child
+        .stdin
+        .take()
+        .expect("standard input is piped")
+        .write_all(stdin)
+        .expect("the prompt is written");
+    child
 }
 
 /// Starts the binary and waits for it to end, with the environment the
@@ -263,38 +280,6 @@ pub fn run_binary_with_environment(
         stdout: output.stdout,
         stderr: output.stderr,
     }
-}
-
-/// Starts the binary and hands it back running, with the environment
-/// run_binary_with_environment builds and the bytes of standard input
-/// written and closed. A test that signals the child takes this one,
-/// waits for it with its own handle, and reads its output after it has
-/// ended.
-pub fn spawn_binary_with_environment(
-    args: &[&str],
-    environment: &[(String, String)],
-    work: &Path,
-    stdin: &[u8],
-) -> std::process::Child {
-    let mut command = Command::new(omatik_bin());
-    command.args(args).current_dir(work);
-    command.env_clear();
-    command.env("PATH", "/bin:/usr/bin");
-    for (name, value) in environment {
-        command.env(name, value);
-    }
-    command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = command.spawn().expect("the binary starts");
-    child
-        .stdin
-        .take()
-        .expect("standard input is piped")
-        .write_all(stdin)
-        .expect("the prompt is written");
-    child
 }
 
 /// Starts the fake model server: 127.0.0.1, a port it took itself, and
