@@ -613,6 +613,44 @@ mod tests {
         assert!(shown.contains("bin.txt"), "{shown}");
     }
 
+    /// The edge of the binary scan: a NUL as the last byte of the first
+    /// 8 KiB is refused. The spec and the page promise exactly that (a
+    /// NUL byte in the first 8 KiB makes the file binary). The sizes
+    /// here are literals, so a window that moves moves against this
+    /// fixed edge.
+    #[test]
+    fn a_nul_as_the_last_byte_of_the_first_window_is_refused() {
+        let dir = TestDir::new();
+        let path = dir.file("edge.txt");
+        let mut content = vec![b'x'; 8_191];
+        content.push(0);
+        std::fs::write(&path, &content).expect("the test file is written");
+        let error = read(&dir, serde_json::json!({ "path": "edge.txt" }))
+            .expect_err("a NUL in the first 8 KiB is not read");
+        let shown = error.to_string();
+        assert!(shown.contains("binary"), "{shown}");
+    }
+
+    /// The other side of the edge: a NUL one byte past the window is
+    /// not what makes the file binary. The spec and the page promise a
+    /// refusal for a NUL in the first 8 KiB, and nothing for one past
+    /// it; what the code does is read the file as text, and the NUL
+    /// comes back as the character it is in UTF-8. This pins that.
+    #[test]
+    fn a_nul_one_byte_past_the_window_does_not_make_the_file_binary() {
+        let dir = TestDir::new();
+        let path = dir.file("past.txt");
+        let mut content = vec![b'x'; 8_192];
+        content.push(0);
+        std::fs::write(&path, &content).expect("the test file is written");
+        let answer = read(&dir, serde_json::json!({ "path": "past.txt" }))
+            .expect("a NUL past the window is not a refusal");
+        assert_eq!(answer.error, None);
+        assert!(!answer.truncated);
+        let expected = format!("1: {}\u{0}\n", "x".repeat(8_192));
+        assert_eq!(answer.output, expected);
+    }
+
     /// Text that is not UTF-8 is refused.
     #[test]
     fn a_file_that_is_not_utf8_is_an_error() {
