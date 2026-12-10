@@ -95,11 +95,7 @@ fn main() -> ExitCode {
             // prints the line of the file that failed, and a control of
             // direction in it must not read as something else.
             let line = format!("omatik: {error}");
-            if err_is_terminal {
-                eprintln!("{}", omatik::output::escape_for_terminal(&line));
-            } else {
-                eprintln!("{line}");
-            }
+            eprintln!("{}", omatik::output::for_stream(&line, err_is_terminal));
             ExitCode::from(2)
         }
     }

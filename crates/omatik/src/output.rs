@@ -288,6 +288,18 @@ pub fn escape_for_terminal(text: &str) -> Cow<'_, str> {
     Cow::Owned(escaped)
 }
 
+/// The line a stream gets: escaped when the stream is a terminal, and
+/// the bytes as they came to anything else. The one place the branch
+/// lives; the usage error of `main` and the warnings of the run write
+/// their lines through it, the way the sink does.
+pub fn for_stream(text: &str, is_terminal: bool) -> Cow<'_, str> {
+    if is_terminal {
+        escape_for_terminal(text)
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
 /// A cost in millionths of a dollar, as dollars with the six decimals
 /// the millionths name exactly: 286 is `$0.000286`.
 fn dollars(cost: u64) -> String {
@@ -296,7 +308,7 @@ fn dollars(cost: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{JsonSink, TextSink, dollars, escape_for_terminal};
+    use super::{JsonSink, TextSink, dollars, escape_for_terminal, for_stream};
     use omatik_core::event::EXAMPLE_RUN;
     use omatik_core::event::{Event, EventError, Kind, MessageDelta};
     use omatik_core::prelude::EventSink;
@@ -605,6 +617,24 @@ mod tests {
         assert!(
             error.to_string().contains("standard output"),
             "the error says which stream: {error}"
+        );
+    }
+
+    /// The care a stream takes, in one function: to a terminal a
+    /// control of direction comes out as `\u202e`, to a file the bytes
+    /// are the ones that went in.
+    #[test]
+    fn for_stream_escapes_to_a_terminal_and_is_raw_to_a_file() {
+        let text = "the line: \u{202e}reversed \u{1b}[31m";
+        assert_eq!(
+            for_stream(text, true),
+            "the line: \\u202ereversed \\u001b[31m",
+            "to a terminal the controls are written as \\u and four digits"
+        );
+        assert_eq!(
+            for_stream(text, false),
+            text,
+            "to a file the bytes are the ones that went in"
         );
     }
 

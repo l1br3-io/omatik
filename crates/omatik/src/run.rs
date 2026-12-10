@@ -187,12 +187,7 @@ fn write_warnings<W: std::io::Write>(
         // as something else. A line break and a tab pass, so a message
         // of a few lines stays a few lines.
         let line = format!("omatik: {warning}");
-        let line = if err_is_terminal {
-            crate::output::escape_for_terminal(&line).into_owned()
-        } else {
-            line
-        };
-        writeln!(err, "{line}")?;
+        writeln!(err, "{}", crate::output::for_stream(&line, err_is_terminal))?;
     }
     Ok(())
 }
