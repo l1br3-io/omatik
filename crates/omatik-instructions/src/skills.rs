@@ -114,7 +114,10 @@ fn front_matter(bytes: &[u8]) -> Option<String> {
 fn named(text: &str) -> (Option<String>, Option<String>) {
     let mut name: Option<String> = None;
     let mut description: Option<String> = None;
-    let mut lines = text.lines();
+    // Peekable, because a block must look at the line it stops at
+    // without eating it: that line is the next key, or the closing
+    // marker, and the walk reads it as what it is.
+    let mut lines = text.lines().peekable();
     while let Some(line) = lines.next() {
         if name.is_none()
             && let Some(value) = line.strip_prefix("name:")
@@ -136,7 +139,10 @@ fn named(text: &str) -> (Option<String>, Option<String>) {
 /// lines that follow it, and anything else is the line's own value.
 /// The one function both keys go through, so `name:` takes the same
 /// shapes `description:` does.
-fn value_at<'a>(value: &str, lines: &mut impl Iterator<Item = &'a str>) -> Option<String> {
+fn value_at<'a, I: Iterator<Item = &'a str>>(
+    value: &str,
+    lines: &mut std::iter::Peekable<I>,
+) -> Option<String> {
     match is_block_marker(value.trim()) {
         true => block(lines),
         false => value_of(value),
@@ -171,9 +177,11 @@ fn is_block_marker(value: &str) -> bool {
 /// The lines that follow a block marker, up to the closing marker or a
 /// line that starts a key: each trimmed, the empty ones dropped,
 /// joined with one space. No description when the block holds no line.
-fn block<'a, I: Iterator<Item = &'a str>>(lines: &mut I) -> Option<String> {
+/// The line the block stops at is only peeked at, not eaten: it is
+/// read as what it is, a key or the closing marker.
+fn block<'a, I: Iterator<Item = &'a str>>(lines: &mut std::iter::Peekable<I>) -> Option<String> {
     let mut parts: Vec<&str> = Vec::new();
-    for line in lines.by_ref() {
+    while let Some(line) = lines.peek() {
         let trimmed = line.trim();
         if trimmed == "---"
             || (!line.starts_with(' ') && !line.starts_with('\t') && !trimmed.is_empty())
@@ -183,6 +191,7 @@ fn block<'a, I: Iterator<Item = &'a str>>(lines: &mut I) -> Option<String> {
         if !trimmed.is_empty() {
             parts.push(trimmed);
         }
+        lines.next();
     }
     match parts.is_empty() {
         true => None,
@@ -353,6 +362,51 @@ mod tests {
             found,
             vec![format!("- the folded name ({})", path.display())],
             "the block under the name: {found:?}"
+        );
+    }
+
+    /// A block does not eat the key line it stops at: a folded
+    /// description followed by `name: greet` lists the skill under
+    /// `greet`, with the description, not under its folder's name.
+    #[test]
+    fn a_block_leaves_the_key_line_after_it() {
+        let dir = TestDir::new();
+        let root = dir.file("root");
+        let path = skill(
+            &root,
+            "misnamed",
+            b"---\ndescription: >\n  The description of the skill.\nname: greet\n---\n\nbody\n",
+        );
+        let found = list(&[root]);
+        assert_eq!(
+            found,
+            vec![format!(
+                "- greet: The description of the skill. ({})",
+                path.display()
+            )],
+            "the key line after the block is read: {found:?}"
+        );
+    }
+
+    /// The same the other way round: a block under `name:` followed by
+    /// a `description:` line lists both.
+    #[test]
+    fn a_block_under_name_leaves_the_description_line() {
+        let dir = TestDir::new();
+        let root = dir.file("root");
+        let path = skill(
+            &root,
+            "kept",
+            b"---\nname: >\n  the folded name\ndescription: the second.\n---\n\nbody\n",
+        );
+        let found = list(&[root]);
+        assert_eq!(
+            found,
+            vec![format!(
+                "- the folded name: the second. ({})",
+                path.display()
+            )],
+            "the description line after the name block is read: {found:?}"
         );
     }
 
