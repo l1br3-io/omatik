@@ -377,4 +377,19 @@ command = \"echo hi\"
             assert!(error.to_string().contains("hook 1"), "{error}");
         }
     }
+
+    /// `timeout_s` is at most 3,600 seconds, the limit of the `shell`
+    /// tool: a larger number is a mistake in that hook's table, the
+    /// text naming the limit, and 3,600 itself is accepted.
+    #[test]
+    fn a_timeout_s_over_the_limit_is_refused_and_the_limit_itself_is_accepted() {
+        let over = "[[hooks]]\nevent = \"before_tool\"\ncommand = \"echo x\"\ntimeout_s = 3601\n";
+        let error = HookList::parse(over).expect_err("3,601 seconds is over the limit");
+        assert!(matches!(error, HooksError::BadTimeout { .. }), "{error}");
+        assert!(error.to_string().contains("hook 1"), "{error}");
+        assert!(error.to_string().contains("3600"), "the text names the limit: {error}");
+        let at = "[[hooks]]\nevent = \"before_tool\"\ncommand = \"echo x\"\ntimeout_s = 3600\n";
+        let list = HookList::parse(at).expect("3,600 seconds is the limit itself");
+        assert_eq!(list.hooks().first().expect("the one hook").timeout_s, 3_600);
+    }
 }
