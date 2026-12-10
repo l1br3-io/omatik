@@ -641,7 +641,11 @@ mod tests {
 
     use omatik_core::adapter::{Cancel, Moment};
 
-    use super::{run_moment, run_one};
+    use std::sync::{Arc, Mutex};
+
+    use super::{
+        OUTPUT_HEAD_CHARS, OutputKeeper, TAIL_BYTE_CAP, read_bounded, run_moment, run_one,
+    };
     use crate::config::Hook;
     use crate::testdir::{TestDir, block_on};
 
@@ -1327,5 +1331,29 @@ mod tests {
         let first = ran.first().expect("the one outcome");
         assert!(!first.blocked, "exit 0 goes on");
         assert_eq!(first.reason, None, "nothing went wrong: {:?}", first.reason);
+    }
+
+    /// What the reader holds is within the caps: a run of far more
+    /// than the caps, read from memory, leaves the keeper with its
+    /// head at the head cap and its tail trimmed to the tail cap. The
+    /// trim is what keeps a hook's standard error from ever being held
+    /// whole; no process and no clock are needed to see it.
+    #[test]
+    fn the_reader_holds_only_the_caps_of_what_came() {
+        let kept: Arc<Mutex<Option<OutputKeeper>>> = Arc::new(Mutex::new(None));
+        let cursor = std::io::Cursor::new(vec![b'x'; 4 * 1024 * 1024]);
+        block_on(read_bounded(Some(cursor), Arc::clone(&kept)));
+        let mut slot = kept.lock().expect("the keeper lock holds");
+        let keeper = slot.as_ref().expect("the keeper holds what came");
+        assert!(
+            keeper.head_chars <= OUTPUT_HEAD_CHARS,
+            "the head is within the cap: {}",
+            keeper.head_chars
+        );
+        assert!(
+            keeper.tail.len() <= TAIL_BYTE_CAP,
+            "the tail is trimmed within the cap: {} bytes",
+            keeper.tail.len()
+        );
     }
 }
