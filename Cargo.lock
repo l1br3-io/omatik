@@ -538,6 +538,10 @@ version = "0.1.0"
 [[package]]
 name = "omatik-instructions"
 version = "0.1.0"
+dependencies = [
+ "omatik-core",
+ "tokio",
+]
 
 [[package]]
 name = "omatik-mcp"

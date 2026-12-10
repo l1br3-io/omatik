@@ -1,0 +1,152 @@
+//! The directories `AGENTS.md` files and skills are looked for in:
+//! from the root of the repository the working directory is in, down
+//! to the working directory itself.
+//!
+//! The root is found by walking upward and taking the first directory
+//! that holds a `.git` entry, a file or a directory (a worktree and a
+//! submodule keep a file). A `.git` above that one is not looked past,
+//! and no `git` command is run (SPEC-instructions.md, "What is read,
+//! in order"). With no `.git` anywhere above, the working directory is
+//! the root.
+
+use std::path::{Path, PathBuf};
+
+/// The directories to look in, the top one first: from the first
+/// ancestor of `working` that holds a `.git` entry down to `working`
+/// itself. With no `.git` in any ancestor, `working` alone.
+pub fn directories(working: &Path) -> Vec<PathBuf> {
+    range(
+        &working
+            .ancestors()
+            .map(Path::to_path_buf)
+            .collect::<Vec<_>>(),
+    )
+}
+
+/// The range of the walk, given the directories to walk over, the
+/// working directory first: from the first of them that holds a `.git`
+/// entry down to the last, the top one first. With no `.git` in the
+/// list, the first one alone.
+///
+/// The public function walks the real ancestors of the working
+/// directory and hands the list to this one. A test hands its own list
+/// in, so that the case with no `.git` anywhere is tested even though
+/// the test directories of this crate sit inside a checkout that has a
+/// `.git` above them: no disk under this checkout can show that case.
+fn range(ancestors: &[PathBuf]) -> Vec<PathBuf> {
+    // The directories walked over so far, the working directory first.
+    // The walk stops at the first `.git` entry it meets, and that
+    // directory, the root, ends up last on the list: reversing gives
+    // the top one first.
+    let mut walked: Vec<PathBuf> = Vec::new();
+    for directory in ancestors {
+        walked.push(directory.clone());
+        if directory.join(".git").exists() {
+            walked.reverse();
+            return walked;
+        }
+    }
+    // No `.git` in the list: the working directory alone.
+    match ancestors.first() {
+        Some(working) => vec![working.clone()],
+        None => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{directories, range};
+    use crate::testdir::TestDir;
+    use std::path::PathBuf;
+
+    /// Makes `root`, `root/mid` and `root/mid/leaf` under a fresh
+    /// directory, and hands the three paths back, the top one first.
+    fn levels(dir: &TestDir, root: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let top = dir.file(root);
+        let mid = top.join("mid");
+        let leaf = mid.join("leaf");
+        std::fs::create_dir_all(&leaf).expect("the test's directories are made");
+        (top, mid, leaf)
+    }
+
+    /// No `.git` in the directories walked over: one directory, the
+    /// working directory, though a file sits in the one above it. The
+    /// rule is asked of the list-taking function, for the reason its
+    /// comment gives: no disk under this checkout can show the case.
+    #[test]
+    fn no_git_anywhere_gives_the_working_directory_alone() {
+        let dir = TestDir::new();
+        let (top, mid, leaf) = levels(&dir, "plain");
+        std::fs::write(top.join("notes.md"), "a file, but no .git\n")
+            .expect("the file above is written");
+        let found = range(&[leaf.clone(), mid, top]);
+        assert_eq!(found, vec![leaf], "the working directory alone: {found:?}");
+    }
+
+    /// A `.git` two directories up: three directories, the top one
+    /// first, through the public function over real ancestors.
+    #[test]
+    fn a_git_two_directories_up_gives_three_directories_the_top_one_first() {
+        let dir = TestDir::new();
+        let (top, mid, leaf) = levels(&dir, "repo");
+        std::fs::write(top.join(".git"), "gitdir: elsewhere\n").expect("the .git file is written");
+        let found = directories(&leaf);
+        assert_eq!(found, vec![top, mid, leaf], "the top one first: {found:?}");
+    }
+
+    /// A `.git` file counts as an entry, and so does a `.git`
+    /// directory: each stops the walk at its own directory.
+    #[test]
+    fn a_git_file_and_a_git_directory_each_stop_the_walk() {
+        let dir = TestDir::new();
+
+        // A `.git` file, the kind a worktree or a submodule keeps.
+        let (file_root, file_mid, file_leaf) = levels(&dir, "file-root");
+        std::fs::write(file_root.join(".git"), "gitdir: elsewhere\n")
+            .expect("the .git file is written");
+        let found = directories(&file_leaf);
+        assert_eq!(
+            found,
+            vec![file_root, file_mid, file_leaf],
+            "the file stops the walk: {found:?}"
+        );
+
+        // A `.git` directory, the kind a checkout keeps.
+        let (dir_root, dir_mid, dir_leaf) = levels(&dir, "dir-root");
+        std::fs::create_dir(dir_root.join(".git")).expect("the .git directory is made");
+        let found = directories(&dir_leaf);
+        assert_eq!(
+            found,
+            vec![dir_root, dir_mid, dir_leaf],
+            "the directory stops the walk: {found:?}"
+        );
+    }
+
+    /// Two `.git` entries, one above the other: the lower one is the
+    /// root, and the directories above it are not looked at.
+    #[test]
+    fn two_git_entries_the_lower_one_is_the_root() {
+        let dir = TestDir::new();
+        let (top, mid, leaf) = levels(&dir, "nested");
+        std::fs::create_dir(top.join(".git")).expect("the upper .git is made");
+        std::fs::write(mid.join(".git"), "gitdir: elsewhere\n").expect("the lower .git is written");
+        let found = directories(&leaf);
+        assert_eq!(
+            found,
+            vec![mid, leaf],
+            "the lower one is the root: {found:?}"
+        );
+        assert!(
+            !found.contains(&top),
+            "the directories above the lower root are not looked at: {found:?}"
+        );
+    }
+
+    /// An empty list of ancestors gives no directory: the walk of a
+    /// working directory never hands one in, and the list-taking
+    /// function says so rather than guessing.
+    #[test]
+    fn an_empty_list_gives_no_directory() {
+        assert!(range(&[]).is_empty());
+    }
+}
