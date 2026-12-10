@@ -136,7 +136,6 @@ fn dispatch(args: Args, err_is_terminal: bool) -> anyhow::Result<ExitCode> {
             let mode = match format {
                 Format::Text => Mode::Text {
                     out_is_terminal: std::io::stdout().is_terminal(),
-                    err_is_terminal,
                 },
                 Format::Json => Mode::Json,
             };

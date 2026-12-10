@@ -74,8 +74,9 @@ impl Instructions for BaseText {
 }
 
 /// Puts an agent together from the resolved settings, the policy file
-/// the settings read (when there is one), the output mode, and the
-/// environment `main` read at the edge. Nothing is started before the
+/// the settings read (when there is one), the output mode, whether
+/// standard error is a terminal, and the environment `main` read at
+/// the edge. Nothing is started before the
 /// provider's own settings are known to be usable.
 ///
 /// # Errors
@@ -87,6 +88,7 @@ pub fn assemble(
     settings: &Settings,
     policy_file: Option<&FileText>,
     mode: Mode,
+    err_is_terminal: bool,
     environment: Vec<(String, String)>,
 ) -> Result<Agent, AssembleError> {
     // The provider's own settings, resolved once more for their checks:
@@ -144,10 +146,7 @@ pub fn assemble(
         }
     });
     let sinks: Vec<Box<dyn EventSink>> = vec![match mode {
-        Mode::Text {
-            out_is_terminal,
-            err_is_terminal,
-        } => Box::new(crate::output::TextSink::new(
+        Mode::Text { out_is_terminal } => Box::new(crate::output::TextSink::new(
             std::io::stdout(),
             std::io::stderr(),
             out_is_terminal,
@@ -371,7 +370,8 @@ mod tests {
         // directory, so the test gives the one directory that is there.
         let mut settings = settings_at(home.path(), &environment);
         settings.working_directory = home.path().to_path_buf();
-        let agent = assemble(&settings, None, Mode::Json, environment).expect("the agent is built");
+        let agent =
+            assemble(&settings, None, Mode::Json, false, environment).expect("the agent is built");
         let tools = &agent.adapters.tools;
         let cancel = omatik_core::adapter::Cancel::new();
 
@@ -424,8 +424,8 @@ mod tests {
         let home = TestDir::new();
         let settings = settings_at(home.path(), &environment);
         let file = file_text("[secrets]\nenv = [\"LONG_VAR\", \"SHORT_VAR\", \"UNSET_VAR\"]\n");
-        let agent =
-            assemble(&settings, Some(&file), Mode::Json, environment).expect("the agent is built");
+        let agent = assemble(&settings, Some(&file), Mode::Json, false, environment)
+            .expect("the agent is built");
         assert_eq!(agent.secrets.mask("a-long-key-value"), "***", "the key");
         assert_eq!(
             agent.secrets.mask("a-long-secret-value"),
@@ -446,7 +446,8 @@ mod tests {
     fn with_no_omatik_toml_the_agent_gets_the_default_policy() {
         let home = TestDir::new();
         let settings = settings_at(home.path(), &[]);
-        let agent = assemble(&settings, None, Mode::Json, Vec::new()).expect("the agent is built");
+        let agent =
+            assemble(&settings, None, Mode::Json, false, Vec::new()).expect("the agent is built");
         assert!(agent.adapters.policy.is_none(), "no policy adapter");
     }
 
@@ -460,8 +461,8 @@ mod tests {
         let file = file_text(
             "[[rules]]\ntool = \"shell\"\ncommand = \"cargo test*\"\ndecision = \"allow\"\n",
         );
-        let agent =
-            assemble(&settings, Some(&file), Mode::Json, Vec::new()).expect("the agent is built");
+        let agent = assemble(&settings, Some(&file), Mode::Json, false, Vec::new())
+            .expect("the agent is built");
         let policy = agent
             .adapters
             .policy
@@ -491,7 +492,7 @@ mod tests {
         let home = TestDir::new();
         let mut settings = settings_at(home.path(), &[]);
         settings.base_url = "not a url".to_owned();
-        let error = match assemble(&settings, None, Mode::Json, Vec::new()) {
+        let error = match assemble(&settings, None, Mode::Json, false, Vec::new()) {
             Err(error) => error,
             Ok(_) => panic!("the provider refuses the base url"),
         };
@@ -504,7 +505,8 @@ mod tests {
     fn the_instructions_piece_hands_the_base_text_over() {
         let home = TestDir::new();
         let settings = settings_at(home.path(), &[]);
-        let agent = assemble(&settings, None, Mode::Json, Vec::new()).expect("the agent is built");
+        let agent =
+            assemble(&settings, None, Mode::Json, false, Vec::new()).expect("the agent is built");
         let instructions = agent
             .adapters
             .instructions

@@ -38,12 +38,14 @@ use omatik_core::prelude::BoxFut;
 /// the edge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
-    /// Text mode, told whether each stream is a terminal.
+    /// Text mode, told whether the stream the model's text goes to is a
+    /// terminal. Whether standard error is one travels once, on
+    /// [`crate::run::RunRequest`], so the fact is in one place and the
+    /// stream is never split: the activity lines escaped by the sink
+    /// and the warnings beside it not.
     Text {
         /// Whether the stream the model's text goes to is a terminal.
         out_is_terminal: bool,
-        /// Whether the stream the activity lines go to is a terminal.
-        err_is_terminal: bool,
     },
     /// JSON mode: every event line, and nothing else.
     Json,

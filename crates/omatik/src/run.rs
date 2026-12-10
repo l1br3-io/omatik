@@ -156,7 +156,13 @@ pub fn run(
             .map(|file| file.warnings.as_slice())
             .unwrap_or(&[]);
         let _ = write_warnings(&mut std::io::stderr(), warnings, request.err_is_terminal);
-        assemble(&resolved, file_text.as_ref(), request.mode, environment)?
+        assemble(
+            &resolved,
+            file_text.as_ref(),
+            request.mode,
+            request.err_is_terminal,
+            environment,
+        )?
     };
     let (conversation, resumed) = resumed
         .map(|(id, conversation)| (conversation, Some(id)))
