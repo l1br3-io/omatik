@@ -991,7 +991,6 @@ fn the_last_status(text: &str) -> String {
         .to_owned()
 }
 
-
 /// A run that fails still asks its hook at the end: the hook at
 /// `run_finished` runs before the fatal `error`, the run's last state
 /// is `failed` with exit 1, and the hook's own file holds the words it
