@@ -1,0 +1,356 @@
+//! The `[[hooks]]` table of `omatik.toml`, and its checks.
+//!
+//! Every other key at the top of the file belongs to another part of it
+//! (`model` is `cli`'s, `[[rules]]` is the policy's) and is left alone;
+//! the check for a key at the top that nobody knows is `cli`'s. A
+//! mistake in a hook is an error that names the hook by its number,
+//! counting from 1: a mistake is never a hook that is quietly skipped.
+#![warn(clippy::indexing_slicing, clippy::arithmetic_side_effects)]
+
+use serde::Deserialize;
+
+use omatik_core::adapter::Moment;
+
+/// The time limit of a hook, in seconds, when the hook gives none.
+pub const DEFAULT_TIMEOUT_SECS: u64 = 30;
+
+/// What went wrong while reading the hooks.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum HooksError {
+    /// The text is not valid TOML.
+    #[error("omatik.toml is not valid TOML: {0}")]
+    Toml(#[from] toml::de::Error),
+    /// Hook `index`: the hook has no `event`, so no moment can ever ask
+    /// for it.
+    #[error("hook {index}: the hook has no `event`")]
+    MissingEvent {
+        /// The hook's number, counting from 1.
+        index: u32,
+    },
+    /// Hook `index`: `event` is none of the four words.
+    #[error("hook {index}: unknown event `{event}`")]
+    UnknownEvent {
+        /// The hook's number, counting from 1.
+        index: u32,
+        /// The event as the file wrote it.
+        event: String,
+    },
+    /// Hook `index`: the hook has no `command`.
+    #[error("hook {index}: the hook has no `command`")]
+    MissingCommand {
+        /// The hook's number, counting from 1.
+        index: u32,
+    },
+    /// Hook `index`: `command` is not text, so it names no command.
+    #[error("hook {index}: `command` is not a command")]
+    BadCommand {
+        /// The hook's number, counting from 1.
+        index: u32,
+    },
+    /// Hook `index`: the hook has a key this module does not know.
+    #[error("hook {index}: unknown key `{key}`")]
+    UnknownKey {
+        /// The hook's number, counting from 1.
+        index: u32,
+        /// The key the hook carries.
+        key: String,
+    },
+    /// Hook `index`: `timeout_s` is not a whole number of seconds, or
+    /// is 0 or less.
+    #[error(
+        "hook {index}: `timeout_s` is {timeout}, but it must be a whole number of seconds, 1 or more"
+    )]
+    BadTimeout {
+        /// The hook's number, counting from 1.
+        index: u32,
+        /// The time limit as the file wrote it.
+        timeout: String,
+    },
+}
+
+/// One hook of the file: a command, the moment that asks for it, and
+/// its time limit. It comes out of [`HookList::parse`] only; the parse
+/// is where every check lives.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Hook {
+    /// The moment that runs the hook.
+    pub(crate) event: Moment,
+    /// The command, as `/bin/sh -c <command>` runs it.
+    pub(crate) command: String,
+    /// The hook's own time limit, in seconds.
+    pub(crate) timeout_s: u64,
+}
+
+/// The `[[hooks]]` tables of `omatik.toml`, in the order of the file.
+/// With no table there are no hooks.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HookList {
+    hooks: Vec<Hook>,
+}
+
+/// The file's shape, as far as this crate reads it. Every other key at
+/// the top is another part's and is left alone.
+#[derive(Debug, Default, Deserialize)]
+struct Document {
+    /// The `[[hooks]]` tables, in the order of the file.
+    #[serde(default)]
+    hooks: Vec<toml::Table>,
+}
+
+/// The keys a hook may carry.
+const HOOK_KEYS: [&str; 3] = ["event", "command", "timeout_s"];
+
+/// The four moments, as the file and the hook's JSON spell them.
+const MOMENT_WORDS: [(Moment, &str); 4] = [
+    (Moment::RunStarted, "run_started"),
+    (Moment::BeforeTool, "before_tool"),
+    (Moment::AfterTool, "after_tool"),
+    (Moment::RunFinished, "run_finished"),
+];
+
+/// The moment one of the four words names.
+fn moment_from_word(word: &str) -> Option<Moment> {
+    MOMENT_WORDS
+        .iter()
+        .find(|(_, known)| *known == word)
+        .map(|(moment, _)| *moment)
+}
+
+/// A hook's number, counting from 1, as the errors spell it.
+fn hook_number(position: usize) -> u32 {
+    // A file with more hooks than fit in 32 bits is beyond absurd; the
+    // number of the last of them would be wrong, and the run is out of
+    // memory long before.
+    u32::try_from(position).map_or(u32::MAX, |position| position.saturating_add(1))
+}
+
+impl HookList {
+    /// Reads the hooks out of the text of `omatik.toml`. A mistake in
+    /// the text is an error, never a hook that is skipped.
+    ///
+    /// # Errors
+    /// When the text is not valid TOML, or when a hook breaks one of
+    /// this module's checks; the error names the hook by its number,
+    /// counting from 1. A hook is refused when its `event` is missing
+    /// or none of the four words, its `command` is missing or not
+    /// text, it carries a key this module does not know, or its
+    /// `timeout_s` is not a whole number of seconds or is 0 or less.
+    pub fn parse(text: &str) -> Result<Self, HooksError> {
+        let document: Document = toml::from_str(text)?;
+        let mut hooks = Vec::with_capacity(document.hooks.len());
+        for (position, table) in document.hooks.into_iter().enumerate() {
+            hooks.push(hook_from_table(table, hook_number(position))?);
+        }
+        Ok(Self { hooks })
+    }
+
+    /// The hooks, in the order of the file.
+    pub fn hooks(&self) -> &[Hook] {
+        &self.hooks
+    }
+
+    /// Whether there are no hooks, so the adapter has nothing to run.
+    pub fn is_empty(&self) -> bool {
+        self.hooks.is_empty()
+    }
+}
+
+/// One hook table of the file, with its number for the errors.
+fn hook_from_table(mut table: toml::Table, number: u32) -> Result<Hook, HooksError> {
+    for key in table.keys() {
+        if !HOOK_KEYS.contains(&key.as_str()) {
+            return Err(HooksError::UnknownKey {
+                index: number,
+                key: key.clone(),
+            });
+        }
+    }
+    let word = match table.remove("event") {
+        None => return Err(HooksError::MissingEvent { index: number }),
+        Some(value) => value
+            .as_str()
+            .map_or_else(|| value.to_string(), str::to_owned),
+    };
+    let event = moment_from_word(&word).ok_or(HooksError::UnknownEvent {
+        index: number,
+        event: word,
+    })?;
+    let command = match table.remove("command") {
+        None => return Err(HooksError::MissingCommand { index: number }),
+        Some(value) => match value.as_str() {
+            Some(command) => command.to_owned(),
+            None => return Err(HooksError::BadCommand { index: number }),
+        },
+    };
+    let timeout_s = match table.remove("timeout_s") {
+        None => DEFAULT_TIMEOUT_SECS,
+        Some(value) => match value.as_integer() {
+            Some(seconds) if seconds > 0 => {
+                u64::try_from(seconds).map_err(|_| HooksError::BadTimeout {
+                    index: number,
+                    timeout: value.to_string(),
+                })?
+            }
+            _ => {
+                return Err(HooksError::BadTimeout {
+                    index: number,
+                    timeout: value.to_string(),
+                });
+            }
+        },
+    };
+    Ok(Hook {
+        event,
+        command,
+        timeout_s,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DEFAULT_TIMEOUT_SECS, HookList, HooksError};
+    use omatik_core::adapter::Moment;
+
+    /// Three hooks are read with their moment, their command and their
+    /// limit; one without `timeout_s` is built with 30.
+    #[test]
+    fn three_hooks_are_read_with_their_moment_command_and_limit() {
+        let text = "\
+[[hooks]]
+event = \"run_started\"
+command = \"echo started\"
+timeout_s = 5
+
+[[hooks]]
+event = \"before_tool\"
+command = \"./guard.sh\"
+
+[[hooks]]
+event = \"run_finished\"
+command = \"./cleanup.sh\"
+timeout_s = 120
+";
+        let list = HookList::parse(text).expect("the hooks parse");
+        let hooks = list.hooks();
+        assert_eq!(hooks.len(), 3);
+        let first = hooks.first().expect("the first hook");
+        assert_eq!(first.event, Moment::RunStarted);
+        assert_eq!(first.command, "echo started");
+        assert_eq!(first.timeout_s, 5);
+        let second = hooks.get(1).expect("the second hook");
+        assert_eq!(second.event, Moment::BeforeTool);
+        assert_eq!(second.command, "./guard.sh");
+        assert_eq!(second.timeout_s, DEFAULT_TIMEOUT_SECS, "no timeout_s is 30");
+        let third = hooks.get(2).expect("the third hook");
+        assert_eq!(third.event, Moment::RunFinished);
+        assert_eq!(third.command, "./cleanup.sh");
+        assert_eq!(third.timeout_s, 120);
+    }
+
+    /// Each of the four words names its moment.
+    #[test]
+    fn each_of_the_four_words_names_its_moment() {
+        for (word, moment) in [
+            ("run_started", Moment::RunStarted),
+            ("before_tool", Moment::BeforeTool),
+            ("after_tool", Moment::AfterTool),
+            ("run_finished", Moment::RunFinished),
+        ] {
+            let text = format!("[[hooks]]\nevent = \"{word}\"\ncommand = \"echo hi\"\n");
+            let list = HookList::parse(&text).expect("the hook parses");
+            let hook = list.hooks().first().expect("the one hook");
+            assert_eq!(hook.event, moment, "the word {word}");
+        }
+    }
+
+    /// A mistake in the third of three hooks is an error that says
+    /// "hook 3", for each of the four mistakes: an event that is none
+    /// of the four words, a missing command, a key the hook does not
+    /// know, and a `timeout_s` of 0 or less.
+    #[test]
+    fn each_mistake_in_the_third_hook_is_an_error_that_says_hook_3() {
+        let good = "\
+[[hooks]]
+event = \"run_started\"
+command = \"echo one\"
+
+[[hooks]]
+event = \"after_tool\"
+command = \"echo two\"
+
+";
+        let unknown_event =
+            format!("{good}[[hooks]]\nevent = \"whenever\"\ncommand = \"echo x\"\n");
+        let error = HookList::parse(&unknown_event).expect_err("an unknown event is an error");
+        assert!(matches!(error, HooksError::UnknownEvent { .. }), "{error}");
+        assert!(error.to_string().contains("hook 3"), "{error}");
+
+        let no_command = format!("{good}[[hooks]]\nevent = \"before_tool\"\n");
+        let error = HookList::parse(&no_command).expect_err("a missing command is an error");
+        assert!(
+            matches!(error, HooksError::MissingCommand { .. }),
+            "{error}"
+        );
+        assert!(error.to_string().contains("hook 3"), "{error}");
+
+        let unknown_key =
+            format!("{good}[[hooks]]\nevent = \"before_tool\"\ncommand = \"echo x\"\nfoo = 1\n");
+        let error = HookList::parse(&unknown_key).expect_err("an unknown key is an error");
+        assert!(matches!(error, HooksError::UnknownKey { .. }), "{error}");
+        assert!(error.to_string().contains("hook 3"), "{error}");
+
+        for seconds in ["0", "-5"] {
+            let text = format!(
+                "{good}[[hooks]]\nevent = \"before_tool\"\ncommand = \"echo x\"\ntimeout_s = {seconds}\n"
+            );
+            let error = HookList::parse(&text).expect_err("a time limit of 0 or less is an error");
+            assert!(matches!(error, HooksError::BadTimeout { .. }), "{error}");
+            assert!(error.to_string().contains("hook 3"), "{error}");
+        }
+    }
+
+    /// A hook with no `event` is an error too: it can never be asked
+    /// about a moment.
+    #[test]
+    fn a_hook_without_an_event_is_an_error_that_names_the_hook() {
+        let error = HookList::parse("[[hooks]]\ncommand = \"echo x\"\n")
+            .expect_err("a hook with no event is an error");
+        assert!(matches!(error, HooksError::MissingEvent { .. }), "{error}");
+        assert!(error.to_string().contains("hook 1"), "{error}");
+    }
+
+    /// The other keys are left alone: a document with `model`,
+    /// `[[rules]]` and `[[hooks]]` parses, and one with no hooks gives
+    /// none.
+    #[test]
+    fn the_other_keys_are_left_alone() {
+        let text = "\
+model = \"qwen3:8b\"
+
+[[rules]]
+tool = \"shell\"
+decision = \"allow\"
+
+[[hooks]]
+event = \"before_tool\"
+command = \"echo hi\"
+";
+        let list = HookList::parse(text).expect("the file parses");
+        assert_eq!(list.hooks().len(), 1, "the one hook is read");
+        let empty = HookList::parse("model = \"qwen3:8b\"\n").expect("the file parses");
+        assert!(empty.is_empty(), "no hooks");
+        assert!(empty.hooks().is_empty());
+    }
+
+    /// A `timeout_s` that is not a whole number of seconds is refused,
+    /// naming the hook.
+    #[test]
+    fn a_timeout_s_that_is_not_a_number_of_seconds_is_refused() {
+        let text =
+            "[[hooks]]\nevent = \"before_tool\"\ncommand = \"echo x\"\ntimeout_s = \"soon\"\n";
+        let error = HookList::parse(text).expect_err("a word is not a time limit");
+        assert!(matches!(error, HooksError::BadTimeout { .. }), "{error}");
+        assert!(error.to_string().contains("hook 1"), "{error}");
+    }
+}

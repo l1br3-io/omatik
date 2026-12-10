@@ -534,6 +534,12 @@ dependencies = [
 [[package]]
 name = "omatik-hooks"
 version = "0.1.0"
+dependencies = [
+ "omatik-core",
+ "serde",
+ "thiserror",
+ "toml",
+]
 
 [[package]]
 name = "omatik-instructions"
