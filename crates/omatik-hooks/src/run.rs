@@ -11,6 +11,7 @@
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::{Arc, Mutex};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -56,7 +57,10 @@ pub(crate) async fn run_one(
     // exactly the filtered list the host built, nothing inherited.
     shell.env_clear().envs(environment.iter().cloned());
     shell.stdin(Stdio::piped());
-    shell.stdout(Stdio::piped());
+    // The standard output of a hook has no say at any exit code, so
+    // nothing reads it: it goes nowhere, and a hook that pours a
+    // firehose into it never fills a pipe.
+    shell.stdout(Stdio::null());
     shell.stderr(Stdio::piped());
     // The hook leads a process group of its own, so its time limit can
     // end it and everything it started together. A wait that goes away
@@ -77,6 +81,9 @@ pub(crate) async fn run_one(
     let mut guard = GroupOnDrop {
         pid: child.id().and_then(|pid| i32::try_from(pid).ok()),
     };
+    // The standard error is kept outside the wait, so what a hook said
+    // before it was killed is still there to spell the reason.
+    let kept: Arc<Mutex<Option<OutputKeeper>>> = Arc::new(Mutex::new(None));
 
     // Each hook runs inside its limit, around the JSON on its standard
     // input, the read of its two streams, and the wait for its exit:
@@ -85,7 +92,7 @@ pub(crate) async fn run_one(
     let limit = std::time::Duration::from_secs(hook.timeout_s);
     let body = async {
         // One join for everything: the JSON goes out on standard input
-        // while the two streams are read and the wait goes on, so a
+        // while the standard error is read and the wait goes on, so a
         // hook that writes a pipeful before it reads is never waited
         // for by the write, and the write is never waited for by a
         // full pipe. A hook that never reads gets the write's own
@@ -98,12 +105,9 @@ pub(crate) async fn run_one(
                 let _ = stdin.write_all(input).await;
             }
         };
-        tokio::join!(
-            give_input,
-            read_pipe(child.stdout.take()),
-            read_pipe(child.stderr.take()),
-            child.wait(),
-        )
+        let kept_for_reader = Arc::clone(&kept);
+        let read_error = read_bounded(child.stderr.take(), kept_for_reader);
+        tokio::join!(give_input, read_error, child.wait())
     };
     // The flag has no signal of its own, so this loop wakes to look at
     // it: it is the one loop here, and 50 ms is far inside any wait a
@@ -115,15 +119,13 @@ pub(crate) async fn run_one(
     };
     let (blocked, reason) = tokio::select! {
         outcome = body => {
-            let (_, stdout_bytes, stderr_bytes, status) = outcome;
+            let (_, _, status) = outcome;
             // The hook ended inside its limit, and is reaped: a later
             // drop of the guard must not signal a group whose number
             // another process may hold by then.
             guard.pid = None;
-            // Standard output is kept, not used: the spec's table gives
-            // it no say at any exit code.
-            let _ = stdout_bytes;
-            what_the_exit_code_means(&stderr_bytes, &status)
+            let said = take_kept(&kept);
+            what_the_exit_code_means(&said, &status)
         }
         _ = watch => {
             // The run was cancelled: the group is killed, and what came
@@ -178,10 +180,9 @@ pub(crate) async fn run_one(
 /// another code, a wait that failed - is an error, and the action goes
 /// on.
 fn what_the_exit_code_means(
-    stderr_bytes: &[u8],
+    stderr: &str,
     status: &Result<std::process::ExitStatus, std::io::Error>,
 ) -> (bool, Option<String>) {
-    let stderr = String::from_utf8_lossy(stderr_bytes);
     match status {
         Ok(status) => match status.code() {
             Some(0) => (false, None),
@@ -246,15 +247,208 @@ pub(crate) async fn run_moment(
     ran
 }
 
-/// Reads one pipe of a hook to its end, as bytes. A pipe that was not
-/// there reads as nothing; a read error leaves what came before it,
-/// and is not ours to keep.
-async fn read_pipe<R: tokio::io::AsyncRead + Unpin>(pipe: Option<R>) -> Vec<u8> {
-    let mut buffer = Vec::new();
-    if let Some(mut pipe) = pipe {
-        let _ = pipe.read_to_end(&mut buffer).await;
+/// Reads a hook's standard error into the keeper, chunk by chunk, so
+/// only the head and the tail of it are ever held, whatever the hook
+/// wrote. A pipe that was not there reads as nothing; a read error
+/// leaves what came before it, and is not ours to keep.
+async fn read_bounded<R: tokio::io::AsyncRead + Unpin>(
+    pipe: Option<R>,
+    kept: Arc<Mutex<Option<OutputKeeper>>>,
+) {
+    let Some(mut pipe) = pipe else {
+        return;
+    };
+    let mut chunk = [0u8; 8 * 1024];
+    let mut pending: Vec<u8> = Vec::new();
+    loop {
+        match pipe.read(&mut chunk).await {
+            Ok(0) => break,
+            Ok(read) => {
+                let mut slot = kept.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                push_bytes(
+                    slot.get_or_insert_with(OutputKeeper::new),
+                    &mut pending,
+                    chunk.get(..read).unwrap_or_default(),
+                );
+            }
+            Err(_) => break,
+        }
     }
-    buffer
+    if !pending.is_empty() {
+        // The stream ended inside a character: the whole-buffer decode
+        // would say the same, one replacement.
+        let mut slot = kept.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        slot.get_or_insert_with(OutputKeeper::new)
+            .push_char('\u{FFFD}');
+    }
+}
+
+/// The text the keeper kept: the head, the note of the cut and the
+/// tail, or nothing when nothing came.
+fn take_kept(kept: &Mutex<Option<OutputKeeper>>) -> String {
+    let mut slot = kept.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    slot.take()
+        .map_or_else(|| (String::new(), false), OutputKeeper::finish)
+        .0
+}
+
+/// How many characters of a hook's standard error are kept from the
+/// start.
+const OUTPUT_HEAD_CHARS: usize = 10_000;
+
+/// How many characters of a hook's standard error are kept from the
+/// end.
+const OUTPUT_TAIL_CHARS: usize = 10_000;
+
+/// How many characters of the standard error are over the caps.
+const OUTPUT_CAP_CHARS: usize = OUTPUT_HEAD_CHARS + OUTPUT_TAIL_CHARS;
+
+/// How many bytes the tail keeps at most: ten thousand characters
+/// never take more than this, and the three slack bytes keep the last
+/// whole character of the window when the front is trimmed.
+const TAIL_BYTE_CAP: usize = OUTPUT_TAIL_CHARS.saturating_mul(4).saturating_add(3);
+
+/// The standard error of one hook: the first ten thousand characters,
+/// the last ten thousand, and the count of everything. What is over
+/// the caps is read and dropped, never held.
+///
+/// A second copy of `OutputKeeper` and its feed in
+/// `crates/omatik-tools/src/shell.rs` (there `OUTPUT_HEAD_CHARS`,
+/// `OUTPUT_TAIL_CHARS`, `OutputKeeper`, `push_bytes`, and the note of
+/// the cut of the same shape): this crate may depend on no other
+/// adapter (SPEC-hooks.md, "What a hook is given"), so the keeper is
+/// repeated here, for the standard error alone.
+struct OutputKeeper {
+    /// The first characters, as they came.
+    head: String,
+    /// How many characters the head holds.
+    head_chars: usize,
+    /// The last characters, as bytes, always cut on character
+    /// boundaries.
+    tail: String,
+    /// Characters seen, over the caps included.
+    total: usize,
+}
+
+impl OutputKeeper {
+    fn new() -> Self {
+        Self {
+            head: String::new(),
+            head_chars: 0,
+            tail: String::new(),
+            total: 0,
+        }
+    }
+
+    /// Takes one run of text. Plain one-byte-character runs move in
+    /// bulk; anything else goes character by character.
+    fn push_str(&mut self, text: &str) {
+        if text.is_ascii() {
+            self.total = self.total.saturating_add(text.len());
+            if self.head_chars < OUTPUT_HEAD_CHARS {
+                let room = OUTPUT_HEAD_CHARS.saturating_sub(self.head_chars);
+                let (fits, rest) = text.split_at(room.min(text.len()));
+                self.head.push_str(fits);
+                self.head_chars = self.head_chars.saturating_add(fits.len());
+                self.push_tail(rest);
+            } else {
+                self.push_tail(text);
+            }
+        } else {
+            for character in text.chars() {
+                self.push_char(character);
+            }
+        }
+    }
+
+    /// Takes one character.
+    fn push_char(&mut self, character: char) {
+        self.total = self.total.saturating_add(1);
+        if self.head_chars < OUTPUT_HEAD_CHARS {
+            self.head.push(character);
+            self.head_chars = self.head_chars.saturating_add(1);
+        } else {
+            let mut encoded = [0u8; 4];
+            self.push_tail(character.encode_utf8(&mut encoded));
+        }
+    }
+
+    /// Appends to the tail and trims its front, so it holds the last
+    /// characters and nothing more.
+    fn push_tail(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        self.tail.push_str(text);
+        let over = self.tail.len().saturating_sub(TAIL_BYTE_CAP);
+        if over > 0 {
+            let mut drop = over;
+            while drop < self.tail.len() && !self.tail.is_char_boundary(drop) {
+                drop = drop.saturating_add(1);
+            }
+            self.tail.drain(..drop);
+        }
+    }
+
+    /// The text: everything under the caps, or the head, the note, and
+    /// the tail when the caps cut. The flag says whether they cut.
+    fn finish(self) -> (String, bool) {
+        if self.total <= OUTPUT_CAP_CHARS {
+            let mut body = self.head;
+            body.push_str(&self.tail);
+            (body, false)
+        } else {
+            let cut = self.total.saturating_sub(OUTPUT_CAP_CHARS);
+            let skip = self.tail.chars().count().saturating_sub(OUTPUT_TAIL_CHARS);
+            let tail: String = self.tail.chars().skip(skip).collect();
+            (
+                format!("{}\n[..., {cut} characters cut, ...]\n{tail}", self.head),
+                true,
+            )
+        }
+    }
+}
+
+/// Feeds raw bytes to the keeper the way a whole-buffer lossy decode
+/// would: valid runs go as they are, every invalid run becomes one
+/// replacement character, and a character cut by the end of the stream
+/// is carried in `pending` until more bytes come.
+fn push_bytes(keeper: &mut OutputKeeper, pending: &mut Vec<u8>, chunk: &[u8]) {
+    if pending.is_empty()
+        && let Ok(text) = std::str::from_utf8(chunk)
+    {
+        keeper.push_str(text);
+        return;
+    }
+    pending.extend_from_slice(chunk);
+    loop {
+        match std::str::from_utf8(pending.as_slice()) {
+            Ok(text) => {
+                keeper.push_str(text);
+                pending.clear();
+                break;
+            }
+            Err(error) => {
+                let valid = error.valid_up_to();
+                if valid > 0 {
+                    if let Some(head) = pending.get(..valid)
+                        && let Ok(text) = std::str::from_utf8(head)
+                    {
+                        keeper.push_str(text);
+                    }
+                    pending.drain(..valid);
+                }
+                match error.error_len() {
+                    Some(count) => {
+                        keeper.push_char('\u{FFFD}');
+                        pending.drain(..count);
+                    }
+                    // The bytes end inside a character: more decide.
+                    None => break,
+                }
+            }
+        }
+    }
 }
 
 /// Kills the child's whole process group: the hook and everything it
@@ -804,5 +998,78 @@ mod tests {
         let captured =
             std::fs::read_to_string(dir.file("captured.json")).expect("the hook copied its input");
         assert_eq!(captured.len(), input.len(), "the JSON arrived whole");
+    }
+
+    /// What is kept of a hook's standard error is bounded: the first
+    /// ten thousand characters, a note of how many were left out, and
+    /// the last ten thousand, whatever the hook wrote.
+    #[test]
+    fn the_standard_error_is_kept_within_the_caps() {
+        let dir = TestDir::new();
+        let hook = Hook {
+            event: Moment::BeforeTool,
+            command: String::from("head -c 104857600 /dev/zero >&2; echo THE-END >&2; exit 1"),
+            timeout_s: 30,
+        };
+        let ran = block_on(run_one(&hook, dir.path(), &[], b"{}", &Cancel::new()));
+        assert!(!ran.blocked, "exit 1 is an error, never a block");
+        let reason = ran.reason.expect("exit 1 is an error");
+        assert!(
+            reason.contains("characters cut"),
+            "the note of the cut is in what is kept"
+        );
+        assert!(reason.contains("THE-END"), "the tail keeps the end");
+        assert!(
+            reason.chars().count() < 22_000,
+            "what is kept is the head, the note and the tail, and nothing more"
+        );
+    }
+
+    /// The caps take exactly ten thousand characters each: an standard
+    /// error of 25,000 characters is kept as the first ten thousand,
+    /// the note of the 5,000 left out, and the last ten thousand.
+    #[test]
+    fn the_caps_take_exactly_ten_thousand_characters_each() {
+        let dir = TestDir::new();
+        let hook = Hook {
+            event: Moment::BeforeTool,
+            command: String::from("head -c 25000 /dev/zero >&2; exit 2"),
+            timeout_s: 30,
+        };
+        let ran = block_on(run_one(&hook, dir.path(), &[], b"{}", &Cancel::new()));
+        assert!(ran.blocked, "exit 2 is a block");
+        let nul = '\0';
+        let expected = format!(
+            "{}\n[..., 5000 characters cut, ...]\n{}",
+            nul.to_string().repeat(10_000),
+            nul.to_string().repeat(10_000)
+        );
+        assert_eq!(
+            ran.reason.as_deref(),
+            Some(expected.as_str()),
+            "the head, the note and the tail, exactly"
+        );
+    }
+
+    /// A hook that pours a firehose into its standard output still
+    /// ends at once: nothing reads the standard output of a hook, so
+    /// no pipe of it can fill.
+    #[test]
+    fn a_firehose_on_standard_output_ends_at_once() {
+        let dir = TestDir::new();
+        let started = Instant::now();
+        let hook = Hook {
+            event: Moment::BeforeTool,
+            command: String::from("head -c 52428800 /dev/zero; echo done"),
+            timeout_s: 30,
+        };
+        let ran = block_on(run_one(&hook, dir.path(), &[], b"{}", &Cancel::new()));
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the hook ends at once: {:?}",
+            started.elapsed()
+        );
+        assert!(!ran.blocked, "exit 0 goes on");
+        assert_eq!(ran.reason, None, "nothing went wrong: {:?}", ran.reason);
     }
 }
