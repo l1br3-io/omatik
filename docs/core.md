@@ -110,8 +110,13 @@ tool's output. The run masks what it writes into the conversation: a
 denial's reason, the model's own text, and the JSON of its calls'
 arguments are replaced before they are stored in the conversation and
 handed back, so nothing it adds carries a secret back to the model, and
-the tool still runs with the arguments as the model wrote them. What the
-host hands in reaches the model as it was given, the conversation of a
+the tool still runs with the arguments as the model wrote them. `Ask`,
+`Hooks` and `Policy` are handed the arguments of a tool call as the
+model wrote them, and those are not masked. The events are masked;
+these three are the host's own code, and a person at a terminal must
+see what would run, and whatever leaves the machine through them is
+masked there. What the host
+hands in reaches the model as it was given, the conversation of a
 continued run and the answer of a `Context` adapter included, so the
 host masks what it hands in if it can hold a secret. The mask runs
 inside an event of an unknown kind too,
