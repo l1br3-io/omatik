@@ -1270,4 +1270,27 @@ mod tests {
             "the reason names the signal: {reason}"
         );
     }
+
+    /// Exit 0 at `before_tool` is go on, like at every moment.
+    #[test]
+    fn exit_zero_at_before_tool_is_go_on() {
+        let dir = TestDir::new();
+        let hooks = vec![Hook {
+            event: Moment::BeforeTool,
+            command: String::from("echo hi"),
+            timeout_s: 30,
+        }];
+        let ran = block_on(run_moment(
+            Moment::BeforeTool,
+            &hooks,
+            dir.path(),
+            &[],
+            b"{}",
+            &Cancel::new(),
+        ));
+        assert_eq!(ran.len(), 1, "the one hook ran");
+        let first = ran.first().expect("the one outcome");
+        assert!(!first.blocked, "exit 0 goes on");
+        assert_eq!(first.reason, None, "nothing went wrong: {:?}", first.reason);
+    }
 }
