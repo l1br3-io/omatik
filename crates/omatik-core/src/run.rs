@@ -738,10 +738,20 @@ impl Run {
     /// the store took nothing of gets nothing stored, so a stored run
     /// always starts with `run.started`. Both numbers are taken even when
     /// the store could not take the event, so the pair counts on without
-    /// a gap.
+    /// a gap. A run that has started asks its `run_finished` hooks before
+    /// the pair, the way `end()` does.
     async fn fail_with(&mut self, error: AdapterError) {
         self.status = RunStatus::Failed;
         let store_holds_the_run = self.seq > 0;
+        // A run that has started asks its `run_finished` hooks before the
+        // pair, the way a run that ends any other way does. The choice
+        // here: nothing the hooks do on the way may shadow the run's own
+        // failure, so this answer is dropped, whatever it is — a
+        // `hook.ran` the store or a sink refused included — and the error
+        // and the end below still reach the store and every sink.
+        if store_holds_the_run {
+            let _ = self.hooks(Moment::RunFinished, None).await;
+        }
         let totals = self.totals.clone();
         let ends = [
             Kind::Error(ErrorEvent {

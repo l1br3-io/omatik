@@ -5,11 +5,12 @@ use super::{
     a_tool_call, ask_setup, assert_events_match, plain_turn, read_file_spec, request_with,
     shell_spec,
 };
-use crate::adapter::{AdapterError, Decision, HookOutcome, Moment, Policy, TurnItem};
+use crate::adapter::{AdapterError, Decision, EventSink, HookOutcome, Moment, Policy, TurnItem};
 use crate::conversation::Part;
 use crate::event::{AllowedBy, DeniedBy, Kind, RunStatus};
 use crate::fakes::{
-    FakeAsk, FakeHooks, FakePolicy, FakeStore, FakeTools, ScriptedProvider, ScriptedTurn, block_on,
+    FakeAsk, FakeHooks, FakePolicy, FakeStore, FakeTools, RecordingSink, ScriptedProvider,
+    ScriptedTurn, block_on,
 };
 use crate::run::{RunInput, run};
 use crate::secrets::Secrets;
@@ -427,8 +428,216 @@ fn hooks_at_the_four_moments() {
     assert_events_match(&store, include_str!("../golden/hooks-four-moments.jsonl"));
 }
 
-/// The provider fails mid-turn: no `run_finished` hook runs on a failed
-/// run, so the hooks were asked at `run_started` only.
+/// The setup of the failed-run cases: a policy that allows the call, a
+/// call turn, then a turn whose ask fails, so the run fails on its
+/// second turn. Sinks beside the store are the caller's.
+fn failed_second_turn_setup(
+    store: &FakeStore,
+    hooks: FakeHooks,
+    sinks: Vec<Box<dyn EventSink>>,
+) -> RunInput {
+    let policy = FakePolicy::new().with_rule(
+        "shell",
+        Decision::Allow {
+            allowed_by: AllowedBy::Rule,
+        },
+    );
+    let mut request = request_with(
+        vec![
+            ScriptedTurn::Items(vec![
+                a_tool_call("call_1", "shell", "ls"),
+                TurnItem::Usage {
+                    input: 600,
+                    output: 8,
+                    total: 608,
+                    cost_micros: None,
+                },
+            ]),
+            ScriptedTurn::Fails(AdapterError::new("the endpoint did not answer")),
+        ],
+        store,
+        sinks,
+        None,
+        FakeTools::new(vec![shell_spec()]),
+        Some(Box::new(policy)),
+        None,
+    );
+    request.adapters.hooks = Some(Box::new(hooks));
+    request
+}
+
+/// A failed run asks its `run_finished` hooks before the two last
+/// events: after the first turn's events come `hook.ran` for the
+/// `run_finished` hook, the fatal `error`, and `run.completed` with
+/// `failed`.
+#[test]
+fn a_failed_run_asks_its_run_finished_hooks_before_the_two_last_events() {
+    let store = FakeStore::new();
+    let hooks = FakeHooks::new().with_outcomes(
+        Moment::RunFinished,
+        vec![HookOutcome {
+            hook: "hooks/end.sh".to_owned(),
+            blocked: false,
+            error: None,
+            duration_ms: 2,
+        }],
+    );
+    let request = failed_second_turn_setup(&store, hooks, Vec::new());
+    let output = block_on(run(request));
+
+    assert_eq!(output.status, RunStatus::Failed);
+    let events = store.events();
+    let kinds: Vec<&Kind> = events.iter().map(|event| event.kind()).collect();
+    assert!(
+        matches!(
+            kinds.as_slice(),
+            [
+                _,
+                _,
+                Kind::MessageCompleted(_),
+                Kind::ToolCall(_),
+                Kind::ToolResult(_),
+                Kind::Usage(_),
+                Kind::HookRan(_),
+                Kind::Error(_),
+                Kind::RunCompleted(_)
+            ]
+        ),
+        "the hook.ran comes before the error and the end: {kinds:?}"
+    );
+    let hook_ran = events
+        .iter()
+        .find_map(|event| match event.kind() {
+            Kind::HookRan(ran) => Some(ran),
+            _ => None,
+        })
+        .expect("the run_finished hook ran");
+    assert_eq!(hook_ran.hook, "hooks/end.sh");
+    assert_eq!(hook_ran.event, "run-finished");
+    match events
+        .iter()
+        .rev()
+        .find(|event| matches!(event.kind(), Kind::Error(_)))
+        .expect("the error event is written")
+        .kind()
+    {
+        Kind::Error(failed) => {
+            assert!(failed.fatal);
+            assert_eq!(failed.message, "the endpoint did not answer");
+        }
+        other => panic!("this is the error event: {other:?}"),
+    }
+    match events.last().expect("the run wrote events").kind() {
+        Kind::RunCompleted(completed) => assert_eq!(completed.status, RunStatus::Failed),
+        other => panic!("the last event is {other:?}"),
+    }
+}
+
+/// A failed run whose hooks set the cancel flag at `run_finished`: the
+/// hooks are asked, and none starts, while the failure is still
+/// reported.
+#[test]
+fn a_cancel_at_run_finished_starts_no_hook_on_a_failed_run() {
+    let store = FakeStore::new();
+    let hooks = FakeHooks::new().with_cancel_at(Moment::RunFinished);
+    let hooks_handle = hooks.clone();
+    let request = failed_second_turn_setup(&store, hooks, Vec::new());
+    let output = block_on(run(request));
+
+    let asked_moments: Vec<Moment> = hooks_handle
+        .asked()
+        .into_iter()
+        .map(|(moment, _)| moment)
+        .collect();
+    assert_eq!(
+        asked_moments,
+        [
+            Moment::RunStarted,
+            Moment::BeforeTool,
+            Moment::AfterTool,
+            Moment::RunFinished
+        ],
+        "the hooks are asked at run_finished too"
+    );
+    let saw_hook = store
+        .events()
+        .iter()
+        .any(|event| matches!(event.kind(), Kind::HookRan(_)));
+    assert!(!saw_hook, "the flag is set: none starts");
+    assert_eq!(output.status, RunStatus::Failed);
+    match store.events().last().expect("the run wrote events").kind() {
+        Kind::RunCompleted(completed) => assert_eq!(completed.status, RunStatus::Failed),
+        other => panic!("the last event is {other:?}"),
+    }
+}
+
+/// A sink that cannot take the `hook.ran` of a failed run's
+/// `run_finished` hooks does not stop the failure from being reported:
+/// the error and the end still reach the store and the other sink, and
+/// the failure handed back stays the run's own.
+#[test]
+fn a_sink_that_cannot_take_the_hook_ran_stops_not_the_failure() {
+    let store = FakeStore::new();
+    let hooks = FakeHooks::new().with_outcomes(
+        Moment::RunFinished,
+        vec![HookOutcome {
+            hook: "hooks/end.sh".to_owned(),
+            blocked: false,
+            error: None,
+            duration_ms: 2,
+        }],
+    );
+    // The sink's seventh take is the `hook.ran` of `run_finished`.
+    let bad = RecordingSink::new("bad").failing_on(7);
+    let good = RecordingSink::new("good");
+    let request = failed_second_turn_setup(
+        &store,
+        hooks,
+        vec![Box::new(bad.clone()), Box::new(good.clone())],
+    );
+    let output = block_on(run(request));
+
+    assert_eq!(output.status, RunStatus::Failed);
+    assert_eq!(
+        output.failure.as_deref(),
+        Some("the endpoint did not answer"),
+        "the run's own failure is spoken, not the sink's"
+    );
+    assert_eq!(
+        bad.events().len(),
+        8,
+        "the bad sink holds every event but the hook.ran"
+    );
+    let held = bad.events();
+    let kinds_after: Vec<&Kind> = held
+        .iter()
+        .rev()
+        .take(2)
+        .map(|event| event.kind())
+        .collect();
+    assert!(
+        matches!(
+            kinds_after.as_slice(),
+            [Kind::RunCompleted(_), Kind::Error(_)]
+        ),
+        "the sink that failed once is handed the error and the end after it: {kinds_after:?}"
+    );
+    let sunk = good.events();
+    assert_eq!(sunk.len(), 8, "the good sink holds the error and the end");
+    let kinds: Vec<&Kind> = sunk.iter().map(|event| event.kind()).collect();
+    assert!(
+        matches!(
+            kinds.as_slice(),
+            [.., Kind::Error(_), Kind::RunCompleted(_)]
+        ),
+        "the error and the end, last: {kinds:?}"
+    );
+    assert_eq!(store.events().len(), 9, "the store holds every event");
+}
+
+/// The provider fails mid-turn: with nothing scripted at
+/// `run_finished`, the hooks are asked at both run moments and no
+/// `hook.ran` is written.
 #[test]
 fn a_failed_provider_run_runs_no_run_finished_hook() {
     let store = FakeStore::new();
@@ -453,11 +662,17 @@ fn a_failed_provider_run_runs_no_run_finished_hook() {
         .into_iter()
         .map(|(moment, _)| moment)
         .collect();
-    assert_eq!(asked_moments, [Moment::RunStarted]);
+    assert_eq!(asked_moments, [Moment::RunStarted, Moment::RunFinished]);
+    let saw_hook = store
+        .events()
+        .iter()
+        .any(|event| matches!(event.kind(), Kind::HookRan(_)));
+    assert!(!saw_hook, "no hook.ran without a scripted hook");
 }
 
-/// The store keeps failing: still no `run_finished` hook on the failed
-/// run, and the hooks were asked at `run_started` only.
+/// The store keeps failing: the hooks are asked at both run moments
+/// anyway — the store took `run.started`, so the run has started — and
+/// with nothing scripted, no `hook.ran` is written.
 #[test]
 fn a_failed_store_run_runs_no_run_finished_hook() {
     let store = FakeStore::new().failing_from(2);
@@ -480,7 +695,7 @@ fn a_failed_store_run_runs_no_run_finished_hook() {
         .into_iter()
         .map(|(moment, _)| moment)
         .collect();
-    assert_eq!(asked_moments, [Moment::RunStarted]);
+    assert_eq!(asked_moments, [Moment::RunStarted, Moment::RunFinished]);
     assert_eq!(
         store.events().len(),
         1,
