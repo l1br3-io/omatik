@@ -117,9 +117,24 @@ pub(crate) async fn run_one(
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
     };
-    let (blocked, reason) = tokio::select! {
+    // What landed first: the hook's own end, the run's cancel, or its
+    // time limit. The two that kill decide after the select, so the
+    // losing futures are gone before the group is signalled.
+    enum Landed {
+        Ended(Result<std::process::ExitStatus, std::io::Error>),
+        Cancelled,
+        Limit,
+    }
+    let landed = tokio::select! {
         outcome = body => {
             let (_, _, status) = outcome;
+            Landed::Ended(status)
+        }
+        _ = watch => Landed::Cancelled,
+        _ = tokio::time::sleep(limit) => Landed::Limit,
+    };
+    let (blocked, reason) = match landed {
+        Landed::Ended(status) => {
             // The hook ended inside its limit, and is reaped: a later
             // drop of the guard must not signal a group whose number
             // another process may hold by then.
@@ -127,45 +142,15 @@ pub(crate) async fn run_one(
             let said = take_kept(&kept);
             what_the_exit_code_means(&said, &status)
         }
-        _ = watch => {
-            // The run was cancelled: the group is killed, and what came
-            // of the hook is an error, never a block.
-            kill_group(&mut child);
-            let ended = reaped_after_kill(&mut child).await;
-            if ended {
-                guard.pid = None;
-            }
-            let reason = if ended {
-                String::from("the run was cancelled and the hook was killed")
-            } else {
-                String::from(
-                    "the run was cancelled and the hook was told to stop; \
-                     it may still be running",
-                )
-            };
-            (false, Some(reason))
+        Landed::Cancelled => {
+            let said = take_kept(&kept);
+            ended_by_the_group_kill(&mut child, &mut guard, &said, Stop::Cancel, hook.timeout_s)
+                .await
         }
-        _ = tokio::time::sleep(limit) => {
-            // The hook hit its limit: the group is killed, and what
-            // came of the hook is an error, never a block.
-            kill_group(&mut child);
-            let ended = reaped_after_kill(&mut child).await;
-            if ended {
-                guard.pid = None;
-            }
-            let reason = if ended {
-                format!(
-                    "the hook timed out after {} seconds and was killed",
-                    hook.timeout_s
-                )
-            } else {
-                format!(
-                    "the hook timed out after {} seconds and was told to stop; \
-                     it may still be running",
-                    hook.timeout_s
-                )
-            };
-            (false, Some(reason))
+        Landed::Limit => {
+            let said = take_kept(&kept);
+            ended_by_the_group_kill(&mut child, &mut guard, &said, Stop::Limit, hook.timeout_s)
+                .await
         }
     };
     RanHook {
@@ -451,19 +436,19 @@ fn push_bytes(keeper: &mut OutputKeeper, pending: &mut Vec<u8>, chunk: &[u8]) {
     }
 }
 
-/// Kills the child's whole process group: the hook and everything it
-/// started. A second copy of the kill in
+/// Kills the hook's whole process group: the hook and everything it
+/// started, through the number taken when the hook started - the
+/// shell's own pid may be gone already, and the group it led is named
+/// by its number all the same. A second copy of the kill in
 /// `crates/omatik-tools/src/shell.rs` (`kill_group` and `GroupOnDrop`
-/// there, around lines 120 to 190 and 450 to 485): this crate may
-/// depend on no other adapter (SPEC-hooks.md, "What a hook is given"),
-/// so the pattern is repeated here, without that crate's reader thread
-/// and joined output, which this crate has none of.
-fn kill_group(child: &mut tokio::process::Child) {
-    if let Some(pid) = child.id()
-        && let Ok(pid) = i32::try_from(pid)
-    {
-        // The child leads a process group of its own, so the group's
-        // number is the child's pid; a negative pid names the group.
+/// there): this crate may depend on no other adapter (SPEC-hooks.md,
+/// "What a hook is given"), so the pattern is repeated here, without
+/// that crate's reader thread and joined output, which this crate has
+/// none of.
+fn kill_group(pid: Option<i32>) {
+    if let Some(pid) = pid {
+        // The hook leads a process group of its own, so the group's
+        // number is the pid; a negative pid names the group.
         let group = pid.wrapping_neg();
         // SAFETY: sending SIGKILL to the hook's process group ends
         // processes; nothing is written through the signal, and the
@@ -472,22 +457,143 @@ fn kill_group(child: &mut tokio::process::Child) {
     }
 }
 
-/// Waits a bounded time for the hook to end after its group was
-/// killed, so no zombie is left behind, and answers whether it ended.
-/// SIGKILL normally lands at once. When the kill cannot take effect (a
-/// process stuck in an uninterruptible wait), the wait gives up after
-/// two seconds and answers no: the timeout's text then says the hook
-/// was told to stop and may still be running, and the leader is left
-/// to the child's own kill-on-drop.
-async fn reaped_after_kill(child: &mut tokio::process::Child) -> bool {
+/// What ended a hook that did not end by itself.
+enum Stop {
+    /// Its own time limit.
+    Limit,
+    /// The run's cancel flag.
+    Cancel,
+}
+
+/// What came of a hook that its time limit or its run's cancel ended:
+/// the group is killed through the number taken when the hook started,
+/// whatever became of its shell, and the shell's own end decides the
+/// rest. A shell that is still running takes the kill, and the text
+/// says it was killed; a shell that had ended already leaves its exit
+/// code in charge, and the text says what was killed. What came of it
+/// is an error, never a block - except the shell that said stop
+/// before it ended, whose own text is the reason.
+async fn ended_by_the_group_kill(
+    child: &mut tokio::process::Child,
+    guard: &mut GroupOnDrop,
+    said: &str,
+    stop: Stop,
+    timeout_s: u64,
+) -> (bool, Option<String>) {
+    kill_group(guard.pid);
+    let status = reaped_after_kill(child).await;
+    if status.is_some() {
+        // The shell's end is known: a late drop of the guard must not
+        // signal a group whose number another process may hold.
+        guard.pid = None;
+    }
+    match &status {
+        // The kill cannot be confirmed: the hook was told to stop, and
+        // may still be running. An error, never a block.
+        None => match stop {
+            Stop::Cancel => (
+                false,
+                Some(String::from(
+                    "the run was cancelled and the hook was told to stop; \
+                     it may still be running",
+                )),
+            ),
+            Stop::Limit => (
+                false,
+                Some(format!(
+                    "the hook timed out after {timeout_s} seconds and was told to stop; \
+                     it may still be running"
+                )),
+            ),
+        },
+        Some(Err(cause)) => (
+            false,
+            Some(format!("the hook could not be waited for: {cause}")),
+        ),
+        Some(Ok(status)) => what_the_shell_said(status, said, stop, timeout_s),
+    }
+}
+
+/// What the shell's own end means once its group was killed at the
+/// limit or by the cancel: the code it ended with decides, and the
+/// sentence says what was killed - exit 0 included, where the action
+/// still goes on.
+fn what_the_shell_said(
+    status: &std::process::ExitStatus,
+    said: &str,
+    stop: Stop,
+    timeout_s: u64,
+) -> (bool, Option<String>) {
+    // A status without a code is the signal of the kill itself: the
+    // shell was still running when the limit or the cancel landed.
+    let Some(code) = status.code() else {
+        return match stop {
+            Stop::Cancel => (
+                false,
+                Some(String::from(
+                    "the run was cancelled and the hook was killed",
+                )),
+            ),
+            Stop::Limit => (
+                false,
+                Some(format!(
+                    "the hook timed out after {timeout_s} seconds and was killed"
+                )),
+            ),
+        };
+    };
+    // The shell had ended on its own: one sentence, whatever the code.
+    let sentence = match stop {
+        Stop::Limit => "the hook reached its time limit and what it started was killed",
+        Stop::Cancel => "the run was cancelled and what the hook started was killed",
+    };
+    match code {
+        // The action goes on; the event still says what was killed.
+        0 => (false, Some(sentence.to_owned())),
+        // The hook said stop before its shell ended, and said why: the
+        // reason the model gets starts with the hook's own text.
+        2 => {
+            let said = said.trim();
+            let reason = if said.is_empty() {
+                sentence.to_owned()
+            } else {
+                format!("{said}\n{sentence}")
+            };
+            (true, Some(reason))
+        }
+        code => {
+            let mut reason = format!("the hook exited with status {code}");
+            let text = said.trim();
+            if !text.is_empty() {
+                reason.push_str(": ");
+                reason.push_str(text);
+            }
+            reason.push_str("; ");
+            reason.push_str(sentence);
+            (false, Some(reason))
+        }
+    }
+}
+
+/// Waits a bounded time for the hook's shell to end after its group
+/// was killed, so no zombie is left behind, and hands its end back.
+/// SIGKILL normally lands at once, and a shell that had ended already
+/// hands its status back at once. When the kill cannot take effect, a
+/// process stuck in an uninterruptible wait included, the wait gives
+/// up after two seconds and hands nothing back: the text then says
+/// the hook was told to stop and may still be running, and the shell
+/// is left to the child's own kill-on-drop.
+async fn reaped_after_kill(
+    child: &mut tokio::process::Child,
+) -> Option<Result<std::process::ExitStatus, std::io::Error>> {
     let deadline = std::time::Duration::from_secs(2);
     let started = std::time::Instant::now();
     let poll = std::time::Duration::from_millis(50);
     loop {
         let slice = poll.min(deadline.saturating_sub(started.elapsed()));
         match tokio::time::timeout(slice, child.wait()).await {
-            Ok(result) => return result.is_ok(),
-            Err(_slice_over) if started.elapsed() >= deadline => return false,
+            Ok(result) => return Some(result),
+            Err(_slice_over) if started.elapsed() >= deadline => return None,
             Err(_slice_over) => {}
         }
     }
@@ -1071,5 +1177,84 @@ mod tests {
         );
         assert!(!ran.blocked, "exit 0 goes on");
         assert_eq!(ran.reason, None, "nothing went wrong: {:?}", ran.reason);
+    }
+
+    /// The measured case: the hook's shell ends at once, but something
+    /// it started still holds its standard error open. At the limit
+    /// the group is killed through the number taken when the hook
+    /// started, whatever became of the shell, and the sleep is gone.
+    /// The shell ended with 0, so the action goes on, and the event
+    /// says what was killed.
+    #[test]
+    fn the_kill_at_the_limit_reaches_the_group_after_the_shell_has_ended() {
+        let dir = TestDir::new();
+        let started = Instant::now();
+        let hook = Hook {
+            event: Moment::BeforeTool,
+            command: String::from("/bin/sleep 3000 & echo $! > asleep.pid"),
+            timeout_s: 1,
+        };
+        let ran = block_on(run_one(&hook, dir.path(), &[], b"{}", &Cancel::new()));
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the hook ends at its limit: {:?}",
+            started.elapsed()
+        );
+        assert!(!ran.blocked, "the shell ended with 0: the action goes on");
+        let error = ran.reason.expect("the event says what was killed");
+        assert!(error.contains("killed"), "{error}");
+        let pid_line = std::fs::read_to_string(dir.file("asleep.pid")).expect("the pid is written");
+        let pid: i32 = pid_line.trim().parse().expect("the sleep's process id");
+        let mut gone = false;
+        for _ in 0..50 {
+            // SAFETY: asking the system whether process `pid` exists;
+            // signal 0 changes nothing.
+            if unsafe { libc::kill(pid, 0) } != 0 {
+                gone = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(gone, "the sleep is gone");
+    }
+
+    /// The same, and the shell said why before it ended: exit 2 after
+    /// its group was killed at the limit is a block whose reason
+    /// starts with the hook's own text, and the sentence of the kill
+    /// follows it.
+    #[test]
+    fn a_block_after_the_shell_ended_starts_with_the_hooks_text() {
+        let dir = TestDir::new();
+        let hook = Hook {
+            event: Moment::BeforeTool,
+            command: String::from(
+                "/bin/sleep 3000 & echo $! > asleep.pid; echo no way >&2; exit 2",
+            ),
+            timeout_s: 1,
+        };
+        let ran = block_on(run_one(&hook, dir.path(), &[], b"{}", &Cancel::new()));
+        assert!(ran.blocked, "exit 2 is a block");
+        let reason = ran.reason.expect("a block has a reason");
+        assert!(
+            reason.starts_with("no way"),
+            "the hook's own text comes first: {reason}"
+        );
+        assert!(
+            reason.contains("killed"),
+            "the sentence of the kill follows it: {reason}"
+        );
+        let pid_line = std::fs::read_to_string(dir.file("asleep.pid")).expect("the pid is written");
+        let pid: i32 = pid_line.trim().parse().expect("the sleep's process id");
+        let mut gone = false;
+        for _ in 0..50 {
+            // SAFETY: asking the system whether process `pid` exists;
+            // signal 0 changes nothing.
+            if unsafe { libc::kill(pid, 0) } != 0 {
+                gone = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(gone, "the sleep is gone");
     }
 }
