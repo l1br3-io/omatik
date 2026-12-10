@@ -181,8 +181,12 @@ fn write_warnings<W: std::io::Write>(err: &mut W, warnings: &[String]) -> std::i
 /// `resumed` is the one the flag named.
 ///
 /// # Errors
-/// `RunError::Resume` when the run is not a run id, or the run the
-/// flag named cannot be read from the store.
+/// `RunError::Resume` when the run is not a run id, when the run the
+/// flag named cannot be read from the store, or when a run of the line
+/// is there and still cannot be read back into a conversation: a run
+/// of the line that is gone is a normal thing, and the walk ends there
+/// without a word, but a run that is there and still cannot be read
+/// back is a damaged store, and it is heard.
 fn resume_from(store: &SessionStore, id: &str) -> Result<(RunId, Vec<Message>), RunError> {
     // The run id is checked before the store reads: what keeps the run
     // safe is plain in the order, and no text outside `sessions/` is
@@ -193,11 +197,11 @@ fn resume_from(store: &SessionStore, id: &str) -> Result<(RunId, Vec<Message>), 
     // the message it gives a call with no result sits where that run
     // ended, right after the call, and not after the later runs.
     let mut pieces: Vec<Vec<Message>> = Vec::new();
-    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut seen: std::collections::HashSet<RunId> = std::collections::HashSet::new();
     let mut current = Some(id.clone());
     let mut named = true;
     while let Some(one) = current {
-        if !seen.insert(one.as_str().to_owned()) {
+        if !seen.insert(one.clone()) {
             // A run met twice is a line someone edited into a loop: the
             // walk stops before that run is read again.
             break;
@@ -226,8 +230,8 @@ fn resume_from(store: &SessionStore, id: &str) -> Result<(RunId, Vec<Message>), 
         named = false;
     }
     let mut conversation = Vec::new();
-    for piece in pieces.iter().rev() {
-        conversation.extend(piece.iter().cloned());
+    for piece in pieces.into_iter().rev() {
+        conversation.extend(piece);
     }
     Ok((id, conversation))
 }
