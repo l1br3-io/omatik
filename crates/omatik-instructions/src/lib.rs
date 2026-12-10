@@ -192,4 +192,50 @@ mod tests {
             "the fixed order: base text, files top first, skills"
         );
     }
+
+    /// One test through the piece as the core holds it: three
+    /// `AGENTS.md` files, the top one first; a skill at the root; and
+    /// a word from above the root that never comes, whatever sits
+    /// above the root on the disk.
+    #[test]
+    fn the_piece_holds_the_order_and_the_boundary_over_real_files() {
+        let dir = TestDir::new();
+        let above = dir.file("above");
+        let root = above.join("root");
+        let between = root.join("between");
+        let working = between.join("working");
+        std::fs::create_dir_all(&working).expect("the directories are made");
+        std::fs::write(root.join(".git"), "gitdir: elsewhere\n").expect("the .git file is written");
+        let root_agents = root.join("AGENTS.md");
+        let between_agents = between.join("AGENTS.md");
+        let working_agents = working.join("AGENTS.md");
+        std::fs::write(&root_agents, "the root's text\n").expect("the root file is written");
+        std::fs::write(&between_agents, "the between's text\n")
+            .expect("the between file is written");
+        std::fs::write(&working_agents, "the working's text\n")
+            .expect("the working file is written");
+        std::fs::write(above.join("AGENTS.md"), "the word from above\n")
+            .expect("the file above is written");
+        let skill = a_skill(&root, "root-skill", "the skill at the root.");
+
+        let piece: Box<dyn Instructions> = Box::new(ProjectInstructions::new(working.clone()));
+        let text = wait(piece.system_text()).expect("the piece always answers");
+        assert_eq!(
+            text,
+            format!(
+                "{BASE_TEXT}\n\n# From: {}\nthe root's text\n\n\n# From: {}\nthe between's \
+                 text\n\n\n# From: {}\nthe working's text\n\n\n- root-skill: the skill at \
+                 the root. ({})",
+                root_agents.display(),
+                between_agents.display(),
+                working_agents.display(),
+                skill.display(),
+            ),
+            "the order top first, the skill last, and the boundary at the root"
+        );
+        assert!(
+            !text.contains("the word from above"),
+            "nothing above the root: {text:?}"
+        );
+    }
 }
