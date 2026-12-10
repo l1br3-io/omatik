@@ -86,9 +86,11 @@ pub(crate) async fn run_one(
     let kept: Arc<Mutex<Option<OutputKeeper>>> = Arc::new(Mutex::new(None));
 
     // Each hook runs inside its limit, around the JSON on its standard
-    // input, the read of its two streams, and the wait for its exit:
-    // nothing of a hook outlives the limit, and whatever is still
-    // running when it lands is killed with everything it started.
+    // input, the read of its standard error, and the wait for its
+    // exit: whatever of the hook is still running when the limit lands
+    // is killed with everything it started. One thing is beyond the
+    // kill, and the page says so: a child that leaves the process
+    // group on purpose (it calls setsid) is not reached by it.
     let limit = std::time::Duration::from_secs(hook.timeout_s);
     let body = async {
         // One join for everything: the JSON goes out on standard input
@@ -457,6 +459,16 @@ fn kill_group(pid: Option<i32>) {
     }
 }
 
+/// How long a hook may run, spelled for one line: `1 second`, and
+/// `N seconds` for any other count.
+fn seconds_text(timeout_s: u64) -> String {
+    if timeout_s == 1 {
+        String::from("1 second")
+    } else {
+        format!("{timeout_s} seconds")
+    }
+}
+
 /// What ended a hook that did not end by itself.
 enum Stop {
     /// Its own time limit.
@@ -501,8 +513,8 @@ async fn ended_by_the_group_kill(
             Stop::Limit => (
                 false,
                 Some(format!(
-                    "the hook timed out after {timeout_s} seconds and was told to stop; \
-                     it may still be running"
+                    "the hook timed out after {} and was told to stop; it may still be running",
+                    seconds_text(timeout_s)
                 )),
             ),
         },
@@ -537,7 +549,8 @@ fn what_the_shell_said(
             Stop::Limit => (
                 false,
                 Some(format!(
-                    "the hook timed out after {timeout_s} seconds and was killed"
+                    "the hook timed out after {} and was killed",
+                    seconds_text(timeout_s)
                 )),
             ),
         };
@@ -867,7 +880,7 @@ mod tests {
         assert!(!ran.blocked, "a timeout is an error and never a block");
         let reason = ran.reason.expect("a timeout is an error");
         assert!(
-            reason.contains("timed out after 1 seconds"),
+            reason.contains("timed out after 1 second and was killed"),
             "the reason names the limit: {reason}"
         );
         let pid_line = std::fs::read_to_string(dir.file("asleep.pid")).expect("the pid is written");
