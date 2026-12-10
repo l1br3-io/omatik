@@ -914,6 +914,10 @@ mod tests {
             let ProviderError::Config(message) = error else {
                 panic!("a malformed escape read as {error:?}");
             };
+            assert!(
+                message.contains("user information whose percent escapes cannot be read"),
+                "says so: {message}"
+            );
             for part in ["secret", "plain.example", "%2x", "/v1"] {
                 assert!(
                     !message.contains(part),
