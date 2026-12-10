@@ -298,7 +298,7 @@ fn the_first_blocking_hook_s_reason_is_what_the_model_gets() {
 /// A hook that does not block but says something is not the reason: the
 /// blocking hook's text is what the model gets.
 #[test]
-fn a_blocking_hook_s_text_beats_a_earlier_hook_s_error() {
+fn a_blocking_hook_s_text_beats_an_earlier_hook_s_error() {
     let store = FakeStore::new();
     let (request, provider) = block_setup_with(
         &store,
