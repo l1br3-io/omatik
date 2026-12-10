@@ -48,7 +48,7 @@ clippy:
 test path='':
     @scripts/test.sh "{{path}}"
 
-# Every local link in README.md and docs/*.md resolves?
+# Every local link in README.md and every page under docs/ resolves?
 docs-check:
     @scripts/check_docs_links.sh
 

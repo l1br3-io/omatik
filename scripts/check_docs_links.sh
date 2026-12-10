@@ -12,14 +12,17 @@
 # with a title, or in angle brackets. External links (http, https,
 # mailto) are not checked. Silent when it passes; names the link when
 # not.
-# --selftest makes eleven cases under a temporary directory: good links
-# from the index, a missing file, a missing anchor, a page linked only
-# from above the Documentation heading, a page in a subfolder of docs/
-# missing from the index and linked there, a broken link in such a
-# page, a link and a Documentation heading inside a fenced example, a
+# --selftest makes fourteen cases under a temporary directory: good
+# links from the index, a missing file, a missing anchor, a page linked
+# only from above the Documentation heading, a page in a subfolder of
+# docs/ missing from the index and linked there, a broken link in such
+# a page, a link and a Documentation heading inside a fenced example, a
 # Documentation heading inside a fenced example, a fenced # comment
-# inside the index, the four tolerated link and heading forms, and an
-# anchor into a fenced heading. Silent when it passes.
+# inside the index, the four tolerated link and heading forms, an
+# anchor into a fenced heading, a link inside a fenced example in
+# README and in a page under docs/, a fenced block indented inside a
+# list item, and a fence line with a label inside a block. Silent when
+# it passes.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -34,20 +37,32 @@ slug() {
         | sed -E 's/[^a-z0-9 -]//g; s/ /-/g'
 }
 
-# fence_awk is the one awk function both headings and index_links use,
-# with the rule that applies it to every line. A fenced block is code,
-# not prose: a fence opens with a line which, after at most three
-# spaces, starts with three backticks or three tildes, and closes with
-# a line which starts with the same character, at least as many times.
-# The text after an opening backtick fence (bash, say) is not part of
-# the marker. Every line inside a block, the two fences included, is
-# skipped.
+# fence_awk is the one awk function headings, index_links and
+# check_file use, with the rule that applies it to every line. A fenced
+# block is code, not prose: a fence opens with a line which, after at
+# most three spaces, starts with three backticks or three tildes, and
+# closes with a line which, after at most three spaces, starts with the
+# same character as the block's fence, at least as many times, and
+# nothing but spaces and tabs follows it. The text after an opening
+# backtick fence (bash, say) is not part of the marker. Every line
+# inside a block, the two fences included, is skipped.
 fence_awk='
-function fence(line,    s, n, c, m, i) {
+function fence(line,    s, n, c, m, i, rest) {
     skip = 0
     if (infence) {
         skip = 1
-        if (substr(line, 1, flen) == fmark) infence = 0
+        s = line
+        n = 0
+        while (n < 3 && substr(s, 1, 1) == " ") { s = substr(s, 2); n++ }
+        c = substr(s, 1, 1)
+        if (c == substr(fmark, 1, 1)) {
+            m = 0
+            while (substr(s, m + 1, 1) == c) m++
+            if (m >= flen) {
+                rest = substr(s, m + 1)
+                if (rest !~ /[^ \t]/) infence = 0
+            }
+        }
         return
     }
     s = line
@@ -140,7 +155,11 @@ check_file() { # $1 markdown file
                 ok=1
             fi
         fi
-    done < <(grep -oE '\]\(([^)]+)\)' "$md" | sed -E 's/^\]\((.*)\)$/\1/')
+    # Fenced blocks are code, not prose: the same fence filter that
+    # headings and index_links use drops those lines before the links
+    # are read. fence_awk alone prints nothing (its rule only skips),
+    # so its rule is joined by a second one that prints what survives.
+    done < <(awk "$fence_awk"'{ if (!skip) print }' "$md" | grep -oE '\]\(([^)]+)\)' | sed -E 's/^\]\((.*)\)$/\1/')
     return "$ok"
 }
 
@@ -423,6 +442,76 @@ EOF
     out=$("$self" --root "$tmp" 2>&1) && st=0 || st=$?
     if [ "$st" -eq 0 ] || ! printf '%s' "$out" | grep -q 'page.md#comment'; then
         echo "selftest case 11 failed: an anchor into a fenced heading should fail naming the link (exit $st): $out"
+        ok=1
+    fi
+
+    # A link inside a fenced example is code, not prose, in README and
+    # in a page under docs/ alike: with everything else right, the gate
+    # passes in silence.
+    printf '# Fake page\n\n## The Heading\n\n```text\nA [the format](format.md) example.\n```\n\ntext\n' > "$tmp/docs/sub/page.md"
+    cat > "$tmp/README.md" <<'EOF'
+# Fake readme
+
+```text
+An example: [example](absent.md)
+```
+
+## Documentation
+
+- A [deep page](docs/sub/page.md).
+EOF
+    out=$("$self" --root "$tmp" 2>&1) && st=0 || st=$?
+    if [ "$st" -ne 0 ] || [ -n "$out" ]; then
+        echo "selftest case 12 failed: a link inside a fenced example should not count in README or in a page (exit $st)${out:+: $out}"
+        ok=1
+    fi
+
+    # A fenced block indented inside a list item closes the way
+    # markdown writes it, indented like its opening fence: the page
+    # linked after it still counts, and the gate passes in silence.
+    printf '# First page\n' > "$tmp/docs/sub/first.md"
+    cat > "$tmp/README.md" <<'EOF'
+# Fake readme
+
+## Documentation
+
+- A [first page](docs/sub/first.md).
+
+  ```sh
+  # comment
+  ```
+
+- A [deep page](docs/sub/page.md).
+EOF
+    out=$("$self" --root "$tmp" 2>&1) && st=0 || st=$?
+    if [ "$st" -ne 0 ] || [ -n "$out" ]; then
+        echo "selftest case 13 failed: an indented closing fence should close the block (exit $st)${out:+: $out}"
+        ok=1
+    fi
+    rm -f "$tmp/docs/sub/first.md"
+
+    # A fence line with a label inside a block does not close it:
+    # the heading and the link after it stay inside the block, so the
+    # page is in no real index, and the gate fails and names it.
+    cat > "$tmp/README.md" <<'EOF'
+# Fake readme
+
+```text
+Here is how a shell fence is written:
+
+```sh
+echo hi
+
+## Documentation
+
+- A [deep page](docs/sub/page.md).
+```
+
+There is no real Documentation index here.
+EOF
+    out=$("$self" --root "$tmp" 2>&1) && st=0 || st=$?
+    if [ "$st" -eq 0 ] || ! printf '%s' "$out" | grep -q 'docs/sub/page.md'; then
+        echo "selftest case 14 failed: a fence line with a label inside a block should not close it (exit $st): $out"
         ok=1
     fi
 
