@@ -510,8 +510,10 @@ dependencies = [
  "anyhow",
  "clap",
  "omatik-provider-openai",
+ "serde",
  "serde_json",
  "thiserror",
+ "toml",
 ]
 
 [[package]]

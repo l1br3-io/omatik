@@ -6,6 +6,12 @@
 //! `omatik.toml` from supplying `base_url`. An empty value is no value:
 //! the next place is read, as the provider's own settings read them.
 //!
+//! The policy file is read once, here: its text goes whole to the parts
+//! of other modules (`policy` takes `[[rules]]` and `[secrets]` out of
+//! the same document), and the settings at its top are read with a
+//! refusal for a key at the top that nobody knows, so a typo never
+//! passes in silence.
+//!
 //! The environment and the current directory are read at the edge, by
 //! `main`, and handed in here: a lookup and a path, never read from the
 //! machine inside this module, so a test hands in its own.
@@ -13,7 +19,10 @@
 
 use std::path::{Path, PathBuf};
 
-/// What went wrong while resolving the settings.
+use serde::Deserialize;
+
+/// What went wrong while resolving the settings, or while reading
+/// `omatik.toml`.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum SettingsError {
@@ -26,6 +35,32 @@ pub enum SettingsError {
     /// Neither `OMATIK_HOME` nor `HOME` names where runs are kept.
     #[error("no home directory: neither OMATIK_HOME nor HOME is set")]
     NoHomeDirectory,
+    /// The policy file could not be read.
+    #[error("{}: {source}", path.display())]
+    ReadFile {
+        /// The path that could not be read.
+        path: PathBuf,
+        /// What the operating system said.
+        source: std::io::Error,
+    },
+    /// The policy file is not valid TOML, or a key at its top that this
+    /// build does not know is there. The message of the TOML reader
+    /// names the line and the key.
+    #[error("omatik.toml: {0}")]
+    Toml(#[from] toml::de::Error),
+    /// The file carries `api_key`. The key never comes from this file.
+    #[error(
+        "api_key never comes from omatik.toml: set the key with OMATIK_API_KEY or OPENAI_API_KEY"
+    )]
+    ApiKeyInFile,
+    /// A price is not one omatik reads. The message says why.
+    #[error("{key}: {reason}")]
+    BadPrice {
+        /// The key the price came from.
+        key: &'static str,
+        /// Why the price is refused.
+        reason: String,
+    },
 }
 
 /// What the command line carries for the settings.
@@ -54,6 +89,12 @@ pub struct FileSettings {
     pub base_url: Option<String>,
     /// What `max_turns` carried.
     pub max_turns: Option<u32>,
+    /// What `input_price` carried, as whole millionths of a dollar per
+    /// million tokens.
+    pub input_price: Option<u64>,
+    /// What `output_price` carried, as whole millionths of a dollar per
+    /// million tokens.
+    pub output_price: Option<u64>,
 }
 
 /// The policy file to read, as the settings resolved it.
@@ -179,9 +220,197 @@ fn first_set<'a>(levels: &[Option<&'a str>]) -> Option<&'a str> {
         .find(|value| !value.is_empty())
 }
 
+/// The text of the policy file, read once, and what this build's own
+/// keys at its top say.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileText {
+    /// The whole text of the file, for the parts of other modules that
+    /// read the same document (`policy` takes `[[rules]]` and
+    /// `[secrets]` out of it; it is not read again).
+    pub text: String,
+    /// The settings at the top of the file.
+    pub settings: FileSettings,
+    /// One line per table for a part this build lacks, to go to standard
+    /// error.
+    pub warnings: Vec<String>,
+}
+
+/// The shape of the policy file, as far as this build reads it. A key at
+/// the top that is not here is refused by the reader, so a typo never
+/// passes in silence. `rules` and `secrets` belong to the `policy`
+/// crate, which reads them out of the same text; `mcp` belongs to a part
+/// this build does not have, and is ignored with a line.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileDocument {
+    /// The model to ask for.
+    model: Option<String>,
+    /// Where the endpoint answers.
+    base_url: Option<String>,
+    /// How many turns a run may take.
+    max_turns: Option<u32>,
+    /// The price of the tokens a turn takes in, per million.
+    input_price: Option<String>,
+    /// The price of the tokens a turn writes, per million.
+    output_price: Option<String>,
+    /// The key, refused: it never comes from this file.
+    api_key: Option<String>,
+    /// The `[[rules]]` tables, the policy crate's own. Named here only
+    /// so the key is known; the policy crate reads its part out of the
+    /// same text.
+    #[allow(
+        dead_code,
+        reason = "the key is named so it is not refused; the policy crate reads it from the text"
+    )]
+    rules: Option<Vec<toml::Table>>,
+    /// The `[secrets]` table, the policy crate's own. Named here only
+    /// so the key is known; the policy crate reads its part out of the
+    /// same text.
+    #[allow(
+        dead_code,
+        reason = "the key is named so it is not refused; the policy crate reads it from the text"
+    )]
+    secrets: Option<toml::Table>,
+    /// The `mcp` table, a part this build does not have.
+    mcp: Option<toml::Table>,
+}
+
+/// Reads the policy file the settings name, once. The file `--policy`
+/// named must be readable; the default file is the defaults when there
+/// is none.
+///
+/// # Errors
+/// `SettingsError::ReadFile` when a file that must be read cannot be,
+/// `SettingsError::Toml` when it is not valid TOML or carries a key at
+/// the top that this build does not know, `SettingsError::ApiKeyInFile`
+/// when it carries `api_key`, and `SettingsError::BadPrice` when a
+/// price is not one omatik reads.
+pub fn read_policy_file(path: &PolicyPath) -> Result<Option<FileText>, SettingsError> {
+    let must_read = matches!(path, PolicyPath::Named(_));
+    let path = match path {
+        PolicyPath::Named(path) | PolicyPath::Default(path) => path,
+    };
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(source) if !must_read && source.kind() == std::io::ErrorKind::NotFound => {
+            // The default file is not there: the defaults stand, and
+            // nothing else is read.
+            return Ok(None);
+        }
+        Err(source) => {
+            return Err(SettingsError::ReadFile {
+                path: path.clone(),
+                source,
+            });
+        }
+    };
+    let (settings, warnings) = parse_settings(&text)?;
+    Ok(Some(FileText {
+        text,
+        settings,
+        warnings,
+    }))
+}
+
+/// Reads this build's own keys out of the text of the policy file, with
+/// one line per table for a part this build lacks.
+///
+/// # Errors
+/// `SettingsError::Toml` when the text is not valid TOML or a key at
+/// the top is not one this build knows, `SettingsError::ApiKeyInFile`
+/// when it carries `api_key`, and `SettingsError::BadPrice` when a
+/// price is not one omatik reads.
+fn parse_settings(text: &str) -> Result<(FileSettings, Vec<String>), SettingsError> {
+    let document: FileDocument = toml::from_str(text)?;
+    if document.api_key.is_some() {
+        return Err(SettingsError::ApiKeyInFile);
+    }
+    let mut warnings = Vec::new();
+    if document.mcp.is_some() {
+        warnings.push(
+            "mcp servers are a part this build does not have: the mcp table is ignored".to_owned(),
+        );
+    }
+    let input_price = price_of(document.input_price.as_deref(), "input_price")?;
+    let output_price = price_of(document.output_price.as_deref(), "output_price")?;
+    Ok((
+        FileSettings {
+            model: document.model,
+            base_url: document.base_url,
+            max_turns: document.max_turns,
+            input_price,
+            output_price,
+        },
+        warnings,
+    ))
+}
+
+/// A price from its text: whole millionths of a dollar per million
+/// tokens. `"0.15"` is 150,000. The text is digits with at most one dot
+/// and at most six decimals; nothing is a floating-point number.
+///
+/// # Errors
+/// `SettingsError::BadPrice` for a negative price, one with more than
+/// six decimals, one that is not such a number, and one too large to
+/// hold.
+fn price_of(text: Option<&str>, key: &'static str) -> Result<Option<u64>, SettingsError> {
+    let Some(text) = text else {
+        return Ok(None);
+    };
+    let bad = |reason: &str| SettingsError::BadPrice {
+        key,
+        reason: reason.to_owned(),
+    };
+    if text.starts_with('-') {
+        return Err(bad("a negative price is refused"));
+    }
+    let (whole, fraction) = match text.split_once('.') {
+        Some((whole, fraction)) => (whole, fraction),
+        None => (text, ""),
+    };
+    if fraction.len() > 6 {
+        return Err(bad("it has more than six decimals"));
+    }
+    let whole_ok = !whole.is_empty() && whole.bytes().all(|byte| byte.is_ascii_digit());
+    let fraction_ok = fraction.bytes().all(|byte| byte.is_ascii_digit());
+    if !whole_ok || !fraction_ok {
+        return Err(bad(
+            "it is not a number: digits with at most one dot and at most six decimals",
+        ));
+    }
+    let whole_millionths = whole
+        .parse::<u64>()
+        .map_err(|_| bad("it is too large to hold"))?
+        .checked_mul(1_000_000)
+        .ok_or_else(|| bad("it is too large to hold"))?;
+    let mut padded = fraction.to_owned();
+    while padded.len() < 6 {
+        padded.push('0');
+    }
+    let fraction_millionths = padded
+        .parse::<u64>()
+        .map_err(|_| bad("it is too large to hold"))?;
+    Ok(Some(
+        whole_millionths
+            .checked_add(fraction_millionths)
+            .ok_or_else(|| bad("it is too large to hold"))?,
+    ))
+}
+
+/// The cost of tokens at a price, in millionths of a dollar: the tokens
+/// times the price, divided by a million, rounded to the nearest whole
+/// millionth. A product beyond what a u64 holds is saturated: a cost
+/// that large is beyond absurd, and the line still shows a number.
+pub fn cost_micros(tokens: u64, price: u64) -> u64 {
+    tokens.saturating_mul(price).saturating_add(500_000) / 1_000_000
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{FileSettings, Flags, PolicyPath, SettingsError, resolve};
+    use super::{
+        FileSettings, Flags, PolicyPath, SettingsError, cost_micros, parse_settings, price_of,
+        resolve,
+    };
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
 
@@ -658,5 +887,153 @@ mod tests {
             "names the variable: {shown}"
         );
         assert!(shown.contains("omatik.toml"), "names the file: {shown}");
+    }
+
+    /// Every key this build knows at the top of the file is read.
+    #[test]
+    fn every_key_is_read() {
+        let text = r#"
+model = "qwen3:8b"
+base_url = "http://localhost:11434/v1"
+max_turns = 20
+input_price = "0.15"
+output_price = "0.60"
+"#;
+        let (file, warnings) = parse_settings(text).expect("every key is read");
+        assert_eq!(file.model.as_deref(), Some("qwen3:8b"));
+        assert_eq!(file.base_url.as_deref(), Some("http://localhost:11434/v1"));
+        assert_eq!(file.max_turns, Some(20));
+        assert_eq!(
+            file.input_price,
+            Some(150_000),
+            "0.15 is 150,000 millionths"
+        );
+        assert_eq!(
+            file.output_price,
+            Some(600_000),
+            "0.60 is 600,000 millionths"
+        );
+        assert!(warnings.is_empty(), "nothing to warn about: {warnings:?}");
+    }
+
+    /// A key at the top that this build does not know is an error that
+    /// names it, so a typo never passes in silence.
+    #[test]
+    fn an_unknown_top_level_key_is_an_error_that_names_it() {
+        let text = "model2 = \"qwen3:8b\"\n";
+        let error = parse_settings(text).expect_err("an unknown key is an error");
+        let shown = error.to_string();
+        assert!(shown.contains("model2"), "names the key: {shown}");
+    }
+
+    /// `api_key` in the file is refused: the key never comes from this
+    /// file.
+    #[test]
+    fn api_key_in_the_file_is_refused_and_names_the_key() {
+        let text = "api_key = \"never-in-a-file\"\n";
+        let error = parse_settings(text).expect_err("api_key is refused");
+        let shown = error.to_string();
+        assert!(shown.contains("api_key"), "names the key: {shown}");
+        assert!(
+            shown.contains("OMATIK_API_KEY"),
+            "says where the key belongs: {shown}"
+        );
+        assert!(
+            !shown.contains("never-in-a-file"),
+            "the value is not shown: {shown}"
+        );
+    }
+
+    /// A price is a string that becomes whole millionths of a dollar
+    /// per million tokens.
+    #[test]
+    fn a_price_becomes_whole_millionths_of_a_dollar() {
+        assert_eq!(
+            price_of(Some("0.15"), "input_price").expect("0.15 is a price"),
+            Some(150_000)
+        );
+        assert_eq!(
+            price_of(Some("15"), "input_price").expect("15 is a price"),
+            Some(15_000_000)
+        );
+        assert_eq!(
+            price_of(Some("0.150000"), "input_price").expect("six decimals is a price"),
+            Some(150_000)
+        );
+        assert_eq!(
+            price_of(Some("0"), "input_price").expect("0 is a price"),
+            Some(0)
+        );
+    }
+
+    /// 812 tokens at the price of "0.15" cost 122 millionths.
+    #[test]
+    fn tokens_times_the_price_rounded_cost_122() {
+        assert_eq!(cost_micros(812, 150_000), 122);
+    }
+
+    /// More than six decimals, and a negative price, are errors that
+    /// name the key.
+    #[test]
+    fn a_price_with_more_than_six_decimals_or_a_negative_one_is_an_error() {
+        let error =
+            price_of(Some("0.1500001"), "input_price").expect_err("seven decimals is an error");
+        let shown = error.to_string();
+        assert!(shown.contains("input_price"), "names the key: {shown}");
+        assert!(shown.contains("six decimals"), "says why: {shown}");
+
+        let error =
+            price_of(Some("-0.15"), "output_price").expect_err("a negative price is an error");
+        let shown = error.to_string();
+        assert!(shown.contains("output_price"), "names the key: {shown}");
+        assert!(shown.contains("negative"), "says why: {shown}");
+
+        let error = price_of(Some("half"), "input_price").expect_err("not a number is an error");
+        let shown = error.to_string();
+        assert!(shown.contains("input_price"), "names the key: {shown}");
+        assert!(shown.contains("not a number"), "says why: {shown}");
+    }
+
+    /// `[[mcp.servers]]`, a table for a part this build does not have,
+    /// is ignored with one line to carry to standard error.
+    #[test]
+    fn an_mcp_table_is_ignored_with_one_line() {
+        let text = "model = \"qwen3:8b\"\n\n[[mcp.servers]]\ncommand = [\"a-server\"]\n";
+        let (file, warnings) = parse_settings(text).expect("the mcp table is ignored");
+        assert_eq!(file.model.as_deref(), Some("qwen3:8b"), "the rest is read");
+        let warning = warnings.first().expect("one line for the mcp table");
+        assert_eq!(warnings.len(), 1, "one line: {warnings:?}");
+        assert!(
+            warning.contains("mcp"),
+            "the line names the part: {warning}"
+        );
+    }
+
+    /// `[[rules]]` and `[secrets]` are not this build's keys, but they
+    /// are known: the file parses, and their parts are left to their own
+    /// crate, which reads them out of the same text.
+    #[test]
+    fn the_rules_and_secrets_are_left_to_their_own_crate() {
+        let text = r#"
+model = "qwen3:8b"
+
+[secrets]
+env = ["GITHUB_TOKEN"]
+
+[[rules]]
+tool = "shell"
+command = "cargo test*"
+decision = "allow"
+"#;
+        let (file, warnings) = parse_settings(text).expect("the parts of policy are known keys");
+        assert_eq!(file.model.as_deref(), Some("qwen3:8b"));
+        assert!(warnings.is_empty());
+    }
+
+    /// A line that is not valid TOML is an error.
+    #[test]
+    fn a_line_that_is_not_valid_toml_is_an_error() {
+        let error = parse_settings("model = ").expect_err("a broken line is an error");
+        assert!(matches!(error, SettingsError::Toml(_)));
     }
 }
