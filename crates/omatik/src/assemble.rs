@@ -375,22 +375,28 @@ mod tests {
         let tools = &agent.adapters.tools;
         let cancel = omatik_core::adapter::Cancel::new();
 
-        // One command, both names: printenv finds neither.
-        let outcome = wait(tools.run(
-            &a_shell_call("printenv OMATIK_API_KEY OPENAI_API_KEY"),
-            cancel.clone(),
-        ));
-        assert!(
-            outcome.output.contains("exit status: 1"),
-            "printenv found nothing: {output:?} {error:?}",
-            output = outcome.output,
-            error = outcome.error
-        );
-        assert!(
-            !outcome.output.contains("key-value"),
-            "no key in what the command wrote: {out:?}",
-            out = outcome.output
-        );
+        // Each name gets a command of its own: this machine's printenv
+        // prints nothing at all when the first name it is given is
+        // missing, so one command with two names could never show the
+        // second key's value here.
+        for (name, value) in [
+            ("OMATIK_API_KEY", "the-omatik-key-value"),
+            ("OPENAI_API_KEY", "the-openai-key-value"),
+        ] {
+            let outcome =
+                wait(tools.run(&a_shell_call(&format!("printenv {name}")), cancel.clone()));
+            assert!(
+                outcome.output.contains("exit status: 1"),
+                "printenv found nothing for {name}: {output:?} {error:?}",
+                output = outcome.output,
+                error = outcome.error
+            );
+            assert!(
+                !outcome.output.contains(value),
+                "no {name} value in what the command wrote: {out:?}",
+                out = outcome.output
+            );
+        }
 
         // The mask can be asked about the two values.
         assert_eq!(agent.secrets.mask("the-omatik-key-value"), "***");

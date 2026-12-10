@@ -848,21 +848,31 @@ fn a_call_that_needs_an_answer_with_nobody_there_exits_three() {
     );
 }
 
-/// Case 11: the fake model asks for `shell` with one command that
-/// reads both key variables' names. With both set, and once more with
-/// only `OPENAI_API_KEY` set, the command finds nothing: the output
-/// has no key, and the command saw no key to print.
+/// Case 11: the fake model asks for `shell` with one command per name,
+/// `printenv OMATIK_API_KEY` and then `printenv OPENAI_API_KEY` - this
+/// machine's printenv prints nothing at all when the first name it is
+/// given is missing, so one command with two names could never show
+/// the second key's value here. With both variables set, and once more
+/// with only `OPENAI_API_KEY` set, each command finds nothing: exit
+/// status 1, and no value in what it wrote.
 #[test]
 fn the_key_is_not_in_what_a_command_sees() {
     let world = sandbox();
     let server = start_server();
     let omatik_key = "a-test-omatik-key";
     let openai_key = "a-test-openai-key";
-    let command = r#"{"command":"printenv OMATIK_API_KEY OPENAI_API_KEY"}"#;
-    server.script(tool_call_stream("call_1", "shell", command));
-    server.script(text_stream("I could not see the key."));
-    server.script(tool_call_stream("call_2", "shell", command));
-    server.script(text_stream("I could not see it either."));
+    let omatik_command = r#"{"command":"printenv OMATIK_API_KEY"}"#;
+    let openai_command = r#"{"command":"printenv OPENAI_API_KEY"}"#;
+    // Two turns of calls, one per name, then the model's answer; the
+    // same for the second run.
+    for (call_one, call_two, answer) in [
+        ("call_1", "call_2", "I could not see the key."),
+        ("call_3", "call_4", "I could not see it either."),
+    ] {
+        server.script(tool_call_stream(call_one, "shell", omatik_command));
+        server.script(tool_call_stream(call_two, "shell", openai_command));
+        server.script(text_stream(answer));
+    }
     // The command runs only when a rule allows it, so the test writes
     // the same rule case 3 does, for this command.
     std::fs::write(
@@ -873,7 +883,17 @@ fn the_key_is_not_in_what_a_command_sees() {
     let args = json_run(&server, "What is the key?");
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
 
-    // Both variables set: one command, and it finds neither.
+    // The results of a run, each asserted on its own.
+    let results = |stdout: &str| -> Vec<serde_json::Value> {
+        events(stdout)
+            .into_iter()
+            .filter(|event| {
+                event.get("kind").and_then(serde_json::Value::as_str) == Some("tool.result")
+            })
+            .collect()
+    };
+
+    // Both variables set: each command finds its name gone.
     let outcome = run_binary(
         &refs,
         &[
@@ -894,28 +914,26 @@ fn the_key_is_not_in_what_a_command_sees() {
         !stdout.contains(openai_key),
         "no second key in the events: {stdout}"
     );
-    let run_events = events(&stdout);
-    let result = event_of(&run_events, "tool.result").expect("the call ran");
-    let output = result
-        .get("output")
-        .and_then(serde_json::Value::as_str)
-        .expect("an output");
-    assert!(
-        output.contains("exit status: 1"),
-        "printenv found nothing: {output:?}"
-    );
-    assert!(
-        !output.contains(omatik_key),
-        "no key in what the command wrote"
-    );
-    assert!(
-        !output.contains(openai_key),
-        "no second key in what the command wrote"
-    );
-    assert!(
-        !output.contains("***"),
-        "the mask had nothing to hide: {output:?}"
-    );
+    let run_results = results(&stdout);
+    assert_eq!(run_results.len(), 2, "one result per name: {stdout}");
+    for result in &run_results {
+        let output = result
+            .get("output")
+            .and_then(serde_json::Value::as_str)
+            .expect("an output");
+        assert!(
+            output.contains("exit status: 1"),
+            "printenv found nothing: {output:?}"
+        );
+        assert!(
+            !output.contains(omatik_key) && !output.contains(openai_key),
+            "no key in what the command wrote: {output:?}"
+        );
+        assert!(
+            !output.contains("***"),
+            "the mask had nothing to hide: {output:?}"
+        );
+    }
 
     // Once more, with only OPENAI_API_KEY set.
     let outcome = run_binary(
@@ -931,16 +949,22 @@ fn the_key_is_not_in_what_a_command_sees() {
         !stdout.contains(openai_key),
         "no second key in the events: {stdout}"
     );
-    let run_events = events(&stdout);
-    let result = event_of(&run_events, "tool.result").expect("the call ran");
-    let output = result
-        .get("output")
-        .and_then(serde_json::Value::as_str)
-        .expect("an output");
-    assert!(
-        output.contains("exit status: 1"),
-        "printenv found nothing: {output:?}"
-    );
+    let run_results = results(&stdout);
+    assert_eq!(run_results.len(), 2, "one result per name: {stdout}");
+    for result in &run_results {
+        let output = result
+            .get("output")
+            .and_then(serde_json::Value::as_str)
+            .expect("an output");
+        assert!(
+            output.contains("exit status: 1"),
+            "printenv found nothing: {output:?}"
+        );
+        assert!(
+            !output.contains(openai_key),
+            "no second key in what the command wrote: {output:?}"
+        );
+    }
 }
 
 /// An address nothing answers at: a port that was taken and let go.
