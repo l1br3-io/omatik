@@ -203,7 +203,7 @@ fn block<'a, I: Iterator<Item = &'a str>>(lines: &mut std::iter::Peekable<I>) ->
 mod tests {
     use super::list;
     use crate::find;
-    use crate::testdir::TestDir;
+    use crate::testdir::{TestDir, a_range_with_a_middle_link};
     use std::path::{Path, PathBuf};
 
     /// Writes one skill: the directory `.agents/skills/<name>/` under
@@ -518,22 +518,6 @@ mod tests {
             Vec::<String>::new(),
             "the link out is not listed: {found:?}"
         );
-    }
-
-    /// A tree with a link in the middle of the range, the same shape
-    /// the `AGENTS.md` tests build: the root, the middle directory
-    /// behind a link, and the working directory under the link.
-    fn a_range_with_a_middle_link(dir: &TestDir) -> (Vec<std::path::PathBuf>, std::path::PathBuf) {
-        let root = dir.file("root");
-        std::fs::create_dir_all(&root).expect("the root is made");
-        std::fs::write(root.join(".git"), "gitdir: elsewhere\n").expect("the .git file is written");
-        let elsewhere = dir.file("elsewhere");
-        std::fs::create_dir_all(&elsewhere).expect("the folder the link names is made");
-        let middle = root.join("between");
-        std::os::unix::fs::symlink(&elsewhere, &middle).expect("the link is made");
-        let working = middle.join("working");
-        std::fs::create_dir_all(&working).expect("the working directory is made");
-        (crate::find::directories(&working), middle)
     }
 
     /// A skill in the middle, behind the link, is listed: its real

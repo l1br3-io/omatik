@@ -192,3 +192,23 @@ mod tests {
         take_free_dir(candidate.clone(), || candidate.clone());
     }
 }
+
+/// A tree with a link in the middle of the range: the root with its
+/// `.git`, the middle directory behind a link to a folder outside the
+/// root, and the working directory under the link. The range of the
+/// walk hands itself back with the middle's path, top first, for the
+/// tests of `AGENTS.md` files and of skills both.
+pub(crate) fn a_range_with_a_middle_link(
+    dir: &TestDir,
+) -> (Vec<std::path::PathBuf>, std::path::PathBuf) {
+    let root = dir.file("root");
+    std::fs::create_dir_all(&root).expect("the root is made");
+    std::fs::write(root.join(".git"), "gitdir: elsewhere\n").expect("the .git file is written");
+    let elsewhere = dir.file("elsewhere");
+    std::fs::create_dir_all(&elsewhere).expect("the folder the link names is made");
+    let middle = root.join("between");
+    std::os::unix::fs::symlink(&elsewhere, &middle).expect("the link is made");
+    let working = middle.join("working");
+    std::fs::create_dir_all(&working).expect("the working directory is made");
+    (crate::find::directories(&working), middle)
+}

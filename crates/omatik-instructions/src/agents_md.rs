@@ -121,7 +121,7 @@ fn text_of(bytes: &[u8]) -> Option<(&str, bool)> {
 mod tests {
     use super::{CAP, CUT_NOTE, NOT_UTF8_NOTE, UNREADABLE_NOTE, read, take};
     use crate::find;
-    use crate::testdir::TestDir;
+    use crate::testdir::{TestDir, a_range_with_a_middle_link};
     use std::io::Read;
     use std::path::Path;
 
@@ -254,23 +254,6 @@ mod tests {
         );
     }
 
-    /// A tree with a link in the middle of the range: the root, the
-    /// middle directory behind a link to a folder outside the root,
-    /// and the working directory under the link. The three paths of
-    /// the range, top first.
-    fn a_range_with_a_middle_link(dir: &TestDir) -> (Vec<std::path::PathBuf>, std::path::PathBuf) {
-        let root = dir.file("root");
-        std::fs::create_dir_all(&root).expect("the root is made");
-        std::fs::write(root.join(".git"), "gitdir: elsewhere\n").expect("the .git file is written");
-        let elsewhere = dir.file("elsewhere");
-        std::fs::create_dir_all(&elsewhere).expect("the folder the link names is made");
-        let middle = root.join("between");
-        std::os::unix::fs::symlink(&elsewhere, &middle).expect("the link is made");
-        let working = middle.join("working");
-        std::fs::create_dir_all(&working).expect("the working directory is made");
-        (crate::find::directories(&working), middle)
-    }
-
     /// The middle's own `AGENTS.md` is read, with its text: its real
     /// path is under the real path of the middle, a directory of the
     /// range, whatever the two ends' real paths say.
@@ -280,7 +263,6 @@ mod tests {
         let (directories, middle) = a_range_with_a_middle_link(&dir);
         let agents = middle.join("AGENTS.md");
         std::fs::write(&agents, "the middle's text\n").expect("the middle file is written");
-
         let found = read(&directories);
         assert_eq!(
             found,
