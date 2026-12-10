@@ -40,9 +40,9 @@ use omatik_core::prelude::BoxFut;
 pub enum Mode {
     /// Text mode, told whether the stream the model's text goes to is a
     /// terminal. Whether standard error is one travels once, on
-    /// [`crate::run::RunRequest`], so the fact is in one place and the
-    /// stream is never split: the activity lines escaped by the sink
-    /// and the warnings beside it not.
+    /// [`crate::run::RunRequest`], so the fact is in one place: the
+    /// activity lines and the warnings on standard error get the same
+    /// care, from that flag.
     Text {
         /// Whether the stream the model's text goes to is a terminal.
         out_is_terminal: bool,
