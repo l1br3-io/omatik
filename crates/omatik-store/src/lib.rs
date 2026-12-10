@@ -94,6 +94,19 @@ pub enum StoreError {
         /// The line's number, counting from 1.
         line: u64,
     },
+    /// The run's file ends behind a half line, and nothing is appended
+    /// behind one: a line written there would leave the half line in
+    /// the middle of the file, and the run could not be read from that
+    /// line on. The append is refused and the file is left exactly as
+    /// it was; nothing repairs it, and the half line stays the file's
+    /// last line, so the run can still be read up to it.
+    #[error("{run}: line {line} ends in a half line; nothing is appended behind it")]
+    HalfLine {
+        /// The run whose file ends in a half line.
+        run: String,
+        /// The half line's number, counting from 1.
+        line: u64,
+    },
 }
 
 /// The plain-text store. One file per run under its directory:
