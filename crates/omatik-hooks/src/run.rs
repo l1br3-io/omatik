@@ -576,27 +576,20 @@ fn what_the_shell_said(
 }
 
 /// Waits a bounded time for the hook's shell to end after its group
-/// was killed, so no zombie is left behind, and hands its end back.
-/// SIGKILL normally lands at once, and a shell that had ended already
-/// hands its status back at once. When the kill cannot take effect, a
-/// process stuck in an uninterruptible wait included, the wait gives
-/// up after two seconds and hands nothing back: the text then says
-/// the hook was told to stop and may still be running, and the shell
-/// is left to the child's own kill-on-drop.
+/// was killed, so no zombie is left behind, and hands its end back:
+/// one `timeout` of two seconds, no polling. SIGKILL normally lands at
+/// once, and a shell that had ended already hands its status back at
+/// once; a wait that is dropped on the way loses nothing, for the
+/// status comes back on the next wait. When the kill cannot take
+/// effect, a process stuck in an uninterruptible wait included, the
+/// two seconds pass and the wait hands nothing back: the text then
+/// says the hook was told to stop and may still be running, and the
+/// shell is left to the child's own kill-on-drop.
 async fn reaped_after_kill(
     child: &mut tokio::process::Child,
 ) -> Option<Result<std::process::ExitStatus, std::io::Error>> {
-    let deadline = std::time::Duration::from_secs(2);
-    let started = std::time::Instant::now();
-    let poll = std::time::Duration::from_millis(50);
-    loop {
-        let slice = poll.min(deadline.saturating_sub(started.elapsed()));
-        match tokio::time::timeout(slice, child.wait()).await {
-            Ok(result) => return Some(result),
-            Err(_slice_over) if started.elapsed() >= deadline => return None,
-            Err(_slice_over) => {}
-        }
-    }
+    let wait = tokio::time::timeout(std::time::Duration::from_secs(2), child.wait());
+    wait.await.ok()
 }
 
 /// Ends the hook's process group when the wait goes away without an
