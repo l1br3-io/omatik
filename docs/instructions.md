@@ -63,12 +63,12 @@ The body of the skill.
 
 A skill is never loaded into the prompt on its own: the model decides
 when it needs one and reads the file itself with `read_file`, and that
-read goes through the permission rules like any other. At most the
-first 64 KiB of a skill's file are read; a front matter that does not
-end inside them is not used, and the skill is listed with the name of
-its folder and no description. A skill with no front matter is listed
-the same way; a file that cannot be read, or whose front matter is not
-UTF-8, is listed the same way too.
+read goes through the permission rules like any other. The first
+64 KiB of a skill's file are read, and one byte more; a front matter
+that does not end within them is not used, and the skill is listed
+with the name of its folder and no description. A skill with no front
+matter is listed the same way; a file that cannot be read, or whose
+front matter is not UTF-8, is listed the same way too.
 
 ## The order
 
