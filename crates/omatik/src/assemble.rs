@@ -73,6 +73,12 @@ impl Instructions for BaseText {
     }
 }
 
+/// The two variables the key comes from, the ones `settings::resolve`
+/// reads it from. Whichever the order picked, a command is stripped of
+/// both, and each value that is set goes into the mask: two keys are a
+/// common setup, and the one that lost must leak no other way.
+const KEY_VARIABLES: [&str; 2] = ["OMATIK_API_KEY", "OPENAI_API_KEY"];
+
 /// Puts an agent together from the resolved settings, the policy file
 /// the settings read (when there is one), the output mode, and the
 /// environment `main` read at the edge. Nothing is started before the
@@ -158,20 +164,30 @@ pub fn assemble(
     }];
 
     // The four built-in tools, working in the run's working directory. A
-    // command gets the environment of the run, minus the variable the
-    // key came from and every variable named in `[secrets] env`.
+    // command gets the environment of the run, minus both key
+    // variables, whichever the order picked, and every variable named
+    // in `[secrets] env`.
     let key_variable = settings.api_key_variable.unwrap_or("");
+    let mut stripped = secret_variables.clone();
+    for name in KEY_VARIABLES {
+        if name != key_variable {
+            stripped.push(name.to_owned());
+        }
+    }
     let tools = Builtin::new(&settings.working_directory).with_environment(command_environment(
         environment.clone(),
         key_variable,
-        &secret_variables,
+        &stripped,
     ));
 
-    // The secrets: the key, and the values of the listed variables that
-    // are set. `Secrets` leaves out a value under 8 characters.
+    // The secrets: each key variable that is set, whichever the order
+    // picked, and the values of the listed variables that are set.
+    // `Secrets` leaves out a value under 8 characters.
     let mut values = Vec::new();
-    if let Some(key) = &settings.api_key {
-        values.push(key.clone());
+    for name in KEY_VARIABLES {
+        if let Some(value) = lookup(name).filter(|value| !value.is_empty()) {
+            values.push(value);
+        }
     }
     for name in &secret_variables {
         if let Some(value) = lookup(name) {
@@ -329,6 +345,62 @@ mod tests {
         )
         .expect_err("no model anywhere is an error");
         assert!(matches!(error, SettingsError::NoModel));
+    }
+
+    /// With both key variables in the environment, a command the tools
+    /// run sees neither name, the mask can be asked about the two
+    /// values, and nothing else is taken out.
+    #[test]
+    fn a_command_sees_neither_key_variable_when_both_are_set() {
+        let environment = vec![
+            ("PATH".to_owned(), "/bin:/usr/bin".to_owned()),
+            (
+                "OMATIK_API_KEY".to_owned(),
+                "the-omatik-key-value".to_owned(),
+            ),
+            (
+                "OPENAI_API_KEY".to_owned(),
+                "the-openai-key-value".to_owned(),
+            ),
+            ("KEEP_ME".to_owned(), "visible".to_owned()),
+        ];
+        let home = TestDir::new();
+        // The command the tools run starts in the settings' working
+        // directory, so the test gives the one directory that is there.
+        let mut settings = settings_at(home.path(), &environment);
+        settings.working_directory = home.path().to_path_buf();
+        let agent = assemble(&settings, None, Mode::Json, environment).expect("the agent is built");
+        let tools = &agent.adapters.tools;
+        let cancel = omatik_core::adapter::Cancel::new();
+
+        // One command, both names: printenv finds neither.
+        let outcome = wait(tools.run(
+            &a_shell_call("printenv OMATIK_API_KEY OPENAI_API_KEY"),
+            cancel.clone(),
+        ));
+        assert!(
+            outcome.output.contains("exit status: 1"),
+            "printenv found nothing: {output:?} {error:?}",
+            output = outcome.output,
+            error = outcome.error
+        );
+        assert!(
+            !outcome.output.contains("key-value"),
+            "no key in what the command wrote: {out:?}",
+            out = outcome.output
+        );
+
+        // The mask can be asked about the two values.
+        assert_eq!(agent.secrets.mask("the-omatik-key-value"), "***");
+        assert_eq!(agent.secrets.mask("the-openai-key-value"), "***");
+
+        // Nothing else is taken out.
+        let outcome = wait(tools.run(&a_shell_call("printenv KEEP_ME"), cancel));
+        assert!(
+            outcome.output.contains("visible"),
+            "an unlisted variable is still there: {out:?}",
+            out = outcome.output
+        );
     }
 
     /// The secrets list holds the key and the listed variables that are

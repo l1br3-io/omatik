@@ -382,20 +382,21 @@ fn a_call_that_needs_an_answer_with_nobody_there_exits_three() {
     );
 }
 
-/// Case 11: the fake model asks for `shell` with a command that reads
-/// the key's variable. The output has no key, and the command saw no
-/// key to print.
+/// Case 11: the fake model asks for `shell` with one command that
+/// reads both key variables' names. With both set, and once more with
+/// only `OPENAI_API_KEY` set, the command finds nothing: the output
+/// has no key, and the command saw no key to print.
 #[test]
 fn the_key_is_not_in_what_a_command_sees() {
     let world = sandbox();
     let server = start_server();
-    let key = "a-test-key-value";
-    server.script(tool_call_stream(
-        "call_1",
-        "shell",
-        r#"{"command":"printenv OMATIK_API_KEY"}"#,
-    ));
+    let omatik_key = "a-test-omatik-key";
+    let openai_key = "a-test-openai-key";
+    let command = r#"{"command":"printenv OMATIK_API_KEY OPENAI_API_KEY"}"#;
+    server.script(tool_call_stream("call_1", "shell", command));
     server.script(text_stream("I could not see the key."));
+    server.script(tool_call_stream("call_2", "shell", command));
+    server.script(text_stream("I could not see it either."));
     // The command runs only when a rule allows it, so the test writes
     // the same rule case 3 does, for this command.
     std::fs::write(
@@ -405,17 +406,28 @@ fn the_key_is_not_in_what_a_command_sees() {
     .expect("the test's omatik.toml is written");
     let args = json_run(&server, "What is the key?");
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+
+    // Both variables set: one command, and it finds neither.
     let outcome = run_binary(
         &refs,
-        &[("OMATIK_API_KEY".to_owned(), key.to_owned())],
+        &[
+            ("OMATIK_API_KEY".to_owned(), omatik_key.to_owned()),
+            ("OPENAI_API_KEY".to_owned(), openai_key.to_owned()),
+        ],
         &world.work,
         &world.home,
         b"",
     );
-
     assert_eq!(outcome.code, 0, "the command ran: {:?}", outcome.stderr);
     let stdout = String::from_utf8(outcome.stdout).expect("the events are text");
-    assert!(!stdout.contains(key), "no key in the events: {stdout}");
+    assert!(
+        !stdout.contains(omatik_key),
+        "no key in the events: {stdout}"
+    );
+    assert!(
+        !stdout.contains(openai_key),
+        "no second key in the events: {stdout}"
+    );
     let run_events = events(&stdout);
     let result = event_of(&run_events, "tool.result").expect("the call ran");
     let output = result
@@ -426,10 +438,42 @@ fn the_key_is_not_in_what_a_command_sees() {
         output.contains("exit status: 1"),
         "printenv found nothing: {output:?}"
     );
-    assert!(!output.contains(key), "no key in what the command wrote");
+    assert!(
+        !output.contains(omatik_key),
+        "no key in what the command wrote"
+    );
+    assert!(
+        !output.contains(openai_key),
+        "no second key in what the command wrote"
+    );
     assert!(
         !output.contains("***"),
         "the mask had nothing to hide: {output:?}"
+    );
+
+    // Once more, with only OPENAI_API_KEY set.
+    let outcome = run_binary(
+        &refs,
+        &[("OPENAI_API_KEY".to_owned(), openai_key.to_owned())],
+        &world.work,
+        &world.home,
+        b"",
+    );
+    assert_eq!(outcome.code, 0, "the command ran: {:?}", outcome.stderr);
+    let stdout = String::from_utf8(outcome.stdout).expect("the events are text");
+    assert!(
+        !stdout.contains(openai_key),
+        "no second key in the events: {stdout}"
+    );
+    let run_events = events(&stdout);
+    let result = event_of(&run_events, "tool.result").expect("the call ran");
+    let output = result
+        .get("output")
+        .and_then(serde_json::Value::as_str)
+        .expect("an output");
+    assert!(
+        output.contains("exit status: 1"),
+        "printenv found nothing: {output:?}"
     );
 }
 
