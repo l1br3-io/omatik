@@ -201,7 +201,10 @@ mod tests {
         );
         let mut parser = SseParser::new();
         let (fed, error) = parser.feed(inside.as_bytes());
-        assert!(error.is_none(), "the line inside the limit holds: {error:?}");
+        assert!(
+            error.is_none(),
+            "the line inside the limit holds: {error:?}"
+        );
         assert_eq!(fed, vec![payload.clone()]);
 
         let over = format!("data: {payload}y\n");

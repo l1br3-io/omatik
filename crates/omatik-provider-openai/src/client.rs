@@ -833,8 +833,8 @@ mod tests {
     /// name under `.example` resolves to nothing — and failed, because
     /// the turn was made.
     #[tokio::test]
-    async fn a_key_and_a_plain_http_base_url_on_another_machine_are_refused_before_anything_is_sent(
-    ) {
+    async fn a_key_and_a_plain_http_base_url_on_another_machine_are_refused_before_anything_is_sent()
+     {
         let settings = match Settings::resolve(
             &crate::settings::SettingSources {
                 flag: Some("http://plain.example/v1".to_owned()),

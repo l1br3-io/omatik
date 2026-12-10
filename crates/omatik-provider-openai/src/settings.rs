@@ -100,14 +100,12 @@ impl Settings {
             let host = host_of(&base_url);
             if host.map_or(true, |host| !is_this_machine(host)) {
                 let where_to = match host {
-                    Some(host) => format!(
-                        "the base url names the host `{host}`, which is not this machine"
-                    ),
-                    None => {
-                        "the base url does not name a host, so it is not known to be \
-                         this machine"
-                            .to_owned()
+                    Some(host) => {
+                        format!("the base url names the host `{host}`, which is not this machine")
                     }
+                    None => "the base url does not name a host, so it is not known to be \
+                         this machine"
+                        .to_owned(),
                 };
                 return Err(ProviderError::Config(format!(
                     "a key does not go over plain http to another machine: {where_to}; \
@@ -459,9 +457,8 @@ mod tests {
             "http://127.9.9.9:8080/v1",
             "http://[::1]:11434/v1",
         ] {
-            resolve_with(base_url).unwrap_or_else(|error| {
-                panic!("this machine is not refused: {base_url}: {error}")
-            });
+            resolve_with(base_url)
+                .unwrap_or_else(|error| panic!("this machine is not refused: {base_url}: {error}"));
         }
 
         // Another machine: `Config`, whatever the address looks like.
@@ -471,8 +468,8 @@ mod tests {
             "http://192.168.1.2:11434/v1",
             "http://my-host.local:11434/v1",
         ] {
-            let error = resolve_with(base_url)
-                .expect_err("another machine over plain http is refused");
+            let error =
+                resolve_with(base_url).expect_err("another machine over plain http is refused");
             assert!(
                 matches!(error, ProviderError::Config(_)),
                 "{base_url} read as {error:?}"
@@ -586,9 +583,8 @@ mod tests {
                 |_| None,
             )
         };
-        resolve_with("http://user@plain.example/v1").unwrap_or_else(|error| {
-            panic!("a user name alone is not refused: {error}")
-        });
+        resolve_with("http://user@plain.example/v1")
+            .unwrap_or_else(|error| panic!("a user name alone is not refused: {error}"));
         resolve_with("http://plain.example/v1?api-version=2024")
             .unwrap_or_else(|error| panic!("a query is not refused: {error}"));
         resolve_with("http://plain.example/v1?redirect=user:pass@other").unwrap_or_else(|error| {
