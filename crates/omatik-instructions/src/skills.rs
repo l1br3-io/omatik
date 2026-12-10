@@ -119,21 +119,28 @@ fn named(text: &str) -> (Option<String>, Option<String>) {
         if name.is_none()
             && let Some(value) = line.strip_prefix("name:")
         {
-            name = value_of(value);
+            name = value_at(value, &mut lines);
         } else if description.is_none()
             && let Some(value) = line.strip_prefix("description:")
         {
-            description = if is_block_marker(value.trim()) {
-                block(&mut lines)
-            } else {
-                value_of(value)
-            };
+            description = value_at(value, &mut lines);
         }
         if name.is_some() && description.is_some() {
             break;
         }
     }
     (name, description)
+}
+
+/// The value a front-matter line carries: a block marker opens the
+/// lines that follow it, and anything else is the line's own value.
+/// The one function both keys go through, so `name:` takes the same
+/// shapes `description:` does.
+fn value_at<'a>(value: &str, lines: &mut impl Iterator<Item = &'a str>) -> Option<String> {
+    match is_block_marker(value.trim()) {
+        true => block(lines),
+        false => value_of(value),
+    }
 }
 
 /// The value of one front-matter line, or none when there is no value:
@@ -327,6 +334,25 @@ mod tests {
                 ),
             ],
             "the folder's name stands in: {found:?}"
+        );
+    }
+
+    /// A block under `name:`: the skill is listed under the line the
+    /// block holds, the same rule a description takes.
+    #[test]
+    fn a_block_under_name_lists_the_skill_under_its_word() {
+        let dir = TestDir::new();
+        let root = dir.file("root");
+        let path = skill(
+            &root,
+            "named",
+            b"---\nname: >\n  the folded name\n---\n\nbody\n",
+        );
+        let found = list(&[root]);
+        assert_eq!(
+            found,
+            vec![format!("- the folded name ({})", path.display())],
+            "the block under the name: {found:?}"
         );
     }
 
