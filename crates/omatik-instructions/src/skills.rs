@@ -104,25 +104,83 @@ fn front_matter(bytes: &[u8]) -> Option<String> {
 }
 
 /// The name and the description in a front matter text: the values of
-/// its `name:` and `description:` lines, the first of each.
+/// its `name:` and `description:` lines, the first of each. A value
+/// that is a block (`>` or `|`, with or without a `-` or a `+` after
+/// it) is the lines that follow it, up to the closing marker or a line
+/// that starts a key: each trimmed, the empty ones dropped, joined
+/// with one space. A value inside one pair of double quotes or one
+/// pair of single quotes is taken without them. A value that is empty
+/// after all that is no value.
 fn named(text: &str) -> (Option<String>, Option<String>) {
     let mut name: Option<String> = None;
     let mut description: Option<String> = None;
-    for line in text.lines() {
+    let mut lines = text.lines();
+    while let Some(line) = lines.next() {
         if name.is_none()
             && let Some(value) = line.strip_prefix("name:")
         {
-            name = Some(value.trim().to_owned());
+            name = value_of(value);
         } else if description.is_none()
             && let Some(value) = line.strip_prefix("description:")
         {
-            description = Some(value.trim().to_owned());
+            description = if is_block_marker(value.trim()) {
+                block(&mut lines)
+            } else {
+                value_of(value)
+            };
         }
         if name.is_some() && description.is_some() {
             break;
         }
     }
     (name, description)
+}
+
+/// The value of one front-matter line, or none when there is no value:
+/// the text trimmed, one pair of quotes taken off, and an empty remainder
+/// left out.
+fn value_of(value: &str) -> Option<String> {
+    let value = value.trim();
+    let quoted = value.len() >= 2
+        && ((value.starts_with('"') && value.ends_with('"'))
+            || (value.starts_with('\'') && value.ends_with('\'')));
+    let taken = match quoted {
+        true => value.get(1..value.len().saturating_sub(1)).unwrap_or(""),
+        false => value,
+    };
+    let taken = taken.trim();
+    match taken.is_empty() {
+        true => None,
+        false => Some(taken.to_owned()),
+    }
+}
+
+/// Whether a value opens a block: `>` or `|`, with or without a `-` or
+/// a `+` after it.
+fn is_block_marker(value: &str) -> bool {
+    matches!(value, ">" | ">-" | ">+" | "|" | "|-" | "|+")
+}
+
+/// The lines that follow a block marker, up to the closing marker or a
+/// line that starts a key: each trimmed, the empty ones dropped,
+/// joined with one space. No description when the block holds no line.
+fn block<'a, I: Iterator<Item = &'a str>>(lines: &mut I) -> Option<String> {
+    let mut parts: Vec<&str> = Vec::new();
+    for line in lines.by_ref() {
+        let trimmed = line.trim();
+        if trimmed == "---"
+            || (!line.starts_with(' ') && !line.starts_with('\t') && !trimmed.is_empty())
+        {
+            break;
+        }
+        if !trimmed.is_empty() {
+            parts.push(trimmed);
+        }
+    }
+    match parts.is_empty() {
+        true => None,
+        false => Some(parts.join(" ")),
+    }
 }
 
 #[cfg(test)]
@@ -220,6 +278,49 @@ mod tests {
                 path.display()
             )],
             "the body was never read: {found:?}"
+        );
+    }
+
+    /// A folded description (`>` with indented lines under it), a
+    /// quoted one, and a literal block (`|`): each is listed with the
+    /// description a person would read, the lines of a block joined
+    /// with one space, the quotes gone.
+    #[test]
+    fn a_folded_or_quoted_description_is_taken_as_a_person_reads_it() {
+        let dir = TestDir::new();
+        let root = dir.file("root");
+        let folded = skill(
+            &root,
+            "folded",
+            b"---\nname: folded\ndescription: >\n  The first line of it.\n  The second \
+             line.\n---\n\nbody\n",
+        );
+        let literal = skill(
+            &root,
+            "literal",
+            b"---\nname: literal\ndescription: |\n  The literal one.\n  Its second \
+             line.\n---\n\nbody\n",
+        );
+        let quoted = skill(
+            &root,
+            "quoted",
+            b"---\nname: quoted\ndescription: \"The quoted one.\"\n---\n\nbody\n",
+        );
+        let found = list(&[root]);
+        assert_eq!(
+            found,
+            vec![
+                format!(
+                    "- folded: The first line of it. The second line. ({})",
+                    folded.display()
+                ),
+                format!(
+                    "- literal: The literal one. Its second line. ({})",
+                    literal.display()
+                ),
+                format!("- quoted: The quoted one. ({})", quoted.display()),
+            ],
+            "each as a person reads it: {found:?}"
         );
     }
 
