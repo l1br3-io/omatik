@@ -9,6 +9,7 @@
 //! variable of the machine: the working directory is handed in.
 #![warn(missing_docs)]
 
+pub mod agents_md;
 pub mod find;
 
 #[cfg(test)]

@@ -1,0 +1,205 @@
+//! The `AGENTS.md` files of the directories the walk looks at, each
+//! behind a header line `# From: <path>`, the top one first.
+//!
+//! Every file here was dropped in by a person or by another tool, so
+//! none of it is trusted: there is no indexing on its lines, and text
+//! that is not UTF-8 is skipped with a line in the header.
+#![warn(clippy::indexing_slicing, clippy::arithmetic_side_effects)]
+
+use std::path::{Path, PathBuf};
+
+/// The most taken from one file: 64 KiB (SPEC-instructions.md, P24).
+pub const CAP: usize = 65_536;
+
+/// The line under the header of a cut file.
+const CUT_NOTE: &str = "Cut at 64 KiB; the rest is left out.";
+
+/// The line in the place of the text of a file that is not UTF-8.
+const NOT_UTF8_NOTE: &str = "Not UTF-8; the file is skipped.";
+
+/// The line in the place of the text of a file that cannot be read.
+const UNREADABLE_NOTE: &str = "The file could not be read; it is skipped.";
+
+/// The `AGENTS.md` files of the directories, in the order the
+/// directories come in, one piece each: the header line, then the
+/// text. A file over [`CAP`] is cut there, and a line under its header
+/// says so; a file that is not UTF-8 is skipped, and a line in the
+/// place of its text says so; a file that cannot be read is skipped
+/// the same way.
+pub fn read(directories: &[PathBuf]) -> Vec<String> {
+    let mut files: Vec<String> = Vec::new();
+    for directory in directories {
+        let path = directory.join("AGENTS.md");
+        if !path.is_file() {
+            continue;
+        }
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                files.push(piece(&path, Some(UNREADABLE_NOTE), None));
+                continue;
+            }
+        };
+        match text_of(&bytes) {
+            Some((text, cut)) => {
+                let note = cut.then_some(CUT_NOTE);
+                files.push(piece(&path, note, Some(text)));
+            }
+            None => files.push(piece(&path, Some(NOT_UTF8_NOTE), None)),
+        }
+    }
+    files
+}
+
+/// One file's piece: the header, then the note under it when there is
+/// one, then the text when there is any. The text stands as the file
+/// holds it, newline and all; the note is followed by a newline only
+/// when a text follows it.
+fn piece(path: &Path, note: Option<&str>, text: Option<&str>) -> String {
+    let mut out = format!("# From: {}\n", path.display());
+    if let Some(note) = note {
+        out.push_str(note);
+        if text.is_some() {
+            out.push('\n');
+        }
+    }
+    if let Some(text) = text {
+        out.push_str(text);
+    }
+    out
+}
+
+/// The text of `bytes`, and whether the cap cut it, or none when the
+/// bytes are not UTF-8. A cut that tears a character apart at the edge
+/// leaves the torn bytes out with the rest; a whole file that ends in
+/// an incomplete sequence is not UTF-8, the same as any other.
+fn text_of(bytes: &[u8]) -> Option<(&str, bool)> {
+    let cut = bytes.len() > CAP;
+    let mut taken = if cut { CAP } else { bytes.len() };
+    loop {
+        match std::str::from_utf8(bytes.get(..taken).unwrap_or(bytes)) {
+            Ok(text) => return Some((text, cut)),
+            Err(error) => match error.error_len() {
+                // An incomplete sequence at the end of the taken
+                // bytes: only a cut can leave one there, and the torn
+                // bytes go out with the rest.
+                None if cut && taken > error.valid_up_to() => taken = error.valid_up_to(),
+                _ => return None,
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CAP, CUT_NOTE, NOT_UTF8_NOTE, read};
+    use crate::find;
+    use crate::testdir::TestDir;
+    use std::path::Path;
+
+    /// The directory that holds the one `AGENTS.md` of the test.
+    fn beside(agents: &Path) -> Vec<std::path::PathBuf> {
+        vec![
+            agents
+                .parent()
+                .expect("the file sits in a directory")
+                .to_path_buf(),
+        ]
+    }
+
+    /// The `AGENTS.md` of a root and one below it, and the `.git` of
+    /// the root, so the walk of the working directory below stops
+    /// there: the two pieces come back, the top one first, each with
+    /// its header and path.
+    #[test]
+    fn a_root_and_one_below_read_the_top_one_first() {
+        let dir = TestDir::new();
+        let root = dir.file("root");
+        let sub = root.join("sub");
+        std::fs::create_dir_all(&sub).expect("the test's directories are made");
+        std::fs::write(root.join(".git"), "gitdir: elsewhere\n").expect("the .git file is written");
+        let root_agents = root.join("AGENTS.md");
+        let sub_agents = sub.join("AGENTS.md");
+        std::fs::write(&root_agents, "the root's text\n").expect("the root file is written");
+        std::fs::write(&sub_agents, "the sub's text\n").expect("the sub file is written");
+
+        let found = read(&find::directories(&sub));
+        assert_eq!(
+            found,
+            vec![
+                format!("# From: {}\nthe root's text\n", root_agents.display()),
+                format!("# From: {}\nthe sub's text\n", sub_agents.display()),
+            ],
+            "the top one first, each with its header: {found:?}"
+        );
+    }
+
+    /// A file over the cap is cut at it, and a line under the header
+    /// says so; a file of exactly the cap is not cut.
+    #[test]
+    fn a_file_over_the_cap_is_cut_and_a_line_says_so() {
+        let dir = TestDir::new();
+        let agents = dir.file("AGENTS.md");
+        std::fs::write(&agents, "a".repeat(CAP + 1)).expect("the over-cap file is written");
+        let found = read(&beside(&agents));
+        assert_eq!(
+            found,
+            vec![format!(
+                "# From: {}\n{CUT_NOTE}\n{}",
+                agents.display(),
+                "a".repeat(CAP)
+            )],
+            "the cap's worth, behind the note: {found:?}"
+        );
+
+        // A file of exactly the cap is not cut, and carries no note.
+        std::fs::write(&agents, "a".repeat(CAP)).expect("the at-cap file is written");
+        let found = read(&beside(&agents));
+        assert_eq!(
+            found,
+            vec![format!("# From: {}\n{}", agents.display(), "a".repeat(CAP))],
+            "the whole file, no note: {found:?}"
+        );
+    }
+
+    /// A cut that tears a character apart at the edge leaves the torn
+    /// bytes out, and the rest of the cap's worth is still text: a
+    /// three-byte character whose first byte sits at the cap's edge.
+    #[test]
+    fn a_cut_that_tears_a_character_leaves_the_torn_bytes_out() {
+        let dir = TestDir::new();
+        let agents = dir.file("AGENTS.md");
+        // The cap's edge minus one byte, then a three-byte character:
+        // the cut keeps its first byte, which is no character of its
+        // own, so that byte goes out with the rest.
+        let mut whole = "a".repeat(CAP - 1);
+        whole.push('口');
+        assert_eq!(whole.len(), CAP + 2, "the file is over the cap");
+        std::fs::write(&agents, &whole).expect("the torn file is written");
+        let found = read(&beside(&agents));
+        assert_eq!(
+            found,
+            vec![format!(
+                "# From: {}\n{CUT_NOTE}\n{}",
+                agents.display(),
+                "a".repeat(CAP - 1)
+            )],
+            "the torn byte is out, the text before it stands: {found:?}"
+        );
+    }
+
+    /// A file that is not UTF-8 is skipped, and a line in the place of
+    /// its text says so: the header and the note, and no text.
+    #[test]
+    fn a_file_that_is_not_utf8_is_skipped_and_a_line_says_so() {
+        let dir = TestDir::new();
+        let agents = dir.file("AGENTS.md");
+        std::fs::write(&agents, [0xFF, 0xFE, b'a']).expect("the file is written");
+        let found = read(&beside(&agents));
+        assert_eq!(
+            found,
+            vec![format!("# From: {}\n{NOT_UTF8_NOTE}", agents.display())],
+            "the note in the place of the text: {found:?}"
+        );
+    }
+}
