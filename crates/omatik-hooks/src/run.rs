@@ -84,17 +84,22 @@ pub(crate) async fn run_one(
     // running when it lands is killed with everything it started.
     let limit = std::time::Duration::from_secs(hook.timeout_s);
     let body = async {
-        // The JSON goes out on standard input, and its end follows at
-        // once, so a hook that reads to the end reads an end. A hook
-        // that never reads gets the write's own error, and nothing of
-        // it is ours to keep.
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(input).await;
-        }
-        // Both streams are read to their ends while the wait goes on,
-        // so a hook that writes a pipeful is never stuck on a full pipe
-        // of its own.
+        // One join for everything: the JSON goes out on standard input
+        // while the two streams are read and the wait goes on, so a
+        // hook that writes a pipeful before it reads is never waited
+        // for by the write, and the write is never waited for by a
+        // full pipe. A hook that never reads gets the write's own
+        // error, and nothing of it is ours to keep.
+        // The input pipe is taken out first, so the write owns it and
+        // borrows nothing of the child while the wait goes on.
+        let child_stdin = child.stdin.take();
+        let give_input = async move {
+            if let Some(mut stdin) = child_stdin {
+                let _ = stdin.write_all(input).await;
+            }
+        };
         tokio::join!(
+            give_input,
             read_pipe(child.stdout.take()),
             read_pipe(child.stderr.take()),
             child.wait(),
@@ -110,7 +115,7 @@ pub(crate) async fn run_one(
     };
     let (blocked, reason) = tokio::select! {
         outcome = body => {
-            let (stdout_bytes, stderr_bytes, status) = outcome;
+            let (_, stdout_bytes, stderr_bytes, status) = outcome;
             // The hook ended inside its limit, and is reaped: a later
             // drop of the guard must not signal a group whose number
             // another process may hold by then.
@@ -758,5 +763,46 @@ mod tests {
             }
         }
         assert!(gone, "the sleep died with the dropped wait");
+    }
+
+    /// A hook that writes a pipeful to standard error before it reads
+    /// its input still ends inside its limit, and the JSON arrives
+    /// whole: the write of the input and the read of the streams go on
+    /// together, so neither can wait for the other.
+    #[test]
+    fn a_pipeful_of_standard_error_before_the_read_does_not_stick_at_the_input() {
+        let dir = TestDir::new();
+        let started = Instant::now();
+        let hook = Hook {
+            event: Moment::BeforeTool,
+            command: String::from("head -c 200000 /dev/zero >&2; cat > captured.json"),
+            timeout_s: 5,
+        };
+        // An input larger than any pipe: 300 KB of arguments.
+        let input = serde_json::json!({
+            "event": "before_tool",
+            "run": "3f9c1b7d2e5a4c6f8a0b1c2d3e4f5a6b",
+            "cwd": dir.path().display().to_string(),
+            "tool": "read_file",
+            "arguments": { "text": "x".repeat(300_000) },
+        });
+        let input = input.to_string();
+        let ran = block_on(run_one(
+            &hook,
+            dir.path(),
+            &[],
+            input.as_bytes(),
+            &Cancel::new(),
+        ));
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the hook ended inside its limit: {:?}",
+            started.elapsed()
+        );
+        assert!(!ran.blocked, "the hook went on: {:?}", ran.reason);
+        assert_eq!(ran.reason, None, "no timeout, no error: {:?}", ran.reason);
+        let captured =
+            std::fs::read_to_string(dir.file("captured.json")).expect("the hook copied its input");
+        assert_eq!(captured.len(), input.len(), "the JSON arrived whole");
     }
 }
