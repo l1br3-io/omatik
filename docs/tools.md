@@ -43,7 +43,8 @@ it a binary file, and text that is not UTF-8 is refused too. A missing
 file and a directory are errors, and the error names the path and says
 what was tried. A path that is not a regular file once its links are
 followed (a fifo with no writer, `/dev/null`) is refused without being
-opened; a link to a regular file still reads.
+opened, and what was opened is judged too, so a path swapped for a fifo
+in between cannot hold the call; a link to a regular file still reads.
 
 ## write_file
 
@@ -107,11 +108,12 @@ everything it started that stayed in the group. A process that left the
 group (with `setsid`) survives. The answer is the output so far, with an
 error that says it timed out. If the kill cannot take effect, the call
 still answers after a short wait, and says the command was told to stop
-and may still be running.
+and may still be running; its last line is `exit status: unknown`.
 
 A cancelled run is answered at once: the process group is killed the
 same way, and the answer is the output so far, with an error that says
-the run was cancelled.
+the run was cancelled. When the kill cannot take effect, the last line
+of the answer is `exit status: unknown` too.
 
 ## What a command can see
 
