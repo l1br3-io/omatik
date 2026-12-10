@@ -138,3 +138,5 @@ the table above. The session file holds no `run.completed` line then,
 so the run lists as incomplete. And the cleanup the shell tool does
 when a call is dropped, which tells the command's process group to
 stop, does not run: a command the tool had started can keep running.
+A second Ctrl-C ends the process at once the same way, so what this
+paragraph says holds there too.
