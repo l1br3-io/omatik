@@ -1,12 +1,15 @@
 //! The pattern matcher: `*`, `**` and `?` against the whole text.
 //!
-//! A pattern is matched against the whole text, and it is
-//! case-sensitive. Which kind of pattern it is decides what a single
-//! `*` means: in a `command` pattern `*` is any character, `/`
-//! included, because a command text is not a list of folders; in a
-//! `path` pattern it is any characters except `/`. `**` is any
-//! characters, `/` included, in both. `?` is one character. Anything
+//! A pattern is matched against the whole text. Which kind of pattern
+//! it is decides what a single `*` means: in a `command` pattern `*` is
+//! any character, `/` included, because a command text is not a list of
+//! folders; in a `path` pattern it is any characters except `/`. `**` is
+//! any characters, `/` included, in both. `?` is one character. Anything
 //! else is itself, and `[` has no special meaning.
+//!
+//! A `path` pattern also ignores letter case: the file system on macOS
+//! does not tell case apart, so `.SSH/id_rsa` is the file `.ssh/**`
+//! names. A `command` pattern is matched as written.
 //!
 //! The match walks the pattern one token at a time and keeps the
 //! prefix lengths of the text the pattern read so far matches. There
@@ -30,9 +33,22 @@ pub enum Kind {
 
 /// Whether the whole `text` matches the whole `pattern`.
 pub fn matches(pattern: &str, text: &str, kind: Kind) -> bool {
-    let pattern: Vec<char> = pattern.chars().collect();
-    let text: Vec<char> = text.chars().collect();
-    matches_from(&pattern, &text, kind)
+    match kind {
+        // A `path` pattern ignores case: on macOS the file system does
+        // not tell case apart, so a rule that denies `.ssh/**` would
+        // otherwise miss `.SSH/id_rsa`, which is the same file.
+        Kind::Path => matches_from(
+            &pattern.to_lowercase().chars().collect::<Vec<_>>(),
+            &text.to_lowercase().chars().collect::<Vec<_>>(),
+            kind,
+        ),
+        // A `command` pattern is matched as written.
+        Kind::Command => matches_from(
+            &pattern.chars().collect::<Vec<_>>(),
+            &text.chars().collect::<Vec<_>>(),
+            kind,
+        ),
+    }
 }
 
 /// Whether the whole `text` matches the whole `pattern`, one token at
@@ -211,9 +227,13 @@ mod tests {
     }
 
     #[test]
-    fn the_match_is_case_sensitive() {
+    fn a_path_pattern_ignores_case_and_a_command_pattern_does_not() {
+        // On macOS the file system does not tell case apart: `SRC/a.rs`
+        // is the file `src/**` names.
+        assert!(matches("src/**", "SRC/a.rs", Kind::Path));
+        // A command pattern is matched as written.
+        assert!(!matches("cargo test*", "cargo TEST --lib", Kind::Command));
         assert!(!matches("Cargo", "cargo", Kind::Command));
-        assert!(!matches("CARGO TEST*", "cargo test --lib", Kind::Command));
     }
 
     #[test]

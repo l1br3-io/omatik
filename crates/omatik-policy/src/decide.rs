@@ -374,6 +374,22 @@ mod tests {
     }
 
     #[test]
+    fn a_path_pattern_ignores_case() {
+        // On macOS the file system does not tell case apart: `.SSH/id_rsa`
+        // is the file the rule denies.
+        let policy = Policy::parse(
+            "[[rules]]\ntool = \"read_file\"\npath = \".ssh/**\"\ndecision = \"deny\"",
+        )
+        .expect("a good file");
+        assert_eq!(
+            policy.decide(&call("read_file", &[("path", ".SSH/id_rsa")]), false),
+            Decision::Deny {
+                reason: String::from("denied by rule 1")
+            }
+        );
+    }
+
+    #[test]
     fn a_command_pattern_looks_at_the_command_with_its_spaces_removed() {
         let policy = Policy::parse(
             "[[rules]]\ntool = \"shell\"\ncommand = \"cargo test*\"\ndecision = \"allow\"",
