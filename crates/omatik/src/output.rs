@@ -621,7 +621,19 @@ mod tests {
             "a zero-width character passes"
         );
         assert_eq!(escape_for_terminal("\r"), "\\u000d");
-        for character in super::BIDI_CONTROLS {
+        // The twelve characters of direction, written out as the Unicode
+        // class names them, and not read back from the constant: a
+        // character taken out of the constant turns this loop red.
+        let named: [char; 12] = [
+            '\u{061C}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}',
+            '\u{202E}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+        ];
+        assert_eq!(
+            super::BIDI_CONTROLS.as_slice(),
+            named.as_slice(),
+            "the constant is exactly the class, nothing less and nothing more"
+        );
+        for character in named {
             let text = character.to_string();
             let escaped = escape_for_terminal(&text);
             assert_eq!(
