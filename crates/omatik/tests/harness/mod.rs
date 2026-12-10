@@ -88,6 +88,14 @@ pub struct Sandbox {
     pub home: PathBuf,
 }
 
+impl Sandbox {
+    /// The fresh directory everything sits in, for a test that needs a
+    /// directory of its own beside `work` and `home`.
+    pub fn root(&self) -> &Path {
+        self._dir.path()
+    }
+}
+
 /// Makes a fresh working directory and a fresh home directory.
 pub fn sandbox() -> Sandbox {
     let dir = TestDir::new();

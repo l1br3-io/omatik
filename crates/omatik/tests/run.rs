@@ -978,3 +978,60 @@ fn a_first_ctrl_c_ends_the_run_stopped_with_exit_130() {
         "the events and the session are the same bytes"
     );
 }
+
+/// The tools work in the run's working directory, and the default
+/// policy file is read from there: `--cwd` points at a directory of
+/// the test's own whose `omatik.toml` allows `pwd`, the current
+/// directory has no `omatik.toml`, the model asks for `pwd`, and the
+/// `tool.result` names the `--cwd` directory in its canonical
+/// spelling, allowed by the rule of the `--cwd` directory's own file.
+#[test]
+fn the_tools_work_in_the_cwd_directory_and_read_its_policy() {
+    let world = sandbox();
+    let run_dir = world.root().join("run-here");
+    std::fs::create_dir_all(&run_dir).expect("the run directory is made");
+    std::fs::write(
+        run_dir.join("omatik.toml"),
+        "[[rules]]\ntool = \"shell\"\ncommand = \"pwd\"\ndecision = \"allow\"\n",
+    )
+    .expect("the run directory's omatik.toml is written");
+    let canonical = std::fs::canonicalize(&run_dir).expect("the run directory resolves");
+    let server = start_server();
+    server.script(tool_call_stream("call_1", "shell", r#"{"command":"pwd"}"#));
+    server.script(text_stream("There you are."));
+    let outcome = run_binary(
+        &[
+            "run",
+            "--format",
+            "json",
+            "--model",
+            "test-model",
+            "--base-url",
+            &server_url(&server),
+            "--cwd",
+            &canonical.display().to_string(),
+            "Where are we?",
+        ],
+        &[],
+        &world.work,
+        &world.home,
+        b"",
+    );
+
+    assert_eq!(outcome.code, 0, "the run completed: {:?}", outcome.stderr);
+    let run_events = events(&String::from_utf8(outcome.stdout).expect("the events are text"));
+    let result = event_of(&run_events, "tool.result").expect("the call ran");
+    let output = result
+        .get("output")
+        .and_then(serde_json::Value::as_str)
+        .expect("an output");
+    assert!(
+        output.contains(&canonical.display().to_string()),
+        "the tool worked in the --cwd directory: {output:?}"
+    );
+    assert_eq!(
+        result.get("allowed_by").and_then(serde_json::Value::as_str),
+        Some("rule"),
+        "the policy file of the --cwd directory allowed it: {result}"
+    );
+}
