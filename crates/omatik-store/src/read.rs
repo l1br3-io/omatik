@@ -471,8 +471,9 @@ fn last_complete_line(
 
 /// The file's complete lines, counted: one per newline, in pieces of
 /// [`PIECE`] that hold nothing of any line. The bytes after the final
-/// newline are half a line and are not counted.
-fn count_lines(file: &mut File, path: &Path) -> Result<u64, StoreError> {
+/// newline are half a line and are not counted. The writer counts with
+/// it too, to name a half line it refuses an append behind.
+pub(crate) fn count_lines(file: &mut File, path: &Path) -> Result<u64, StoreError> {
     file.seek(SeekFrom::Start(0))
         .map_err(|source| StoreError::Io {
             path: path.to_owned(),

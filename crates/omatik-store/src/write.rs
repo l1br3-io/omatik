@@ -1,14 +1,16 @@
 //! Writing a run: appending, flushing, syncing, file modes.
 
-use std::fs::OpenOptions;
-use std::io::Write;
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
 
 use omatik_core::event::{Event, Kind};
 
 use crate::SessionStore;
 use crate::StoreError;
 use crate::paths::session_path;
+use crate::read::count_lines;
 
 impl SessionStore {
     /// Appends one event to its run's file, as one line. The file is
@@ -17,12 +19,15 @@ impl SessionStore {
     /// system (an unbuffered file has nothing to flush), so the
     /// operating system holds every line once its write answers; the
     /// file is on disk only when the run ends, which is when it is
-    /// synced.
+    /// synced. A file that ends behind a half line takes nothing
+    /// behind it.
     ///
     /// # Errors
     /// When the event cannot be written as a line, its run id is not one,
-    /// or its file cannot be opened or written. A write that fails is
-    /// never ignored: the core stops the run there.
+    /// its file cannot be opened or written, or the file exists, is not
+    /// empty, and ends behind a half line, which is refused with the
+    /// half line's number. A write that fails is never ignored: the
+    /// core stops the run there.
     pub(crate) fn append(&self, event: &Event) -> Result<(), StoreError> {
         let mut line = event.to_line()?.into_bytes();
         line.push(b'\n');
@@ -46,14 +51,19 @@ impl SessionStore {
                 if !entry.is_file() {
                     return Err(StoreError::NotARegularFile { path });
                 }
-                OpenOptions::new()
+                // The file is opened for reading as well as appending:
+                // the look at its last byte reads through this handle.
+                let mut file = OpenOptions::new()
+                    .read(true)
                     .append(true)
                     .mode(0o600)
                     .open(&path)
                     .map_err(|source| StoreError::Io {
                         path: path.clone(),
                         source,
-                    })?
+                    })?;
+                refuse_behind_a_half_line(&mut file, &path, event.run())?;
+                file
             }
             Err(error) => {
                 return Err(StoreError::Io {
@@ -78,9 +88,52 @@ impl SessionStore {
     }
 }
 
+/// Refuses an append to a file that ends behind a half line: its last
+/// byte is not a line break, so a line written behind it would leave
+/// the half line in the middle of the file, and the run could not be
+/// read from that line on. The file is left exactly as it was, and
+/// nothing repairs it; the half line stays its last line, so the run
+/// can still be read up to it. A file of no bytes has no last byte and
+/// is appended to without a look. The look at the last byte is one
+/// read of one byte; the half line's number is counted only for the
+/// refusal, in pieces that hold nothing of any line, the way the
+/// reader of a run counts.
+fn refuse_behind_a_half_line(file: &mut File, path: &Path, run: &str) -> Result<(), StoreError> {
+    let len = file
+        .metadata()
+        .map_err(|source| StoreError::Io {
+            path: path.to_owned(),
+            source,
+        })?
+        .len();
+    if len == 0 {
+        return Ok(());
+    }
+    let mut last = [0u8; 1];
+    file.seek(SeekFrom::Start(len - 1))
+        .map_err(|source| StoreError::Io {
+            path: path.to_owned(),
+            source,
+        })?;
+    file.read_exact(&mut last)
+        .map_err(|source| StoreError::Io {
+            path: path.to_owned(),
+            source,
+        })?;
+    if last.first() == Some(&b'\n') {
+        return Ok(());
+    }
+    let line = count_lines(file, path)?.saturating_add(1);
+    Err(StoreError::HalfLine {
+        run: run.to_owned(),
+        line,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
 
     use omatik_core::event::{EXAMPLE_RUN, Event, Kind, Prompt, Role};
@@ -210,5 +263,72 @@ mod tests {
         );
         let error = store.append(&event).unwrap_err();
         assert!(matches!(error, StoreError::BadRunId { .. }));
+    }
+
+    /// Nothing is appended behind a half line: the append is refused
+    /// with the run and the line in the error, the file keeps its
+    /// bytes, and the run still reads back as the events before the
+    /// half line.
+    #[test]
+    fn an_append_behind_a_half_line_is_refused_and_the_file_keeps_its_bytes() {
+        let dir = TestDir::new();
+        let store = SessionStore::open(dir.path()).unwrap();
+        let events = example_events();
+        let run = events.first().unwrap().run().to_owned();
+        let path = dir.path().join("sessions").join(format!("{run}.jsonl"));
+        store.append(events.first().unwrap()).unwrap();
+        store.append(events.get(1).unwrap()).unwrap();
+        // A crash left half a line at the end: bytes with no newline.
+        let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(b"{\"v\":1,\"run\":").unwrap();
+        drop(file);
+        let before = fs::read(&path).unwrap();
+        let error = store
+            .append(events.get(2).unwrap())
+            .expect_err("the append behind a half line succeeded");
+        assert!(
+            matches!(error, StoreError::HalfLine { line: 3, .. }),
+            "the append gave {error}"
+        );
+        assert!(
+            error.to_string().contains("line 3"),
+            "the error was {error}"
+        );
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            before,
+            "the file changed behind the refusal"
+        );
+        assert_eq!(
+            store.read(&run).unwrap(),
+            events.iter().take(2).cloned().collect::<Vec<_>>()
+        );
+    }
+
+    /// A file whose last byte is a line break takes another line
+    /// behind it.
+    #[test]
+    fn a_file_that_ends_with_a_line_break_takes_another_line() {
+        let dir = TestDir::new();
+        let store = SessionStore::open(dir.path()).unwrap();
+        let events = example_events();
+        let run = events.first().unwrap().run().to_owned();
+        let path = dir.path().join("sessions").join(format!("{run}.jsonl"));
+        store.append(events.first().unwrap()).unwrap();
+        store.append(events.get(1).unwrap()).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap().lines().count(), 2);
+    }
+
+    /// A file of no bytes has no last byte, so it takes a line without
+    /// a look.
+    #[test]
+    fn a_file_of_no_bytes_takes_a_line_without_a_look() {
+        let dir = TestDir::new();
+        let store = SessionStore::open(dir.path()).unwrap();
+        let run = "b".repeat(32);
+        let path = dir.path().join("sessions").join(format!("{run}.jsonl"));
+        fs::write(&path, "").unwrap();
+        store.append(other_events(&run).first().unwrap()).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap().lines().count(), 1);
     }
 }
