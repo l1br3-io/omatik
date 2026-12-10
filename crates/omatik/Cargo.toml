@@ -15,13 +15,22 @@ thiserror.workspace = true
 # `omatik.toml` and its JSON shape.
 serde.workspace = true
 toml = "1.2.3"
+# The events' arguments, and the JSON of a tool call's line.
+serde_json.workspace = true
+
+# The core: the sinks fill its EventSink slot, and the events drive them.
+[dependencies.omatik-core]
+path = "../omatik-core"
 
 [dev-dependencies]
 # The fake model server the end-to-end tests start, built only with the
 # `testing` feature on. The normal build keeps the feature off.
 omatik-provider-openai = { path = "../omatik-provider-openai", features = ["testing"] }
-# The harness writes the fake server's stream bodies as JSON.
-serde_json.workspace = true
+# The sinks' tests bring a runtime up for their futures.
+[dev-dependencies.tokio]
+version = "1"
+default-features = false
+features = ["rt"]
 
 [features]
 default = ["mcp"]

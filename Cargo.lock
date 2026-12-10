@@ -509,10 +509,12 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "omatik-core",
  "omatik-provider-openai",
  "serde",
  "serde_json",
  "thiserror",
+ "tokio",
  "toml",
 ]
 
