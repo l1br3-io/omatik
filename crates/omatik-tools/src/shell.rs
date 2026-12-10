@@ -345,22 +345,7 @@ async fn execute(
             .take()
             .map_or_else(|| (String::new(), false), OutputKeeper::finish)
     };
-    let (last, may_run) = match status {
-        Some(status) => (
-            match status.code() {
-                Some(code) => format!("exit status: {code}"),
-                // A status without a code is a signal on unix; the
-                // signal's number is what the system told.
-                None => match status.signal() {
-                    Some(signal) => format!("exit status: killed by signal {signal}"),
-                    None => "exit status: unknown".to_owned(),
-                },
-            },
-            false,
-        ),
-        // The kill was sent and the wait gave up: no status to tell.
-        None => ("exit status: unknown".to_owned(), true),
-    };
+    let (last, error) = last_line_and_error(cancelled, timed_out, timeout_secs, status);
     let mut output = text;
     if !output.is_empty() && !output.ends_with('\n') {
         output.push('\n');
@@ -369,23 +354,7 @@ async fn execute(
     output.push('\n');
     let mut answer = Answer::plain(output);
     answer.truncated = truncated;
-    if cancelled {
-        answer.error = Some(if may_run {
-            "the run was cancelled and the command was told to stop; it may still be running"
-                .to_owned()
-        } else {
-            "the run was cancelled and the command was killed".to_owned()
-        });
-    } else if timed_out {
-        answer.error = Some(if may_run {
-            format!(
-                "the command timed out after {timeout_secs} seconds and was told to stop; \
-                 it may still be running"
-            )
-        } else {
-            format!("the command timed out after {timeout_secs} seconds and was killed")
-        });
-    }
+    answer.error = error;
     Ok(answer)
 }
 
@@ -418,6 +387,57 @@ async fn reaped(
             Err(_slice_over) => {}
         }
     }
+}
+
+/// The tail of the answer once the wait is over: the last line, and
+/// the error that goes with it, if any. It reads no process — the
+/// outcome of the wait is all it needs. When the wait gave up with no
+/// status, the kill could not land, so the last line is `exit status:
+/// unknown` and the error says the command was told to stop and may
+/// still be running; with a status, the last line names the code or
+/// the signal, and the error says the command was killed.
+fn last_line_and_error(
+    cancelled: bool,
+    timed_out: bool,
+    timeout_secs: u32,
+    status: Option<ExitStatus>,
+) -> (String, Option<String>) {
+    let (last, may_run) = match status {
+        Some(status) => (
+            match status.code() {
+                Some(code) => format!("exit status: {code}"),
+                // A status without a code is a signal on unix; the
+                // signal's number is what the system told.
+                None => match status.signal() {
+                    Some(signal) => format!("exit status: killed by signal {signal}"),
+                    None => "exit status: unknown".to_owned(),
+                },
+            },
+            false,
+        ),
+        // The kill was sent and the wait gave up: no status to tell.
+        None => ("exit status: unknown".to_owned(), true),
+    };
+    let error = if cancelled {
+        Some(if may_run {
+            "the run was cancelled and the command was told to stop; it may still be running"
+                .to_owned()
+        } else {
+            "the run was cancelled and the command was killed".to_owned()
+        })
+    } else if timed_out {
+        Some(if may_run {
+            format!(
+                "the command timed out after {timeout_secs} seconds and was told to stop; \
+                 it may still be running"
+            )
+        } else {
+            format!("the command timed out after {timeout_secs} seconds and was killed")
+        })
+    } else {
+        None
+    };
+    (last, error)
 }
 
 /// Kills the child's whole process group: the command and everything
@@ -1231,6 +1251,77 @@ mod tests {
             libc::close(fds[0]);
             libc::close(fds[1]);
         }
+    }
+
+    /// The tail of the answer when the wait gave up with no status:
+    /// the kill could not land, so the last line is `exit status:
+    /// unknown`, and the error is the one the page names, for a cancel
+    /// and for the time limit both.
+    #[test]
+    fn no_status_says_the_kill_could_not_land_for_a_cancel() {
+        let (last, error) = super::last_line_and_error(true, false, 30, None);
+        assert_eq!(last, "exit status: unknown");
+        assert_eq!(
+            error.as_deref(),
+            Some(
+                "the run was cancelled and the command was told to stop; \
+                 it may still be running"
+            )
+        );
+    }
+
+    #[test]
+    fn no_status_says_the_kill_could_not_land_for_the_time_limit() {
+        let (last, error) = super::last_line_and_error(false, true, 30, None);
+        assert_eq!(last, "exit status: unknown");
+        assert_eq!(
+            error.as_deref(),
+            Some(
+                "the command timed out after 30 seconds and was told to stop; \
+                 it may still be running"
+            )
+        );
+    }
+
+    /// A plain exit names its code, and no error goes with it.
+    #[test]
+    fn a_plain_exit_says_exit_status_0_and_no_error() {
+        // SAFETY: a raw wait status of 0 means an exit with code 0; no
+        // process is behind it.
+        let status = ExitStatus::from_raw(0);
+        let (last, error) = super::last_line_and_error(false, false, 30, Some(status));
+        assert_eq!(last, "exit status: 0");
+        assert_eq!(error, None);
+    }
+
+    /// A status with no code is a signal on unix, and the error says
+    /// the command was killed, not told to stop.
+    #[test]
+    fn a_signal_says_killed_by_signal_and_the_error_says_killed() {
+        // SAFETY: a raw wait status of 9 means the child died by
+        // signal 9; no process is behind it.
+        let status = ExitStatus::from_raw(9);
+        let (last, error) = super::last_line_and_error(false, true, 30, Some(status));
+        assert_eq!(last, "exit status: killed by signal 9");
+        assert_eq!(
+            error.as_deref(),
+            Some("the command timed out after 30 seconds and was killed")
+        );
+    }
+
+    /// A cancelled run whose command was reaped says the command was
+    /// killed, and the status line still names the code.
+    #[test]
+    fn a_cancelled_command_that_was_reaped_says_it_was_killed() {
+        // SAFETY: a raw wait status of 0 means an exit with code 0; no
+        // process is behind it.
+        let status = ExitStatus::from_raw(0);
+        let (last, error) = super::last_line_and_error(true, false, 30, Some(status));
+        assert_eq!(last, "exit status: 0");
+        assert_eq!(
+            error.as_deref(),
+            Some("the run was cancelled and the command was killed")
+        );
     }
 
     /// After the kill is sent, the wait for the leader has an end:
