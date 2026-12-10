@@ -12,6 +12,9 @@ pub mod file;
 pub mod pattern;
 pub mod simple;
 
+#[cfg(test)]
+mod testdir;
+
 pub mod prelude {
     //! The items a user of `omatik-policy` almost always names.
     //!

@@ -100,9 +100,11 @@ fn is_stricter(candidate: &Decision, current: &Decision) -> bool {
 
 /// The texts the call's path is judged on, one judgment each: `None`
 /// when the judgment has no path in it. A call without a `path`
-/// argument is judged once, without one. With a path, the second text
-/// is the real path behind links, when it can be read and differs from
-/// the first.
+/// argument is judged once, without one. With a path, the first text
+/// is the path joined onto the working directory with `.` and `..`
+/// resolved on paper, and the second text is the real path behind
+/// links, read from the path as the call gives it, when it can be read
+/// and differs from the first.
 fn judged_path_texts(request: &CallRequest, working_directory: &str) -> Vec<Option<String>> {
     let Some(path) = request
         .arguments
@@ -121,18 +123,24 @@ fn judged_path_texts(request: &CallRequest, working_directory: &str) -> Vec<Opti
     texts
 }
 
-/// The real path behind links of the call's path, when it can be read:
-/// `canonicalize` of the path, and, when the file is not there yet, the
-/// real path of the folder it would be in with the file's name joined
-/// on. None when neither can be read. A path that is not valid text is
-/// not a second judgment either.
+/// The real path behind links of the call's path, when it can be read.
+/// The path is taken as the call gives it, dots included: it is joined
+/// onto the base and handed to the disk, so the disk follows a link
+/// before any `..` is walked, and a link followed by `..` is judged by
+/// where it leads.
 ///
-/// A relative path is joined onto the real path of the working
-/// directory, so that a working directory reached through a link
-/// changes nothing; only a link the call's own path goes through can.
-/// The lookup is a few calls of the system on a local file system, and
-/// `decide` is synchronous: the cost, once per call with a path, is
-/// accepted.
+/// The base is nothing for an absolute path, and the real path of the
+/// working directory for a relative one, so that a working directory
+/// reached through a link changes nothing; only a link the call's own
+/// path goes through can. The longest start of the joined text that
+/// the disk can read is found — `canonicalize` of the whole text,
+/// then of the text without its last part, and so on, one lookup per
+/// part, with no cap that gives up — and the real path is that start's
+/// real path with the parts cut off joined on. The answer is `None`
+/// only when no start can be read at all, or when the text is not
+/// valid as a path. The lookup is a few calls of the system on a local
+/// file system, and `decide` is synchronous: the cost, once per call
+/// with a path, is accepted.
 fn real_path_text(path: &str, working_directory: &str) -> Option<String> {
     // An absolute path joins onto nothing. A relative one is joined
     // onto the working directory as it really is; when that cannot be
@@ -145,14 +153,43 @@ fn real_path_text(path: &str, working_directory: &str) -> Option<String> {
             .and_then(|real| real.to_str().map(str::to_owned))
             .unwrap_or_else(|| String::from(working_directory))
     };
-    let candidate = resolve_path(path, &base);
-    if let Some(real) = canonicalized(&candidate) {
-        return Some(real);
+    // The path as the call gives it, dots included. It is never
+    // resolved on paper: the disk walks it, link by link.
+    let joined = if path.starts_with('/') {
+        String::from(path)
+    } else {
+        format!("{base}/{path}")
+    };
+    // A text that holds a NUL is not valid as a path.
+    if joined.contains('\0') {
+        return None;
     }
-    // The file is not there yet: the folder it would be in may be.
-    let (folder, name) = candidate.rsplit_once('/')?;
-    let real_folder = canonicalized(folder)?;
-    Some(format!("{real_folder}/{name}"))
+    // The longest start of the joined text the disk can read: the
+    // whole text first, then the text without its last part, and so
+    // on. Each failed lookup cuts one part, so there are never more
+    // lookups than the text has parts, and nothing gives up early.
+    let mut end = joined.len();
+    loop {
+        let text = joined
+            .get(..end)
+            .expect("a boundary at a slash is a character boundary");
+        if let Some(real) = canonicalized(text) {
+            // The parts cut off are joined on again.
+            let rest = joined
+                .get(end..)
+                .expect("a boundary at a slash is a character boundary");
+            return Some(format!("{real}{rest}"));
+        }
+        end = match text.rfind('/') {
+            // "/part" is cut to the root: the last start there is.
+            Some(0) if end > 1 => 1,
+            // "start/part" is cut to "start".
+            Some(at) => at,
+            // A bare name and the root cannot be cut shorter: no
+            // start can be read at all.
+            _ => return None,
+        };
+    }
 }
 
 /// The text of a path as it really is, or none when it cannot be read.
@@ -296,6 +333,7 @@ impl omatik_core::adapter::Policy for Policy {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testdir::TestDir;
     use omatik_core::adapter::Policy as CorePolicy;
 
     /// A call for a tool, with string arguments.
@@ -870,20 +908,114 @@ mod tests {
         );
     }
 
+    /// The round of a link: a working directory, a folder outside it
+    /// holding a deeper folder, and the working directory's link
+    /// pointing at that deeper folder — so a `..` from behind the link
+    /// lands in the denied folder, and a folder made behind the link
+    /// lands there too. The rules allow the working directory and deny
+    /// the folder outside it. The directory is removed when the value
+    /// drops, a panic included.
+    #[cfg(unix)]
+    fn link_round() -> (TestDir, Policy) {
+        let dir = TestDir::new();
+        let wd = dir.file("wd");
+        std::fs::create_dir(&wd).expect("the working directory is made");
+        let outside = dir.file("outside");
+        std::fs::create_dir(&outside).expect("the folder outside is made");
+        let deep = outside.join("deep");
+        std::fs::create_dir(&deep).expect("the deeper folder is made");
+        std::os::unix::fs::symlink(&deep, wd.join("l")).expect("the link is made");
+        let policy = Policy::parse(
+            "[[rules]]\ntool = \"write_file\"\npath = \"**/wd/**\"\ndecision = \"allow\"\n\n[[rules]]\ntool = \"write_file\"\npath = \"**/outside/**\"\ndecision = \"deny\"",
+        )
+        .expect("a good file")
+        .with_working_directory(wd.to_str().expect("a text path"));
+        (dir, policy)
+    }
+
     #[test]
     #[cfg(unix)]
-    fn a_path_in_a_folder_that_does_not_exist_gives_none() {
-        // Nothing is made, and nothing can be read: the folder the
-        // file would be in is not there.
+    fn a_link_followed_by_a_dot_dot_is_judged_by_where_it_leads() {
+        // `l/../victim` is `wd/victim` on paper, but the disk follows
+        // the link first: the file that opens is in the denied folder.
+        let (_dir, policy) = link_round();
+        assert_eq!(
+            policy.decide(&call("write_file", &[("path", "l/../victim")]), false),
+            Decision::Deny {
+                reason: String::from("denied by rule 2")
+            }
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_new_folder_behind_a_link_is_judged_by_the_deepest_folder_that_is_there() {
+        // `l/new/victim`, with `new` not there yet: the deepest folder
+        // of the path that the disk can read is behind the link, so
+        // the judgment is made there, and the call is denied.
+        let (_dir, policy) = link_round();
+        assert_eq!(
+            policy.decide(&call("write_file", &[("path", "l/new/victim")]), false),
+            Decision::Deny {
+                reason: String::from("denied by rule 2")
+            }
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_path_with_no_link_in_its_way_is_still_allowed() {
+        // A folder under the working directory that no link goes
+        // through is judged where it is: the allow matches it.
+        let (_dir, policy) = link_round();
+        assert_eq!(
+            policy.decide(&call("write_file", &[("path", "new/victim")]), false),
+            Decision::Allow {
+                allowed_by: AllowedBy::Rule
+            }
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_link_to_a_folder_inside_the_working_directory_changes_nothing() {
+        // A link whose real path stays inside the working directory
+        // gives a real path the allow names too: the call is allowed,
+        // and no judgment asks.
+        let (dir, policy) = link_round();
+        let inside = dir.file("wd").join("inside");
+        std::fs::create_dir(&inside).expect("the folder inside is made");
+        std::os::unix::fs::symlink(&inside, dir.file("wd").join("inner"))
+            .expect("the inner link is made");
+        assert_eq!(
+            policy.decide(&call("write_file", &[("path", "inner/victim")]), false),
+            Decision::Allow {
+                allowed_by: AllowedBy::Rule
+            }
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn two_missing_levels_are_judged_by_the_deepest_folder_that_is_there() {
+        // Nothing is made, and the file is two levels below a folder
+        // that is there: the deepest folder of the path that the disk
+        // can read is judged, with the two missing parts joined on.
+        // Two missing levels no longer give none.
         let binary = std::env::current_exe().expect("the test binary's path");
         let folder = binary.parent().expect("the directory cargo built it in");
         let missing = folder.join(format!(
             "omatik-policy-missing-folder-{}/inside",
             std::process::id()
         ));
+        let real_folder = std::fs::canonicalize(folder).expect("the folder is real");
         assert_eq!(
             real_path_text(missing.to_str().expect("a text path"), "/"),
-            None
+            Some(format!(
+                "{}/omatik-policy-missing-folder-{}/inside",
+                real_folder.to_str().expect("a text path"),
+                std::process::id()
+            ))
         );
     }
 
