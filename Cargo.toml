@@ -21,3 +21,5 @@ lto = "thin"
 codegen-units = 1
 strip = true
 debug = false
+panic = "abort"
+

@@ -339,16 +339,35 @@ impl Run {
         // Step 4: the provider streams one turn. Each piece of text is a
         // `message.delta`; when the turn ends, `message.completed`, then
         // one `tool.call` for each call the model made.
-        let mut turn = self
+        //
+        // The cancel that lands while the provider is answering is
+        // handled here, where the provider is asked, and not one level
+        // up: an error that comes back from the provider while the flag
+        // is set is the provider's answer to the cancel, and the turn
+        // ends stopped; any other error goes on as before. So an error
+        // from the store or a sink later in the run, the end of a
+        // cancelled run included, is never mistaken for the
+        // cancellation, and fails the run the robust way.
+        let mut turn = match self
             .adapters
             .provider
             .turn(&asked, &self.tools, self.cancel.clone())
-            .await?;
+            .await
+        {
+            Err(_) if self.cancel.is_cancelled() => return Ok(TurnOutcome::Stopped),
+            turn => turn?,
+        };
         let mut text = String::new();
         let mut usage: Option<TurnUsage> = None;
         let mut calls = Vec::new();
         while let Some(item) = turn.next().await {
-            match item? {
+            // The same rule for a piece of the stream: an error while the
+            // flag is set is the provider's answer to the cancel.
+            let item = match item {
+                Err(_) if self.cancel.is_cancelled() => return Ok(TurnOutcome::Stopped),
+                item => item?,
+            };
+            match item {
                 TurnItem::Text { text: piece } => {
                     self.emit(Kind::MessageDelta(MessageDelta {
                         text: piece.clone(),

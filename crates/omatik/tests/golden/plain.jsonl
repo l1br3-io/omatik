@@ -1,0 +1,7 @@
+{"v":1,"run":"<run>","seq":1,"at":<at>,"kind":"run.started","cwd":"<cwd>","model":"test-model","resumed":null}
+{"v":1,"run":"<run>","seq":2,"at":<at>,"kind":"prompt","role":"system","text":"You are omatik, an agent that works in a shell. You have four tools: read_file, write_file, edit_file and shell. Read a file before you change it. Do what was asked, then stop. Project instructions may follow; follow them."}
+{"v":1,"run":"<run>","seq":3,"at":<at>,"kind":"prompt","role":"user","text":"Say hello."}
+{"v":1,"run":"<run>","seq":4,"at":<at>,"kind":"message.delta","text":"All done."}
+{"v":1,"run":"<run>","seq":5,"at":<at>,"kind":"message.completed","text":"All done."}
+{"v":1,"run":"<run>","seq":6,"at":<at>,"kind":"usage","input":1304,"output":150,"total":1454,"cost_micros":null}
+{"v":1,"run":"<run>","seq":7,"at":<at>,"kind":"run.completed","status":"completed","reason":null,"turns":1,"calls":0,"denied":0,"input":1304,"output":150,"cost_micros":null}

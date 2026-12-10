@@ -934,6 +934,164 @@ fn case_12_cancelled_before_the_first_turn() {
     assert_eq!(output.status, RunStatus::Stopped);
 }
 
+/// A cancel that lands while the provider is answering, with nothing
+/// else failing: the run ends stopped with the events of every
+/// cancelled run, no `error` event is in it, and the provider's error
+/// is not spoken. The fake provider sets the flag itself when it is
+/// asked, so no thread races the run.
+#[test]
+fn a_cancel_that_lands_while_the_provider_answers_ends_stopped_when_nothing_fails() {
+    let store = FakeStore::new();
+    let request = plain_request(
+        ScriptedTurn::CancelsThen(Vec::new(), AdapterError::new(String::new())),
+        &store,
+        Vec::new(),
+        None,
+    );
+    let output = block_on(run(request));
+
+    assert_events_match(&store, include_str!("golden/stopped.jsonl"));
+    assert_eq!(output.status, RunStatus::Stopped);
+    assert_eq!(output.failure, None, "no error is spoken");
+}
+
+/// The same cancel, with a piece of the model's text before the
+/// provider's error: the piece is in the events before the end.
+#[test]
+fn the_piece_before_a_cancelled_turn_s_failure_is_in_the_events() {
+    let store = FakeStore::new();
+    let request = plain_request(
+        ScriptedTurn::CancelsThen(
+            vec![TurnItem::Text {
+                text: "half an ".to_owned(),
+            }],
+            AdapterError::new(String::new()),
+        ),
+        &store,
+        Vec::new(),
+        None,
+    );
+    let output = block_on(run(request));
+
+    assert_eq!(output.status, RunStatus::Stopped);
+    assert_eq!(output.failure, None, "no error is spoken");
+    let events = store.events();
+    let last = events.last().expect("the run wrote events");
+    match last.kind() {
+        Kind::RunCompleted(completed) => assert_eq!(completed.status, RunStatus::Stopped),
+        other => panic!("the last event is {other:?}"),
+    }
+    let kinds: Vec<&Kind> = events.iter().map(|event| event.kind()).collect();
+    assert!(
+        matches!(
+            kinds.as_slice(),
+            [_, _, Kind::MessageDelta(_), Kind::RunCompleted(_)]
+        ),
+        "the piece is in the events before the end: {kinds:?}"
+    );
+}
+
+/// A run cancelled before its first turn, whose store fails from its
+/// first save: the run fails the robust way, with the store's reason
+/// spoken in the failure and carried to the sink, and not a silent
+/// stop.
+#[test]
+fn a_cancelled_run_whose_store_fails_from_its_first_save_ends_failed() {
+    let store = FakeStore::new().failing_from(1);
+    let sink = RecordingSink::new("good");
+    let request = plain_request(plain_turn(), &store, vec![Box::new(sink.clone())], None);
+    request.cancel.cancel();
+    let output = block_on(run(request));
+
+    assert_eq!(output.status, RunStatus::Failed);
+    assert_eq!(
+        output.failure.as_deref(),
+        Some("the store could not write event 1"),
+        "the store's reason is spoken: {:?}",
+        output.failure
+    );
+    let events = sink.events();
+    let kinds: Vec<&Kind> = events.iter().map(|event| event.kind()).collect();
+    assert!(
+        matches!(kinds.as_slice(), [Kind::Error(_), Kind::RunCompleted(_)]),
+        "the sink holds the error and the failed end: {kinds:?}"
+    );
+    match events.last().expect("the sink holds the end").kind() {
+        Kind::RunCompleted(completed) => assert_eq!(completed.status, RunStatus::Failed),
+        other => panic!("the sink's last event is {other:?}"),
+    }
+}
+
+/// A cancel that lands while the provider is answering, with a sink
+/// that fails on the event of the end: the run fails the robust way,
+/// and the reason reaches the other sink.
+#[test]
+fn a_cancelled_run_whose_sink_fails_on_the_end_event_ends_failed() {
+    let store = FakeStore::new();
+    let bad = RecordingSink::new("bad").failing_on(3);
+    let good = RecordingSink::new("good");
+    let request = plain_request(
+        ScriptedTurn::CancelsThen(Vec::new(), AdapterError::new(String::new())),
+        &store,
+        vec![Box::new(bad), Box::new(good.clone())],
+        None,
+    );
+    let output = block_on(run(request));
+
+    assert_eq!(output.status, RunStatus::Failed);
+    assert_eq!(
+        output.failure.as_deref(),
+        Some("sink bad could not take event 3"),
+        "the sink's reason is spoken: {:?}",
+        output.failure
+    );
+    let events = good.events();
+    match events.last().expect("the good sink holds the end").kind() {
+        Kind::RunCompleted(completed) => assert_eq!(completed.status, RunStatus::Failed),
+        other => panic!("the good sink's last event is {other:?}"),
+    }
+    let kinds: Vec<&Kind> = events.iter().map(|event| event.kind()).collect();
+    assert!(
+        matches!(
+            kinds.as_slice(),
+            [.., Kind::Error(_), Kind::RunCompleted(_)]
+        ),
+        "the good sink holds the error before the end: {kinds:?}"
+    );
+    let error = events
+        .iter()
+        .find(|event| matches!(event.kind(), Kind::Error(_)))
+        .expect("the error event");
+    match error.kind() {
+        Kind::Error(failed) => assert_eq!(
+            failed.message,
+            output.failure.as_deref().expect("the reason is spoken"),
+            "the event says what the failure says"
+        ),
+        other => panic!("this is the error event: {other:?}"),
+    }
+}
+
+/// A cancel that lands at the call of the provider itself: the
+/// provider answers the ask of the turn with the cancellation, before
+/// any piece of the stream, and the run ends stopped with the events
+/// of every cancelled run and no error spoken.
+#[test]
+fn a_cancel_that_lands_at_the_provider_call_ends_stopped() {
+    let store = FakeStore::new();
+    let request = plain_request(
+        ScriptedTurn::CancelsAndRefuses(AdapterError::new(String::new())),
+        &store,
+        Vec::new(),
+        None,
+    );
+    let output = block_on(run(request));
+
+    assert_events_match(&store, include_str!("golden/stopped.jsonl"));
+    assert_eq!(output.status, RunStatus::Stopped);
+    assert_eq!(output.failure, None, "no error is spoken");
+}
+
 /// A cancel that comes after `tool.call` leaves nothing from that tool in
 /// the events: the permission was being decided when the flag was set, and
 /// the call does not run.

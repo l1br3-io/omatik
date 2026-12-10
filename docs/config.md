@@ -1,12 +1,57 @@
 # Configuration: omatik.toml
 
-The permission rules and the secrets list live in `omatik.toml` in the
-working directory, or in the file `--policy` names. Nothing is searched
-for in the directories above, so a file from above never surprises a run.
-This page covers what omatik reads today: the rules and the secrets. The
-settings at the top of the file (the model, its address, and the rest)
-come with the `omatik` binary, and later modules add their tables to this
-same page.
+Everything omatik reads lives in `omatik.toml` in the working directory,
+or in the file `--policy` names. Nothing is searched for in the
+directories above, so a file from above never surprises a run. This page
+covers the settings at the top of the file, the rules, and the secrets.
+Later modules add their tables to this same page.
+
+## The settings at the top
+
+```toml
+model = "qwen3:8b"
+base_url = "http://localhost:11434/v1"
+max_turns = 50
+input_price = "0.15"      # per million tokens. Optional
+output_price = "0.60"
+```
+
+- `model` is the model to ask for. There is no default: without one
+  anywhere, the run stops. The three settings of the model are read in
+  an order of their own — the flag, then the environment, then this
+  file — which the [models page](models.md) holds.
+- `base_url` is where the endpoint answers. The default is a local
+  Ollama.
+- `max_turns` is how many turns one run may take. 50 by default.
+- `input_price` and `output_price` are the prices of the tokens, per
+  million, as strings: `"0.15"` is 0.15 dollars. There is no built-in
+  price list: prices change, models are many, and a wrong number is
+  worse than none. With both set, text mode shows the cost of the run;
+  with one missing, it shows no cost.
+- The key never comes from this file: an `api_key` key is refused by
+  name, and the key is set with `OMATIK_API_KEY` or `OPENAI_API_KEY`.
+
+A key at the top that this page does not list is an error that names it,
+so a typo never passes in silence. A table for a part this build does
+not have (`mcp`, say) is ignored, with one line on standard error.
+
+A whole file, as it looks today:
+
+```toml
+model = "qwen3:8b"
+base_url = "http://localhost:11434/v1"
+max_turns = 50
+input_price = "0.15"
+output_price = "0.60"
+
+[secrets]
+env = ["GITHUB_TOKEN"]
+
+[[rules]]
+tool = "shell"
+command = "cargo test*"
+decision = "allow"
+```
 
 ## Rules
 
@@ -35,9 +80,9 @@ decision = "allow"
 - `path` narrows a rule for a tool that takes a path. The pattern is
   matched against the call's path joined onto the run's working
   directory, with `.` and `..` resolved, as text. The `omatik` command
-  will start each run in an absolute directory; a program that embeds
-  this crate hands the working directory itself, and a rule sees what
-  it hands. With an absolute directory the text a rule sees is an
+  starts each run in an absolute directory; a program that embeds this
+  crate hands the working directory itself, and a rule sees what it
+  hands. With an absolute directory the text a rule sees is an
   absolute path, so a rule for the project's own files starts with
   `**/` (`**/src/**`, `**/.env*`) or names the directory; a rule that
   starts with a plain name, like `src/**` or `.env*`, matches nothing
@@ -151,8 +196,10 @@ matches both and asks, because `ask` beats `allow`.
 
 A call no rule names falls to the default: reading is allowed, and every
 other tool asks before it runs. That is also the whole policy with no
-`omatik.toml` at all — it works with zero configuration, and it still
-asks before the first write.
+`omatik.toml` at all: the defaults decide, and it still asks before the
+first write — once a model is named, with `--model` or `OMATIK_MODEL`
+or `OPENAI_MODEL`; without one anywhere, the run stops before it
+starts.
 
 ```toml
 # An empty omatik.toml: read_file runs, write_file, edit_file and shell ask.

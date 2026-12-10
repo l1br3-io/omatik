@@ -10,21 +10,24 @@ use omatik_core::run::RunId;
 use crate::StoreError;
 
 /// The default place runs are kept, from a lookup that is handed in:
-/// `OMATIK_HOME` when the lookup has it, else `HOME`. A value that is
-/// empty counts as not set, so an empty `OMATIK_HOME` falls through to
-/// `HOME`. The lookup is handed in so this crate never reads the
-/// environment itself; `cli` reads `OMATIK_HOME` and passes the
-/// directory on.
+/// `OMATIK_HOME` when the lookup has it, else `.omatik` under `HOME`
+/// when the lookup has `HOME`. A value that is empty counts as not
+/// set, so an empty `OMATIK_HOME` falls through to `HOME`, and an
+/// empty `HOME` is no home. The lookup is handed in so this crate
+/// never reads the environment itself; `cli` reads `OMATIK_HOME` and
+/// passes the directory on.
 ///
 /// # Errors
 /// When the lookup has neither `OMATIK_HOME` nor `HOME`, or both are
 /// empty.
 pub fn default_dir(lookup: impl Fn(&str) -> Option<String>) -> Result<PathBuf, StoreError> {
     let lookup = |name: &str| lookup(name).filter(|value| !value.is_empty());
-    lookup("OMATIK_HOME")
-        .or_else(|| lookup("HOME"))
-        .map(PathBuf::from)
-        .ok_or(StoreError::NoHomeDirectory)
+    match lookup("OMATIK_HOME") {
+        Some(home) => Ok(PathBuf::from(home)),
+        None => lookup("HOME")
+            .map(|home| PathBuf::from(home).join(".omatik"))
+            .ok_or(StoreError::NoHomeDirectory),
+    }
 }
 
 /// Creates `path` when it is missing, with mode `0700`; a `path` that is
@@ -108,13 +111,13 @@ mod tests {
     }
 
     #[test]
-    fn the_default_place_is_home_when_omatik_home_is_not_set() {
+    fn the_default_place_is_omatik_under_home_when_omatik_home_is_not_set() {
         let place = crate::paths::default_dir(|name| match name {
             "HOME" => Some("/home/me".to_owned()),
             _ => None,
         })
         .unwrap();
-        assert_eq!(place, PathBuf::from("/home/me"));
+        assert_eq!(place, PathBuf::from("/home/me").join(".omatik"));
     }
 
     #[test]
@@ -124,14 +127,14 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_omatik_home_counts_as_not_set_and_home_is_taken() {
+    fn an_empty_omatik_home_counts_as_not_set_and_omatik_under_home_is_taken() {
         let place = crate::paths::default_dir(|name| match name {
             "OMATIK_HOME" => Some(String::new()),
             "HOME" => Some("/home/me".to_owned()),
             _ => None,
         })
         .unwrap();
-        assert_eq!(place, PathBuf::from("/home/me"));
+        assert_eq!(place, PathBuf::from("/home/me").join(".omatik"));
     }
 
     #[test]

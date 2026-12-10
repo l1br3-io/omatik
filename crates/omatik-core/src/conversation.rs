@@ -265,13 +265,22 @@ pub enum ConversationError {
 
 /// Reads a run's events back into the conversation they hold: prompts,
 /// completed messages, tool calls, and their results or denials. A denial
-/// reads back as the denial the model was given. The pieces of text
-/// (`message.delta`) are not needed for it; the completed text is.
+/// reads back as the denial the model was given. A call that has neither
+/// a result nor a denial reads back with a result that says the run
+/// ended before the call had one and that it may have run in part, so
+/// the model looks before it tries the call again: the history never
+/// holds a call without its answer, and a real endpoint can refuse one
+/// that does. The pieces of text (`message.delta`) are not needed for
+/// it; the completed text is.
 ///
 /// # Errors
 /// When the events do not hold a conversation this build can read.
 pub fn from_events(events: &[Event]) -> Result<Vec<Message>, ConversationError> {
     let mut conversation: Vec<Message> = Vec::new();
+    // The calls, in the order they were asked for, and the ones that
+    // already carry an answer in the conversation.
+    let mut calls: Vec<String> = Vec::new();
+    let mut answered: std::collections::HashSet<String> = std::collections::HashSet::new();
     for event in events {
         match event.kind() {
             Kind::Prompt(fields) => match fields.role {
@@ -300,6 +309,7 @@ pub fn from_events(events: &[Event]) -> Result<Vec<Message>, ConversationError> 
                 });
             }
             Kind::ToolCall(fields) => {
+                calls.push(fields.call.clone());
                 let Some(message) = conversation.last_mut() else {
                     return Err(ConversationError::CallWithoutMessage);
                 };
@@ -313,6 +323,7 @@ pub fn from_events(events: &[Event]) -> Result<Vec<Message>, ConversationError> 
                 });
             }
             Kind::ToolResult(fields) => {
+                answered.insert(fields.call.clone());
                 conversation.push(Message {
                     role: Role::Tool,
                     parts: vec![Part::ToolResult {
@@ -323,6 +334,7 @@ pub fn from_events(events: &[Event]) -> Result<Vec<Message>, ConversationError> 
                 });
             }
             Kind::ToolDenied(fields) => {
+                answered.insert(fields.call.clone());
                 conversation.push(Message {
                     role: Role::Tool,
                     parts: vec![Part::ToolResult {
@@ -338,13 +350,35 @@ pub fn from_events(events: &[Event]) -> Result<Vec<Message>, ConversationError> 
             _ => {}
         }
     }
+    // A call the run stopped or failed on has no result in the events,
+    // and a real endpoint can refuse a history that holds a call
+    // without its answer. The call may have run in part, so the
+    // message tells the model to look before it tries again.
+    for call in &calls {
+        if answered.contains(call) {
+            continue;
+        }
+        answered.insert(call.clone());
+        conversation.push(Message {
+            role: Role::Tool,
+            parts: vec![Part::ToolResult {
+                call: call.clone(),
+                output: "the run ended before this call had a result: it may have run in part, \
+                     so look at what it did before you try it again"
+                    .to_owned(),
+                error: None,
+            }],
+        });
+    }
     Ok(conversation)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::event::{MessageCompleted, Prompt, RunStarted};
+    use crate::event::{
+        AllowedBy, DeniedBy, MessageCompleted, Prompt, RunStarted, ToolCall, ToolDenied, ToolResult,
+    };
 
     /// A kind this build does not know: a future image part. Its object
     /// holds its keys out of alphabetical order, to show that the order it
@@ -548,6 +582,203 @@ mod tests {
                     }],
                 },
             ]
+        );
+    }
+
+    /// The events of a turn that asked for calls: the user's prompt, the
+    /// model's completed text, and the calls.
+    fn a_prompt_a_text_and_calls(calls: &[&str]) -> Vec<Event> {
+        let run = "3f9c1b7d2e5a4c6f8a0b1c2d3e4f5a6b";
+        let at = 1_765_300_000_000;
+        let mut events = vec![
+            Event::new(
+                run,
+                1,
+                at,
+                Kind::Prompt(Prompt {
+                    role: crate::event::Role::User,
+                    text: "Clean the build.".to_owned(),
+                }),
+            ),
+            Event::new(
+                run,
+                2,
+                at,
+                Kind::MessageCompleted(MessageCompleted {
+                    text: "I will remove it.".to_owned(),
+                }),
+            ),
+        ];
+        let mut seq = 2_u64;
+        for call in calls {
+            seq = seq.saturating_add(1);
+            events.push(Event::new(
+                run,
+                seq,
+                at,
+                Kind::ToolCall(ToolCall {
+                    call: (*call).to_owned(),
+                    tool: "shell".to_owned(),
+                    arguments: [("command".to_owned(), Value::from("rm -rf build"))]
+                        .into_iter()
+                        .collect(),
+                }),
+            ));
+        }
+        events
+    }
+
+    /// A call whose run ended before anything came of it reads back with
+    /// a tool message that says the run ended and the call may have run
+    /// in part, so the model looks before it tries the call again. No
+    /// error is named.
+    #[test]
+    fn a_call_with_nothing_after_it_gets_the_run_ended_result() {
+        let events = a_prompt_a_text_and_calls(&["call_1"]);
+        let conversation = from_events(&events).expect("the events hold a conversation");
+
+        let last = conversation.last().expect("the call's message");
+        let Message { role, parts } = last;
+        assert_eq!(*role, Role::Tool);
+        match parts.first() {
+            Some(Part::ToolResult {
+                call,
+                output,
+                error,
+            }) => {
+                assert_eq!(call, "call_1");
+                assert_eq!(error, &None, "no error is named");
+                assert!(
+                    output.contains("ended") && output.contains("may have run in part"),
+                    "says the run ended and the call may have run: {output:?}"
+                );
+                assert!(
+                    output.contains("look"),
+                    "tells the model to look first: {output:?}"
+                );
+            }
+            other => panic!("the call's message is {other:?}"),
+        }
+    }
+
+    /// A call that has its result reads back as it always did: nothing
+    /// is added for it.
+    #[test]
+    fn a_call_with_its_result_gets_no_extra_message() {
+        let mut events = a_prompt_a_text_and_calls(&["call_1"]);
+        events.push(Event::new(
+            "3f9c1b7d2e5a4c6f8a0b1c2d3e4f5a6b",
+            4,
+            1_765_300_000_000,
+            Kind::ToolResult(ToolResult {
+                call: "call_1".to_owned(),
+                tool: "shell".to_owned(),
+                output: "removed".to_owned(),
+                error: None,
+                duration_ms: 12,
+                truncated: false,
+                allowed_by: AllowedBy::Rule,
+            }),
+        ));
+        let conversation = from_events(&events).expect("the events hold a conversation");
+
+        assert_eq!(conversation.len(), 3, "no message is added for the call");
+        let last = conversation.last().expect("the result's message");
+        let Message { role, parts } = last;
+        assert_eq!(*role, Role::Tool);
+        assert_eq!(
+            parts.first(),
+            Some(&Part::ToolResult {
+                call: "call_1".to_owned(),
+                output: "removed".to_owned(),
+                error: None,
+            }),
+            "the result as it was"
+        );
+    }
+
+    /// Two calls of one turn, one answered and one not: only the
+    /// unanswered one gets the message that the run ended, at the end of
+    /// the conversation, after the answered one's result.
+    #[test]
+    fn of_two_calls_only_the_unanswered_one_gets_the_run_ended_result() {
+        let mut events = a_prompt_a_text_and_calls(&["call_1", "call_2"]);
+        events.push(Event::new(
+            "3f9c1b7d2e5a4c6f8a0b1c2d3e4f5a6b",
+            5,
+            1_765_300_000_000,
+            Kind::ToolResult(ToolResult {
+                call: "call_1".to_owned(),
+                tool: "shell".to_owned(),
+                output: "removed".to_owned(),
+                error: None,
+                duration_ms: 12,
+                truncated: false,
+                allowed_by: AllowedBy::Rule,
+            }),
+        ));
+        let conversation = from_events(&events).expect("the events hold a conversation");
+
+        assert_eq!(
+            conversation.len(),
+            4,
+            "user, assistant, result, placeholder"
+        );
+        let fourth = conversation.get(3).expect("the placeholder's message");
+        let Message { role, parts } = fourth;
+        assert_eq!(*role, Role::Tool);
+        match parts.first() {
+            Some(Part::ToolResult { call, output, .. }) => {
+                assert_eq!(call, "call_2", "the unanswered call");
+                assert!(
+                    output.contains("ended"),
+                    "the run-ended message: {output:?}"
+                );
+            }
+            other => panic!("the fourth message is {other:?}"),
+        }
+        let third = conversation.get(2).expect("the result's message");
+        assert_eq!(
+            third.parts.first(),
+            Some(&Part::ToolResult {
+                call: "call_1".to_owned(),
+                output: "removed".to_owned(),
+                error: None,
+            }),
+            "the answered call keeps its result, and nothing is added for it"
+        );
+    }
+
+    /// A denied call reads back with the reason the model was given in
+    /// the run, and nothing is added for it: the denial is the answer.
+    #[test]
+    fn a_denied_call_reads_back_with_its_reason_and_nothing_more() {
+        let mut events = a_prompt_a_text_and_calls(&["call_1"]);
+        events.push(Event::new(
+            "3f9c1b7d2e5a4c6f8a0b1c2d3e4f5a6b",
+            4,
+            1_765_300_000_000,
+            Kind::ToolDenied(ToolDenied {
+                call: "call_1".to_owned(),
+                tool: "shell".to_owned(),
+                by: DeniedBy::Ask,
+                reason: "nobody is there to answer".to_owned(),
+            }),
+        ));
+        let conversation = from_events(&events).expect("the events hold a conversation");
+
+        assert_eq!(conversation.len(), 3, "no message is added for the call");
+        let last = conversation.last().expect("the denial's message");
+        let Message { role, parts } = last;
+        assert_eq!(*role, Role::Tool);
+        assert_eq!(
+            parts.first(),
+            Some(&Part::ToolResult {
+                call: "call_1".to_owned(),
+                output: "nobody is there to answer".to_owned(),
+                error: None,
+            }),
+            "the denial is the result the model was given"
         );
     }
 

@@ -1,0 +1,1674 @@
+//! The end-to-end tests of the `omatik` binary: the real binary, the
+//! fake model server, and a fresh world of each test's own.
+//!
+//! The helpers sit in `tests/harness/mod.rs`, where a second test file
+//! (`tests/serve.rs`, with `serve`) finds them too.
+
+mod harness;
+
+use harness::{
+    FakeModelServer, Piece, RunOutcome, ScriptedResponse, run_binary, run_binary_with_environment,
+    sandbox, spawn_binary, start_server, text_stream, tool_call_stream,
+};
+use std::path::Path;
+
+/// Runs the binary in a fresh world, with nothing on standard input and
+/// no environment of its own beyond the harness's.
+fn run(args: &[&str]) -> RunOutcome {
+    let world = sandbox();
+    run_binary(args, &[], &world.work, &world.home, b"")
+}
+
+/// `omatik --version` prints the crate's version and exits 0.
+#[test]
+fn version_prints_the_crate_version_and_exits_zero() {
+    let outcome = run(&["--version"]);
+    assert_eq!(outcome.code, 0, "the version flag exits 0");
+    let text = String::from_utf8(outcome.stdout).expect("the version line is text");
+    assert_eq!(
+        text.trim(),
+        format!("omatik {}", env!("CARGO_PKG_VERSION")),
+        "the crate's version is printed: {text:?}"
+    );
+}
+
+/// `omatik --help` exits 0 and shows the commands.
+#[test]
+fn help_exits_zero_and_shows_the_commands() {
+    let outcome = run(&["--help"]);
+    assert_eq!(outcome.code, 0, "the help flag exits 0");
+    let text = String::from_utf8(outcome.stdout).expect("the help text is text");
+    assert!(text.contains("Usage"), "the usage is shown: {text}");
+    assert!(text.contains("run"), "the run command is named: {text}");
+}
+
+/// `omatik run` with no prompt and an empty standard input exits 2 and
+/// prints nothing on standard output.
+#[test]
+fn run_with_no_prompt_and_empty_standard_input_exits_two_printing_nothing() {
+    let outcome = run(&["run"]);
+    assert_eq!(outcome.code, 2, "no prompt is a usage error");
+    assert!(
+        outcome.stdout.is_empty(),
+        "nothing is printed on standard output: {:?}",
+        outcome.stdout
+    );
+    assert!(
+        !outcome.stderr.is_empty(),
+        "the reason is one line on standard error"
+    );
+}
+
+/// An unknown flag exits 2 and prints nothing on standard output.
+#[test]
+fn an_unknown_flag_exits_two_printing_nothing_on_standard_output() {
+    let outcome = run(&["run", "--nope"]);
+    assert_eq!(outcome.code, 2, "an unknown flag is a usage error");
+    assert!(
+        outcome.stdout.is_empty(),
+        "nothing is printed on standard output: {:?}",
+        outcome.stdout
+    );
+}
+
+/// The address the fake server answers at, as `--base-url` carries it.
+fn server_url(server: &FakeModelServer) -> String {
+    format!("http://{}/v1", server.address())
+}
+
+/// A plain answer: exit 0, the model's text on standard output and
+/// nothing else, the counts on standard error (case 1).
+#[test]
+fn a_plain_answer_exits_zero_with_the_text_on_standard_output() {
+    let world = sandbox();
+    let server = start_server();
+    server.script(text_stream("All done."));
+    let outcome = run_binary(
+        &[
+            "run",
+            "--model",
+            "test-model",
+            "--base-url",
+            &server_url(&server),
+            "Say hello.",
+        ],
+        &[],
+        &world.work,
+        &world.home,
+        b"",
+    );
+    assert_eq!(outcome.code, 0, "the run completed: {:?}", outcome.stderr);
+    let stdout = String::from_utf8(outcome.stdout).expect("the answer is text");
+    assert_eq!(stdout, "All done.", "the answer, and nothing else");
+    let stderr = String::from_utf8(outcome.stderr).expect("the activity is text");
+    assert!(
+        stderr.ends_with("tokens: in 1304, out 150\n"),
+        "the counts are on standard error: {stderr:?}"
+    );
+}
+
+/// Where the varying values of a run sit in its event lines, the
+/// golden file holds a placeholder: the run's id, the moment of each
+/// event, and the working directory.
+fn placeholders(text: &str, run_id: &str, work: &Path) -> String {
+    let mut out = String::new();
+    for line in text.lines() {
+        let line = line.replace(run_id, "<run>");
+        let line = at_placeholder(line);
+        let line = line.replace(&work.display().to_string(), "<cwd>");
+        out.push_str(&line);
+        out.push('\n');
+    }
+    out
+}
+
+/// The moment of one event line becomes the placeholder.
+fn at_placeholder(line: String) -> String {
+    match line.find(",\"at\":") {
+        Some(position) => {
+            let start = position + ",\"at\":".len();
+            let end = line[start..]
+                .find(|character: char| !character.is_ascii_digit())
+                .map_or(line.len(), |offset| start + offset);
+            format!("{}<at>{}", &line[..start], &line[end..])
+        }
+        None => line,
+    }
+}
+
+/// JSON mode: standard output equals the session file the store wrote
+/// for that run, byte for byte, and the golden file once the run id,
+/// the moments and the working directory are placeholders (case 2).
+#[test]
+fn json_mode_equals_the_session_file_and_the_golden_file() {
+    let world = sandbox();
+    let server = start_server();
+    server.script(text_stream("All done."));
+    let outcome = run_binary(
+        &[
+            "run",
+            "--format",
+            "json",
+            "--model",
+            "test-model",
+            "--base-url",
+            &server_url(&server),
+            "Say hello.",
+        ],
+        &[],
+        &world.work,
+        &world.home,
+        b"",
+    );
+    assert_eq!(outcome.code, 0, "the run completed: {:?}", outcome.stderr);
+    assert!(
+        outcome.stderr.is_empty(),
+        "standard error is empty in JSON mode: {:?}",
+        outcome.stderr
+    );
+    let stdout = String::from_utf8(outcome.stdout).expect("the events are text");
+
+    // The session file of that run: the same bytes.
+    let first = stdout.lines().next().expect("the run starts");
+    let run_id = serde_json::from_str::<serde_json::Value>(first)
+        .expect("the first line is one JSON object")
+        .get("run")
+        .and_then(serde_json::Value::as_str)
+        .expect("the first line names the run")
+        .to_owned();
+    let session =
+        std::fs::read_to_string(world.home.join("sessions").join(format!("{run_id}.jsonl")))
+            .expect("the session file is there");
+    assert_eq!(
+        stdout, session,
+        "the events and the session are the same bytes"
+    );
+
+    // The golden file, once the varying values are placeholders.
+    let actual = placeholders(&stdout, &run_id, &world.work);
+    let golden = include_str!("golden/plain.jsonl");
+    assert_eq!(actual, golden, "the run is the golden run");
+}
+
+/// A table of `omatik.toml` for a part this build does not have is
+/// ignored, with its one line on standard error: in JSON mode, with
+/// the exit code 0 and every line of standard output an event, the
+/// line is standard error's whole content; in text mode it comes
+/// before the counts.
+#[test]
+fn an_ignored_table_is_one_line_on_standard_error_in_both_modes() {
+    let world = sandbox();
+    std::fs::write(world.work.join("omatik.toml"), "[mcp]\nanswer = \"x\"\n")
+        .expect("the test's omatik.toml is written");
+    let warning =
+        "omatik: mcp servers are a part this build does not have: the mcp table is ignored\n";
+
+    let server = start_server();
+    server.script(text_stream("All done."));
+    let outcome = run_binary(
+        &[
+            "run",
+            "--format",
+            "json",
+            "--model",
+            "test-model",
+            "--base-url",
+            &server_url(&server),
+            "Say hello.",
+        ],
+        &[],
+        &world.work,
+        &world.home,
+        b"",
+    );
+
+    assert_eq!(outcome.code, 0, "the run completed: {:?}", outcome.stderr);
+    let stdout = String::from_utf8(outcome.stdout).expect("the events are text");
+    for line in stdout.lines() {
+        serde_json::from_str::<serde_json::Value>(line).expect("every line is an event");
+    }
+    let stderr = String::from_utf8(outcome.stderr).expect("the warning is text");
+    assert_eq!(
+        stderr, warning,
+        "the line is standard error's whole content"
+    );
+
+    // Text mode: the same line, before the counts.
+    let server = start_server();
+    server.script(text_stream("All done."));
+    let outcome = run_binary(
+        &[
+            "run",
+            "--model",
+            "test-model",
+            "--base-url",
+            &server_url(&server),
+            "Say hello.",
+        ],
+        &[],
+        &world.work,
+        &world.home,
+        b"",
+    );
+
+    assert_eq!(outcome.code, 0, "the run completed: {:?}", outcome.stderr);
+    let stderr = String::from_utf8(outcome.stderr).expect("the warning is text");
+    assert!(
+        stderr.starts_with(warning),
+        "the line comes before everything else: {stderr:?}"
+    );
+    assert!(
+        stderr.ends_with("tokens: in 1304, out 150\n"),
+        "the counts are last: {stderr:?}"
+    );
+}
+
+/// `--policy` naming a file that is not there is a usage error:
+/// exit 2, one line on standard error, and the reason is in it once.
+#[test]
+fn a_missing_policy_file_is_one_line_with_the_reason_once() {
+    let world = sandbox();
+    let outcome = run_binary(
+        &[
+            "run",
+            "--policy",
+            "no-such-policy.toml",
+            "--model",
+            "test-model",
+            "Say hello.",
+        ],
+        &[],
+        &world.work,
+        &world.home,
+        b"",
+    );
+
+    assert_eq!(outcome.code, 2);
+    assert!(
+        outcome.stdout.is_empty(),
+        "nothing on standard output: {:?}",
+        outcome.stdout
+    );
+    let stderr = String::from_utf8(outcome.stderr).expect("the reason is text");
+    assert_eq!(stderr.lines().count(), 1, "one line: {stderr:?}");
+    assert_eq!(
+        stderr.matches("No such file or directory").count(),
+        1,
+        "the reason is in it once: {stderr:?}"
+    );
+}
+
+/// An `omatik.toml` that does not parse prints the parser's message
+/// once: exit 2, nothing on standard output, and `TOML parse error` on
+/// standard error once, in the few lines the parser writes.
+#[test]
+fn a_file_that_does_not_parse_prints_the_parsers_message_once() {
+    let world = sandbox();
+    std::fs::write(world.work.join("omatik.toml"), "modle = \"x\"\n")
+        .expect("the test's omatik.toml is written");
+    let outcome = run_binary(
+        &["run", "--model", "test-model", "Say hello."],
+        &[],
+        &world.work,
+        &world.home,
+        b"",
+    );
+
+    assert_eq!(outcome.code, 2);
+    assert!(
+        outcome.stdout.is_empty(),
+        "nothing on standard output: {:?}",
+        outcome.stdout
+    );
+    let stderr = String::from_utf8(outcome.stderr).expect("the reason is text");
+    assert_eq!(
+        stderr.matches("TOML parse error").count(),
+        1,
+        "the parser's message is in it once: {stderr:?}"
+    );
+    assert!(stderr.contains("modle"), "names the key: {stderr}");
+}
+
+/// A `--resume` text that is not a run id, with `..` in it, is refused
+/// before the store opens anything: exit 2, one line on standard
+/// error, and it says the text is not a run id.
+#[test]
+fn a_resume_text_that_is_not_a_run_id_is_refused_before_the_store() {
+    let world = sandbox();
+    let outcome = run_binary(
+        &[
+            "run",
+            "--model",
+            "test-model",
+            "--resume",
+            "../../../../etc/passwd",
+            "Say hello.",
+        ],
+        &[],
+        &world.work,
+        &world.home,
+        b"",
+    );
+
+    assert_eq!(outcome.code, 2);
+    assert!(
+        outcome.stdout.is_empty(),
+        "nothing on standard output: {:?}",
+        outcome.stdout
+    );
+    let stderr = String::from_utf8(outcome.stderr).expect("the reason is text");
+    assert_eq!(stderr.lines().count(), 1, "one line: {stderr:?}");
+    assert!(
+        stderr.contains("not a run id"),
+        "says what is wrong: {stderr}"
+    );
+}
+
+/// `--policy` names a file in another directory, with a rule that
+/// allows a call the defaults would ask for: the call runs, the exit
+/// code is 0, and the `tool.result` says a rule allowed it. The
+/// current directory has no `omatik.toml`, so without the file the
+/// call would have been denied.
+#[test]
+fn a_policy_file_in_another_directory_allows_a_call_the_defaults_ask_for() {
+    let world = sandbox();
+    let elsewhere = world.root().join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).expect("the other directory is made");
+    std::fs::write(
+        elsewhere.join("allow.toml"),
+        "[[rules]]\ntool = \"shell\"\ncommand = \"pwd\"\ndecision = \"allow\"\n",
+    )
+    .expect("the policy file is written");
+    let server = start_server();
+    server.script(tool_call_stream("call_1", "shell", r#"{"command":"pwd"}"#));
+    server.script(text_stream("There you are."));
+    let outcome = run_binary(
+        &[
+            "run",
+            "--format",
+            "json",
+            "--model",
+            "test-model",
+            "--base-url",
+            &server_url(&server),
+            "--policy",
+            &elsewhere.join("allow.toml").display().to_string(),
+            "Where are we?",
+        ],
+        &[],
+        &world.work,
+        &world.home,
+        b"",
+    );
+
+    assert_eq!(
+        outcome.code, 0,
+        "the call was allowed: {:?}",
+        outcome.stderr
+    );
+    let run_events = events(&String::from_utf8(outcome.stdout).expect("the events are text"));
+    let result = event_of(&run_events, "tool.result").expect("the call ran");
+    assert_eq!(
+        result.get("allowed_by").and_then(serde_json::Value::as_str),
+        Some("rule"),
+        "a rule of the named file allowed it: {result}"
+    );
+}
+
+/// A relative `--cwd` with `..` in it is joined on the current
+/// directory and not normalised: the `run.started` event spells the
+/// working directory as it was joined, and the run goes on.
+#[test]
+fn a_relative_cwd_with_dotdot_is_joined_and_not_normalised() {
+    let world = sandbox();
+    std::fs::create_dir_all(world.work.join("sub")).expect("the sub directory is made");
+    let server = start_server();
+    server.script(text_stream("All done."));
+    let outcome = run_binary(
+        &[
+            "run",
+            "--format",
+            "json",
+            "--model",
+            "test-model",
+            "--base-url",
+            &server_url(&server),
+            "--cwd",
+            "sub/../sub",
+            "Say hello.",
+        ],
+        &[],
+        &world.work,
+        &world.home,
+        b"",
+    );
+
+    assert_eq!(outcome.code, 0, "the run completed: {:?}", outcome.stderr);
+    let run_events = events(&String::from_utf8(outcome.stdout).expect("the events are text"));
+    let started = run_events.first().expect("the run starts");
+    let expected = format!("{}/sub/../sub", world.work.display());
+    assert_eq!(
+        started.get("cwd").and_then(serde_json::Value::as_str),
+        Some(expected.as_str()),
+        "spelled as joined, not normalised: {started}"
+    );
+}
+
+/// With only one of the two prices set, the last line of text mode
+/// gives the counts and no cost: the cost is shown when both prices
+/// are set, and not when one is missing.
+#[test]
+fn with_only_one_price_set_the_last_line_shows_no_cost() {
+    let world = sandbox();
+    std::fs::write(world.work.join("omatik.toml"), "input_price = \"0.15\"\n")
+        .expect("the test's omatik.toml is written");
+    let server = start_server();
+    server.script(text_stream("All done."));
+    let outcome = run_binary(
+        &[
+            "run",
+            "--model",
+            "test-model",
+            "--base-url",
+            &server_url(&server),
+            "Say hello.",
+        ],
+        &[],
+        &world.work,
+        &world.home,
+        b"",
+    );
+
+    assert_eq!(outcome.code, 0, "the run completed: {:?}", outcome.stderr);
+    let stderr = String::from_utf8(outcome.stderr).expect("the activity is text");
+    assert!(
+        stderr.ends_with("tokens: in 1304, out 150\n"),
+        "the counts, and no cost: {stderr:?}"
+    );
+}
+
+/// A run of a line of resumed runs brings the runs it continues along:
+/// run 1 asks for a call that is denied and answers, run 2 resumes run
+/// 1, run 3 resumes run 2. The third run's request holds the whole
+/// line, oldest first: the first run's prompt, the tool message of the
+/// first call, the second prompt, and the third.
+#[test]
+fn a_run_of_a_line_of_resumed_runs_holds_the_whole_line() {
+    let world = sandbox();
+    let server = start_server();
+    server.script(tool_call_stream(
+        "call_1",
+        "shell",
+        r#"{"command":"rm -rf build"}"#,
+    ));
+    server.script(text_stream("The call was denied, so I stopped."));
+    server.script(text_stream("Second answer."));
+    server.script(text_stream("Third answer."));
+
+    let args = json_run(&server, "Clean the build.");
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let first = run_binary(&refs, &[], &world.work, &world.home, b"");
+    assert_eq!(first.code, 3, "the call was denied");
+    let run_one = run_id_of(&String::from_utf8(first.stdout).expect("the events are text"));
+
+    let second = resumed_run(&server, &world, &run_one, "What next?");
+    assert_eq!(
+        second.code, 0,
+        "the second run completed: {:?}",
+        second.stderr
+    );
+    let run_two = run_id_of(&String::from_utf8(second.stdout).expect("the events are text"));
+
+    let third = resumed_run(&server, &world, &run_two, "And after that?");
+    assert_eq!(third.code, 0, "the third run completed: {:?}", third.stderr);
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 4, "two turns, then one request per run");
+    let asked = String::from_utf8(requests[3].body.clone()).expect("the body is text");
+    assert!(
+        asked.contains("Clean the build."),
+        "the first run's prompt is in it: {asked}"
+    );
+    assert!(
+        asked.contains("\"tool_call_id\":\"call_1\""),
+        "the tool message of the first call is in it: {asked}"
+    );
+    assert!(asked.contains("What next?"), "the second prompt is in it");
+    assert!(
+        asked.contains("And after that?"),
+        "the third prompt is in it"
+    );
+}
+
+/// `--continue` twice in a row gives the same third request: the whole
+/// line, oldest first.
+#[test]
+fn continue_twice_holds_the_whole_line() {
+    let world = sandbox();
+    let server = start_server();
+    server.script(tool_call_stream(
+        "call_1",
+        "shell",
+        r#"{"command":"rm -rf build"}"#,
+    ));
+    server.script(text_stream("The call was denied, so I stopped."));
+    server.script(text_stream("Second answer."));
+    server.script(text_stream("Third answer."));
+
+    let args = json_run(&server, "Clean the build.");
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let first = run_binary(&refs, &[], &world.work, &world.home, b"");
+    assert_eq!(first.code, 3, "the call was denied");
+
+    let continued = |world: &harness::Sandbox, prompt: &str| {
+        let args = json_run(&server, prompt);
+        let mut argv: Vec<&str> = Vec::new();
+        for argument in &args {
+            argv.push(argument);
+            if *argument == "json" {
+                argv.push("--continue");
+            }
+        }
+        run_binary(&argv, &[], &world.work, &world.home, b"")
+    };
+    let second = continued(&world, "What next?");
+    assert_eq!(
+        second.code, 0,
+        "the second run completed: {:?}",
+        second.stderr
+    );
+    let third = continued(&world, "And after that?");
+    assert_eq!(third.code, 0, "the third run completed: {:?}", third.stderr);
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 4, "two turns, then one request per run");
+    let asked = String::from_utf8(requests[3].body.clone()).expect("the body is text");
+    assert!(
+        asked.contains("Clean the build.")
+            && asked.contains("\"tool_call_id\":\"call_1\"")
+            && asked.contains("What next?")
+            && asked.contains("And after that?"),
+        "the third request holds the whole line, oldest first: {asked}"
+    );
+}
+
+/// A line of four runs, each resumed from the one before, with the
+/// oldest removed. `--resume` of the third ends with exit 0, and its
+/// request holds the prompts of the second, the third and the fourth,
+/// and nothing of the first: the walk stops where the store has no
+/// run, and reads what is after that. Without the walk the request
+/// would hold the third's and the fourth's alone, so the test is red
+/// without it.
+#[test]
+fn a_run_of_the_line_that_is_gone_ends_the_walk_there() {
+    let world = sandbox();
+    let server = start_server();
+    server.script(tool_call_stream(
+        "call_1",
+        "shell",
+        r#"{"command":"rm -rf build"}"#,
+    ));
+    server.script(text_stream("The call was denied, so I stopped."));
+    server.script(text_stream("Second answer."));
+    server.script(text_stream("Third answer."));
+    server.script(text_stream("Fourth answer."));
+
+    let args = json_run(&server, "Clean the build.");
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let first = run_binary(&refs, &[], &world.work, &world.home, b"");
+    assert_eq!(first.code, 3, "the call was denied");
+    let run_one = run_id_of(&String::from_utf8(first.stdout).expect("the events are text"));
+    let second = resumed_run(&server, &world, &run_one, "What next?");
+    assert_eq!(second.code, 0);
+    let run_two = run_id_of(&String::from_utf8(second.stdout).expect("the events are text"));
+    let third = resumed_run(&server, &world, &run_two, "And after that?");
+    assert_eq!(third.code, 0);
+    let run_three = run_id_of(&String::from_utf8(third.stdout).expect("the events are text"));
+
+    std::fs::remove_file(world.home.join("sessions").join(format!("{run_one}.jsonl")))
+        .expect("run 1's session file is removed");
+    let fourth = resumed_run(&server, &world, &run_three, "And one more?");
+    assert_eq!(
+        fourth.code, 0,
+        "the walk ends at the missing run: {:?}",
+        fourth.stderr
+    );
+
+    let requests = server.requests();
+    let asked = String::from_utf8(requests[4].body.clone()).expect("the body is text");
+    assert!(asked.contains("What next?"), "run 2's prompt is in it");
+    assert!(asked.contains("And after that?"), "run 3's prompt is in it");
+    assert!(asked.contains("And one more?"), "run 4's prompt is in it");
+    assert!(
+        !asked.contains("Clean the build.") && !asked.contains("tool_call_id"),
+        "nothing of run 1 is in it: {asked}"
+    );
+}
+
+/// A line that someone edited into a loop: run 1's file names run 2 in
+/// `resumed` after run 2 began from run 1. Resuming either run ends
+/// with exit 0, and each request holds each prompt once.
+#[test]
+fn a_line_that_loops_stops_before_a_run_is_read_again() {
+    let world = sandbox();
+    let server = start_server();
+    server.script(tool_call_stream(
+        "call_1",
+        "shell",
+        r#"{"command":"rm -rf build"}"#,
+    ));
+    server.script(text_stream("The call was denied, so I stopped."));
+    server.script(text_stream("Second answer."));
+    server.script(text_stream("Third answer."));
+    server.script(text_stream("Fourth answer."));
+
+    let args = json_run(&server, "Clean the build.");
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let first = run_binary(&refs, &[], &world.work, &world.home, b"");
+    assert_eq!(first.code, 3, "the call was denied");
+    let run_one = run_id_of(&String::from_utf8(first.stdout).expect("the events are text"));
+    let second = resumed_run(&server, &world, &run_one, "What next?");
+    assert_eq!(second.code, 0);
+    let run_two = run_id_of(&String::from_utf8(second.stdout).expect("the events are text"));
+
+    // The loop: run 1's `run.started` names run 2.
+    let run_one_file = world.home.join("sessions").join(format!("{run_one}.jsonl"));
+    let line = std::fs::read_to_string(&run_one_file).expect("run 1's session file is read");
+    let edited = line.replacen("\"resumed\":null", &format!("\"resumed\":\"{run_two}\""), 1);
+    std::fs::write(&run_one_file, edited).expect("run 1's session file is written");
+
+    let third = resumed_run(&server, &world, &run_two, "And after that?");
+    assert_eq!(
+        third.code, 0,
+        "resuming run 2 completes: {:?}",
+        third.stderr
+    );
+    let fourth = resumed_run(&server, &world, &run_one, "And one more?");
+    assert_eq!(
+        fourth.code, 0,
+        "resuming run 1 completes: {:?}",
+        fourth.stderr
+    );
+
+    let requests = server.requests();
+    let asked_two = String::from_utf8(requests[3].body.clone()).expect("the body is text");
+    assert_eq!(
+        asked_two.matches("Clean the build.").count(),
+        1,
+        "run 1's prompt is in it once: {asked_two}"
+    );
+    assert_eq!(
+        asked_two.matches("What next?").count(),
+        1,
+        "run 2's prompt is in it once: {asked_two}"
+    );
+    let asked_one = String::from_utf8(requests[4].body.clone()).expect("the body is text");
+    assert_eq!(
+        asked_one.matches("Clean the build.").count(),
+        1,
+        "run 1's prompt is in it once: {asked_one}"
+    );
+    assert_eq!(
+        asked_one.matches("What next?").count(),
+        1,
+        "run 2's prompt is in it once: {asked_one}"
+    );
+}
+
+/// Runs one `--resume` of the named run, in JSON mode.
+fn resumed_run(
+    server: &FakeModelServer,
+    world: &harness::Sandbox,
+    run_id: &str,
+    prompt: &str,
+) -> RunOutcome {
+    let args = json_run(server, prompt);
+    let mut argv: Vec<&str> = Vec::new();
+    for argument in &args {
+        argv.push(argument);
+        if *argument == "json" {
+            argv.push("--resume");
+            argv.push(run_id);
+        }
+    }
+    run_binary(&argv, &[], &world.work, &world.home, b"")
+}
+
+/// The run's id, from the first event of a JSON-mode run.
+fn run_id_of(text: &str) -> String {
+    let first = text.lines().next().expect("the run wrote events");
+    serde_json::from_str::<serde_json::Value>(first)
+        .expect("the first line is one JSON object")
+        .get("run")
+        .and_then(serde_json::Value::as_str)
+        .expect("the first line names the run")
+        .to_owned()
+}
+
+/// The events of a JSON-mode run, as their lines' JSON objects.
+fn events(text: &str) -> Vec<serde_json::Value> {
+    text.lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("an event line"))
+        .collect()
+}
+
+/// The first event of a kind, or none.
+fn event_of<'a>(events: &'a [serde_json::Value], kind: &str) -> Option<&'a serde_json::Value> {
+    events
+        .iter()
+        .find(|event| event.get("kind").and_then(serde_json::Value::as_str) == Some(kind))
+}
+
+/// The flags every run against the fake server carries, JSON mode.
+fn json_run(server: &FakeModelServer, prompt: &str) -> Vec<String> {
+    vec![
+        "run".to_owned(),
+        "--format".to_owned(),
+        "json".to_owned(),
+        "--model".to_owned(),
+        "test-model".to_owned(),
+        "--base-url".to_owned(),
+        server_url(server),
+        prompt.to_owned(),
+    ]
+}
+
+/// Case 3: a call that a rule allows runs, and the exit code is 0. The
+/// `tool.result` event shows what the command wrote, so the call ran.
+#[test]
+fn a_call_a_rule_allows_runs_and_exits_zero() {
+    let world = sandbox();
+    let server = start_server();
+    server.script(tool_call_stream(
+        "call_1",
+        "shell",
+        r#"{"command":"echo through"}"#,
+    ));
+    server.script(text_stream("All done."));
+    std::fs::write(
+        world.work.join("omatik.toml"),
+        "[[rules]]\ntool = \"shell\"\ncommand = \"echo *\"\ndecision = \"allow\"\n",
+    )
+    .expect("the test's omatik.toml is written");
+    let args = json_run(&server, "Run the echo.");
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let outcome = run_binary(&refs, &[], &world.work, &world.home, b"");
+
+    assert_eq!(
+        outcome.code, 0,
+        "the call was allowed: {:?}",
+        outcome.stderr
+    );
+    let run_events = events(&String::from_utf8(outcome.stdout).expect("the events are text"));
+    let result = event_of(&run_events, "tool.result").expect("the call ran");
+    let output = result
+        .get("output")
+        .and_then(serde_json::Value::as_str)
+        .expect("an output");
+    assert!(
+        output.contains("through") && output.contains("exit status: 0"),
+        "the command ran: {output:?}"
+    );
+    assert_eq!(
+        result.get("allowed_by").and_then(serde_json::Value::as_str),
+        Some("rule"),
+        "a rule allowed it: {result}"
+    );
+}
+
+/// Case 4: a call that needs an answer, with nobody there. Exit 3, and
+/// `tool.denied` with `by: "ask"` is in the events; the run goes on
+/// with the model's answer and completes.
+#[test]
+fn a_call_that_needs_an_answer_with_nobody_there_exits_three() {
+    let world = sandbox();
+    let server = start_server();
+    server.script(tool_call_stream(
+        "call_1",
+        "shell",
+        r#"{"command":"rm -rf build"}"#,
+    ));
+    server.script(text_stream("The call was denied, so I stopped."));
+    let args = json_run(&server, "Clean the build.");
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let outcome = run_binary(&refs, &[], &world.work, &world.home, b"");
+
+    assert_eq!(outcome.code, 3, "a call was denied");
+    let run_events = events(&String::from_utf8(outcome.stdout).expect("the events are text"));
+    let denied = event_of(&run_events, "tool.denied").expect("the denial is in the events");
+    assert_eq!(
+        denied.get("by").and_then(serde_json::Value::as_str),
+        Some("ask"),
+        "nobody answered: {denied}"
+    );
+    let completed = event_of(&run_events, "run.completed").expect("the run completed");
+    assert_eq!(
+        completed.get("status").and_then(serde_json::Value::as_str),
+        Some("completed"),
+        "the run went on: {completed}"
+    );
+    assert_eq!(
+        completed.get("denied").and_then(serde_json::Value::as_u64),
+        Some(1)
+    );
+}
+
+/// Case 11: the fake model asks for `shell` with one command per name,
+/// `printenv OMATIK_API_KEY` and then `printenv OPENAI_API_KEY` - this
+/// machine's printenv prints nothing at all when the first name it is
+/// given is missing, so one command with two names could never show
+/// the second key's value here. With both variables set, and once more
+/// with only `OPENAI_API_KEY` set, each command finds nothing: exit
+/// status 1, and no value in what it wrote.
+#[test]
+fn the_key_is_not_in_what_a_command_sees() {
+    let world = sandbox();
+    let server = start_server();
+    let omatik_key = "a-test-omatik-key";
+    let openai_key = "a-test-openai-key";
+    let omatik_command = r#"{"command":"printenv OMATIK_API_KEY"}"#;
+    let openai_command = r#"{"command":"printenv OPENAI_API_KEY"}"#;
+    // Two turns of calls, one per name, then the model's answer; the
+    // same for the second run.
+    for (call_one, call_two, answer) in [
+        ("call_1", "call_2", "I could not see the key."),
+        ("call_3", "call_4", "I could not see it either."),
+    ] {
+        server.script(tool_call_stream(call_one, "shell", omatik_command));
+        server.script(tool_call_stream(call_two, "shell", openai_command));
+        server.script(text_stream(answer));
+    }
+    // The command runs only when a rule allows it, so the test writes
+    // the same rule case 3 does, for this command.
+    std::fs::write(
+        world.work.join("omatik.toml"),
+        "[[rules]]\ntool = \"shell\"\ncommand = \"printenv *\"\ndecision = \"allow\"\n",
+    )
+    .expect("the test's omatik.toml is written");
+    let args = json_run(&server, "What is the key?");
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+
+    // The results of a run, each asserted on its own.
+    let results = |stdout: &str| -> Vec<serde_json::Value> {
+        events(stdout)
+            .into_iter()
+            .filter(|event| {
+                event.get("kind").and_then(serde_json::Value::as_str) == Some("tool.result")
+            })
+            .collect()
+    };
+
+    // Both variables set: each command finds its name gone.
+    let outcome = run_binary(
+        &refs,
+        &[
+            ("OMATIK_API_KEY".to_owned(), omatik_key.to_owned()),
+            ("OPENAI_API_KEY".to_owned(), openai_key.to_owned()),
+        ],
+        &world.work,
+        &world.home,
+        b"",
+    );
+    assert_eq!(outcome.code, 0, "the command ran: {:?}", outcome.stderr);
+    let stdout = String::from_utf8(outcome.stdout).expect("the events are text");
+    assert!(
+        !stdout.contains(omatik_key),
+        "no key in the events: {stdout}"
+    );
+    assert!(
+        !stdout.contains(openai_key),
+        "no second key in the events: {stdout}"
+    );
+    let run_results = results(&stdout);
+    assert_eq!(run_results.len(), 2, "one result per name: {stdout}");
+    for result in &run_results {
+        let output = result
+            .get("output")
+            .and_then(serde_json::Value::as_str)
+            .expect("an output");
+        assert!(
+            output.contains("exit status: 1"),
+            "printenv found nothing: {output:?}"
+        );
+        assert!(
+            !output.contains(omatik_key) && !output.contains(openai_key),
+            "no key in what the command wrote: {output:?}"
+        );
+        assert!(
+            !output.contains("***"),
+            "the mask had nothing to hide: {output:?}"
+        );
+    }
+
+    // Once more, with only OPENAI_API_KEY set.
+    let outcome = run_binary(
+        &refs,
+        &[("OPENAI_API_KEY".to_owned(), openai_key.to_owned())],
+        &world.work,
+        &world.home,
+        b"",
+    );
+    assert_eq!(outcome.code, 0, "the command ran: {:?}", outcome.stderr);
+    let stdout = String::from_utf8(outcome.stdout).expect("the events are text");
+    assert!(
+        !stdout.contains(openai_key),
+        "no second key in the events: {stdout}"
+    );
+    let run_results = results(&stdout);
+    assert_eq!(run_results.len(), 2, "one result per name: {stdout}");
+    for result in &run_results {
+        let output = result
+            .get("output")
+            .and_then(serde_json::Value::as_str)
+            .expect("an output");
+        assert!(
+            output.contains("exit status: 1"),
+            "printenv found nothing: {output:?}"
+        );
+        assert!(
+            !output.contains(openai_key),
+            "no second key in what the command wrote: {output:?}"
+        );
+    }
+}
+
+/// An address nothing answers at: a port that was taken and let go.
+fn an_empty_address() -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a port is taken");
+    let address = listener.local_addr().expect("the address is known");
+    drop(listener);
+    format!("http://{address}/v1")
+}
+
+/// The last event's kind and status, for the ends a run can come to.
+fn the_last_status(text: &str) -> String {
+    let last = text.lines().last().expect("the run wrote events");
+    serde_json::from_str::<serde_json::Value>(last)
+        .expect("the last line is one JSON object")
+        .get("status")
+        .and_then(serde_json::Value::as_str)
+        .expect("the last event is a run.completed")
+        .to_owned()
+}
+
+/// Case 5, nothing at the address: exit 1, and the last event says
+/// failed. The error event is in the events before the end.
+#[test]
+fn nothing_at_the_address_exits_one_and_the_last_event_says_failed() {
+    let world = sandbox();
+    let server = start_server();
+    drop(server);
+    let base_url = an_empty_address();
+    let outcome = run_binary(
+        &[
+            "run",
+            "--format",
+            "json",
+            "--model",
+            "test-model",
+            "--base-url",
+            &base_url,
+            "Say hello.",
+        ],
+        &[],
+        &world.work,
+        &world.home,
+        b"",
+    );
+
+    assert_eq!(outcome.code, 1, "the run failed");
+    assert!(
+        outcome.stderr.is_empty(),
+        "standard error is empty in JSON mode: {:?}",
+        outcome.stderr
+    );
+    let stdout = String::from_utf8(outcome.stdout).expect("the events are text");
+    assert_eq!(the_last_status(&stdout), "failed");
+    let run_events = events(&stdout);
+    let error = event_of(&run_events, "error").expect("an error is in the events");
+    assert_eq!(
+        error.get("fatal").and_then(serde_json::Value::as_bool),
+        Some(true)
+    );
+}
+
+/// Case 6, no model set: exit 2, nothing on standard output, and one
+/// line on standard error that says how to set one.
+#[test]
+fn no_model_set_exits_two_with_one_line_on_standard_error() {
+    let world = sandbox();
+    let outcome = run_binary(&["run", "Say hello."], &[], &world.work, &world.home, b"");
+
+    assert_eq!(outcome.code, 2);
+    assert!(
+        outcome.stdout.is_empty(),
+        "nothing on standard output: {:?}",
+        outcome.stdout
+    );
+    let stderr = String::from_utf8(outcome.stderr).expect("the reason is text");
+    assert_eq!(
+        stderr.lines().count(),
+        1,
+        "one line on standard error: {stderr:?}"
+    );
+    assert!(stderr.contains("--model"), "says how to set one: {stderr}");
+}
+
+/// Case 7, a broken `omatik.toml`: exit 2, nothing on standard output,
+/// and one line on standard error that names the rule.
+#[test]
+fn a_broken_omatik_toml_exits_two_and_names_the_rule() {
+    let world = sandbox();
+    std::fs::write(
+        world.work.join("omatik.toml"),
+        "[[rules]]\ntool = \"shell\"\ndecision = \"maybe\"\n",
+    )
+    .expect("the test's omatik.toml is written");
+    let server = start_server();
+    let args = json_run(&server, "Say hello.");
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let outcome = run_binary(&refs, &[], &world.work, &world.home, b"");
+
+    assert_eq!(outcome.code, 2);
+    assert!(
+        outcome.stdout.is_empty(),
+        "nothing on standard output: {:?}",
+        outcome.stdout
+    );
+    let stderr = String::from_utf8(outcome.stderr).expect("the reason is text");
+    assert_eq!(
+        stderr.lines().count(),
+        1,
+        "one line on standard error: {stderr:?}"
+    );
+    assert!(stderr.contains("rule 1"), "names the rule: {stderr}");
+}
+
+/// A `--cwd` that names no directory stops the run before anything
+/// runs: exit 2, and one line on standard error that names the
+/// directory (added 2026-12-10, question 44, on the owner's standing
+/// word).
+#[test]
+fn a_cwd_that_names_no_directory_exits_two_and_names_it() {
+    let world = sandbox();
+    let server = start_server();
+    let args = json_run(&server, "Say hello.");
+    let mut argv: Vec<&str> = args.iter().map(String::as_str).collect();
+    let missing = world.work.join("no-such-dir").display().to_string();
+    let position = argv
+        .iter()
+        .position(|argument| *argument == "--base-url")
+        .expect("the base url flag")
+        + 2;
+    argv.insert(position, "--cwd");
+    argv.insert(position + 1, &missing);
+    let outcome = run_binary(&argv, &[], &world.work, &world.home, b"");
+
+    assert_eq!(outcome.code, 2);
+    assert!(
+        outcome.stdout.is_empty(),
+        "nothing on standard output: {:?}",
+        outcome.stdout
+    );
+    let stderr = String::from_utf8(outcome.stderr).expect("the reason is text");
+    assert_eq!(
+        stderr.lines().count(),
+        1,
+        "one line on standard error: {stderr:?}"
+    );
+    assert!(stderr.contains(&missing), "names the directory: {stderr}");
+}
+
+/// Case 8, `--max-turns 1` with a model that calls a tool: exit 4, and
+/// the last event says limit. The call is denied by the default, the
+/// turn is whole all the same, and the limit ends the run.
+#[test]
+fn a_max_turns_of_one_with_a_calling_model_exits_four() {
+    let world = sandbox();
+    let server = start_server();
+    server.script(tool_call_stream(
+        "call_1",
+        "shell",
+        r#"{"command":"echo through"}"#,
+    ));
+    let args = json_run(&server, "Run the echo.");
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let mut argv: Vec<&str> = Vec::new();
+    for argument in &refs {
+        argv.push(argument);
+        if *argument == "json" {
+            argv.push("--max-turns");
+            argv.push("1");
+        }
+    }
+    let outcome = run_binary(&argv, &[], &world.work, &world.home, b"");
+
+    assert_eq!(outcome.code, 4, "the run stopped at its limit");
+    let stdout = String::from_utf8(outcome.stdout).expect("the events are text");
+    assert_eq!(the_last_status(&stdout), "limit");
+    // The call is denied by the default: no omatik.toml is in the
+    // world, so the built-in default asks, and nobody is there to
+    // answer.
+    let run_events = events(&stdout);
+    let denied = event_of(&run_events, "tool.denied").expect("the call was denied");
+    assert_eq!(
+        denied.get("by").and_then(serde_json::Value::as_str),
+        Some("ask"),
+        "the default asked, and nobody answered: {denied}"
+    );
+    assert_eq!(
+        denied.get("reason").and_then(serde_json::Value::as_str),
+        Some("nobody is there to answer"),
+        "the reason is the default's own: {denied}"
+    );
+}
+
+/// `max_turns` in `omatik.toml` reaches the run: with `max_turns = 0`
+/// in the file and no flag, the run ends at the limit before its first
+/// turn, exit 4, and nothing asked the model. With `--max-turns 1` on
+/// the same file the flag wins, so the run asks the model once, and
+/// what one turn gives ends at the limit all the same.
+#[test]
+fn max_turns_in_the_file_ends_the_run_at_the_limit_and_the_flag_wins() {
+    let world = sandbox();
+    std::fs::write(world.work.join("omatik.toml"), "max_turns = 0\n")
+        .expect("the test's omatik.toml is written");
+    // No server is needed: with the file's 0 the run ends before its
+    // first turn, at an address nothing answers anyway.
+    let outcome = run_binary(
+        &[
+            "run",
+            "--format",
+            "json",
+            "--model",
+            "test-model",
+            "--base-url",
+            "http://127.0.0.1:9/v1",
+            "Say hello.",
+        ],
+        &[],
+        &world.work,
+        &world.home,
+        b"",
+    );
+
+    assert_eq!(
+        outcome.code, 4,
+        "the run ends at the limit: {:?}",
+        outcome.stderr
+    );
+    let stdout = String::from_utf8(outcome.stdout).expect("the events are text");
+    assert_eq!(the_last_status(&stdout), "limit");
+    let run_events = events(&stdout);
+    assert!(
+        event_of(&run_events, "error").is_none(),
+        "nothing asked the model: {stdout}"
+    );
+
+    // The flag wins over the file: the run asks the model once.
+    let server = start_server();
+    server.script(tool_call_stream(
+        "call_1",
+        "shell",
+        r#"{"command":"echo through"}"#,
+    ));
+    let outcome = run_binary(
+        &[
+            "run",
+            "--format",
+            "json",
+            "--model",
+            "test-model",
+            "--base-url",
+            &server_url(&server),
+            "--max-turns",
+            "1",
+            "Say hello.",
+        ],
+        &[],
+        &world.work,
+        &world.home,
+        b"",
+    );
+
+    assert_eq!(outcome.code, 4, "one turn, then the limit");
+    let stdout = String::from_utf8(outcome.stdout).expect("the events are text");
+    let run_events = events(&stdout);
+    assert!(
+        event_of(&run_events, "tool.call").is_some(),
+        "the flag won, so the run asked the model: {stdout}"
+    );
+    assert_eq!(the_last_status(&stdout), "limit");
+}
+
+/// `--help` for the run command names the default of `--max-turns` in
+/// the flag's own text: 50 by default.
+#[test]
+fn the_help_of_max_turns_names_the_default_of_fifty() {
+    let outcome = run(&["run", "--help"]);
+    assert_eq!(outcome.code, 0, "the help exits 0");
+    let text = String::from_utf8(outcome.stdout).expect("the help is text");
+    let lines: Vec<&str> = text.lines().collect();
+    let position = lines
+        .iter()
+        .position(|line| line.contains("--max-turns"))
+        .expect("the flag is in the help");
+    // The flag's line, and the text under it, are what `--help` shows
+    // for it.
+    let under: String = lines
+        .iter()
+        .skip(position)
+        .take(3)
+        .copied()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        under.contains("50") && under.contains("by default"),
+        "the flag's own text names the default: {under}"
+    );
+}
+
+/// With only `HOME` set, and no `OMATIK_HOME`, the session is at
+/// `<home>/.omatik/sessions/<run id>.jsonl`, and no `sessions`
+/// directory is directly under `<home>`. The child's environment is
+/// the test's own: `HOME` at a directory of the test's, a literal
+/// `PATH`, nothing else.
+#[test]
+fn with_only_home_set_the_session_is_at_omatik_under_home() {
+    let world = sandbox();
+    let server = start_server();
+    server.script(text_stream("All done."));
+    let outcome = run_binary_with_environment(
+        &[
+            "run",
+            "--format",
+            "json",
+            "--model",
+            "test-model",
+            "--base-url",
+            &server_url(&server),
+            "Say hello.",
+        ],
+        &[("HOME".to_owned(), world.home.display().to_string())],
+        &world.work,
+        b"",
+    );
+
+    assert_eq!(outcome.code, 0, "the run completed: {:?}", outcome.stderr);
+    let run_id = run_id_of(&String::from_utf8(outcome.stdout).expect("the events are text"));
+    let session = std::fs::read_to_string(
+        world
+            .home
+            .join(".omatik")
+            .join("sessions")
+            .join(format!("{run_id}.jsonl")),
+    )
+    .expect("the session file is at <home>/.omatik/sessions");
+    assert!(session.contains("\"run.started\""), "the session is there");
+    assert!(
+        !world.home.join("sessions").exists(),
+        "no sessions directory directly under <home>"
+    );
+}
+
+/// A resumed run sends the model a result for a call the older run had
+/// denied: the second request holds a `tool` message for the call, so
+/// the history never carries a call without its answer.
+#[test]
+fn a_resumed_run_sends_a_result_for_a_call_the_older_run_had_denied() {
+    let world = sandbox();
+    let server = start_server();
+    server.script(tool_call_stream(
+        "call_1",
+        "shell",
+        r#"{"command":"rm -rf build"}"#,
+    ));
+    // The first run takes two turns: the call, then its answer after
+    // the denial. The second run's request is the third.
+    server.script(text_stream("The call was denied, so I stopped."));
+    server.script(text_stream("Continuing."));
+    let args = json_run(&server, "Clean the build.");
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let first = run_binary(&refs, &[], &world.work, &world.home, b"");
+    assert_eq!(first.code, 3, "the call was denied");
+    let run_id = run_id_of(&String::from_utf8(first.stdout).expect("the events are text"));
+
+    let args = json_run(&server, "What next?");
+    let mut argv: Vec<&str> = Vec::new();
+    for argument in &args {
+        argv.push(argument);
+        if *argument == "json" {
+            argv.push("--resume");
+            argv.push(&run_id);
+        }
+    }
+    let second = run_binary(&argv, &[], &world.work, &world.home, b"");
+    assert_eq!(
+        second.code, 0,
+        "the second run completed: {:?}",
+        second.stderr
+    );
+
+    // The second run's request, as the fake server recorded it, holds a
+    // tool message for the call the older run denied.
+    let requests = server.requests();
+    assert_eq!(requests.len(), 3, "two turns, then the resumed run");
+    let asked = String::from_utf8(requests[2].body.clone()).expect("the body is text");
+    assert!(
+        asked.contains("\"role\":\"tool\"") && asked.contains("\"tool_call_id\":\"call_1\""),
+        "the resumed run's request holds a tool message for the denied call: {asked}"
+    );
+}
+
+/// Case 9, resume: a second run with `--resume <run id>` starts from
+/// the first run's conversation, its first event names the old run in
+/// `resumed`, and what the model is asked carries the older
+/// conversation.
+#[test]
+fn a_second_run_resumes_from_the_first_ones_conversation() {
+    let world = sandbox();
+    let server = start_server();
+    server.script(text_stream("First answer."));
+    server.script(text_stream("Second answer."));
+    let args = json_run(&server, "Say hello.");
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let first = run_binary(&refs, &[], &world.work, &world.home, b"");
+    assert_eq!(first.code, 0, "the first run completed");
+    let run_id = run_id_of(&String::from_utf8(first.stdout).expect("the events are text"));
+
+    let args = json_run(&server, "What next?");
+    let mut argv: Vec<&str> = Vec::new();
+    for argument in &args {
+        argv.push(argument);
+        if *argument == "json" {
+            argv.push("--resume");
+            argv.push(&run_id);
+        }
+    }
+    let second = run_binary(&argv, &[], &world.work, &world.home, b"");
+    assert_eq!(second.code, 0, "the second run completed");
+
+    let second_events = events(&String::from_utf8(second.stdout).expect("the events are text"));
+    let started = second_events.first().expect("the run starts");
+    assert_eq!(
+        started.get("resumed").and_then(serde_json::Value::as_str),
+        Some(run_id.as_str()),
+        "the first event names the old run: {started}"
+    );
+
+    // What the model is asked: the older conversation, then the new
+    // prompt. The first request was the first run's own.
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2, "one request per turn");
+    let asked = String::from_utf8(requests[1].body.clone()).expect("the body is text");
+    assert!(
+        asked.contains("Say hello.") && asked.contains("First answer."),
+        "the older conversation is in it: {asked}"
+    );
+    assert!(asked.contains("What next?"), "the new prompt is in it");
+}
+
+/// Case 9, continue: `--continue` picks the latest run started in that
+/// directory, and a run that cannot be found is exit 2.
+#[test]
+fn continue_picks_the_latest_run_and_a_missing_run_exits_two() {
+    let world = sandbox();
+    let server = start_server();
+    server.script(text_stream("First answer."));
+    server.script(text_stream("Second answer."));
+    server.script(text_stream("Third answer."));
+    let args = json_run(&server, "First prompt.");
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let first = run_binary(&refs, &[], &world.work, &world.home, b"");
+    assert_eq!(first.code, 0);
+    let args = json_run(&server, "Second prompt.");
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let second = run_binary(&refs, &[], &world.work, &world.home, b"");
+    assert_eq!(second.code, 0);
+    let latest = run_id_of(&String::from_utf8(second.stdout).expect("the events are text"));
+
+    let args = json_run(&server, "Third prompt.");
+    let mut argv: Vec<&str> = Vec::new();
+    for argument in &args {
+        argv.push(argument);
+        if *argument == "json" {
+            argv.push("--continue");
+        }
+    }
+    let third = run_binary(&argv, &[], &world.work, &world.home, b"");
+    assert_eq!(third.code, 0, "the continued run completed");
+    let started = events(&String::from_utf8(third.stdout).expect("the events are text"))
+        .first()
+        .expect("the run starts")
+        .clone();
+    assert_eq!(
+        started.get("resumed").and_then(serde_json::Value::as_str),
+        Some(latest.as_str()),
+        "the latest run is the one continued: {started}"
+    );
+
+    // A run that cannot be found is a usage error: one that is not a
+    // run id, and an empty directory.
+    let missing = run_binary(
+        &[
+            "run",
+            "--model",
+            "test-model",
+            "--base-url",
+            &server_url(&server),
+            "--resume",
+            "not-a-run-id",
+            "Say hello.",
+        ],
+        &[],
+        &world.work,
+        &world.home,
+        b"",
+    );
+    assert_eq!(missing.code, 2);
+    assert!(missing.stdout.is_empty());
+    let empty = run_binary(
+        &[
+            "run",
+            "--format",
+            "json",
+            "--model",
+            "test-model",
+            "--base-url",
+            &server_url(&server),
+            "--continue",
+            "Say hello.",
+        ],
+        &[],
+        &world.home,
+        &world.home,
+        b"",
+    );
+    assert_eq!(empty.code, 2, "no run started in that directory");
+}
+
+/// Case 10: the prompt on standard input, with `-` and with no
+/// argument, gives the same answer as the same prompt given as an
+/// argument.
+#[test]
+fn the_prompt_on_standard_input_gives_the_same_answer_as_the_argument() {
+    let world = sandbox();
+    let server = start_server();
+    server.script(text_stream("All done."));
+    server.script(text_stream("All done."));
+    server.script(text_stream("All done."));
+    let base = vec![
+        "run".to_owned(),
+        "--model".to_owned(),
+        "test-model".to_owned(),
+        "--base-url".to_owned(),
+        server_url(&server),
+    ];
+    let mut as_argument = base.clone();
+    as_argument.push("Say hello.".to_owned());
+    let mut with_dash = base.clone();
+    with_dash.push("-".to_owned());
+    let on_stdin = base;
+
+    let as_argument_refs: Vec<&str> = as_argument.iter().map(String::as_str).collect();
+    let with_dash_refs: Vec<&str> = with_dash.iter().map(String::as_str).collect();
+    let on_stdin_refs: Vec<&str> = on_stdin.iter().map(String::as_str).collect();
+
+    let as_argument = run_binary(&as_argument_refs, &[], &world.work, &world.home, b"");
+    let with_dash = run_binary(
+        &with_dash_refs,
+        &[],
+        &world.work,
+        &world.home,
+        b"Say hello.",
+    );
+    let on_stdin = run_binary(&on_stdin_refs, &[], &world.work, &world.home, b"Say hello.");
+
+    for (name, outcome) in [("with -", &with_dash), ("on stdin", &on_stdin)] {
+        assert_eq!(outcome.code, 0, "{name}: the run completed");
+        assert_eq!(
+            String::from_utf8_lossy(&outcome.stdout),
+            String::from_utf8_lossy(&as_argument.stdout),
+            "{name}: the same answer as the same prompt as an argument"
+        );
+    }
+}
+
+/// Case 12, on Unix only: a first Ctrl-C ends the run at its next step.
+/// The test starts the binary against a model server that holds its
+/// answer, waits until the server has the request, sends the interrupt
+/// signal to the child, and the run ends with exit 130 and `stopped`
+/// last, its events whole in the session file.
+#[cfg(unix)]
+#[test]
+fn a_first_ctrl_c_ends_the_run_stopped_with_exit_130() {
+    use std::io::Read as _;
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    let world = sandbox();
+    let server = start_server();
+    // The model server holds its answer: nothing is written until long
+    // after the test has sent the signal, so the run is waiting on the
+    // model when it comes.
+    server.script(ScriptedResponse {
+        before: Duration::from_secs(60),
+        abort: false,
+        status: 200,
+        headers: vec![("content-type".to_owned(), "text/event-stream".to_owned())],
+        body: vec![Piece {
+            delay: Duration::ZERO,
+            bytes: b"data: {\"choices\":[{\"delta\":{\"content\":\"late\"}}]}\n\n".to_vec(),
+        }],
+    });
+    let args = json_run(&server, "Say hello.");
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let mut child = spawn_binary(&refs, &[], &world.work, &world.home, b"");
+
+    // The signal goes when the server has the request, so the handler
+    // is in place.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while server.requests().is_empty() {
+        assert!(Instant::now() < deadline, "the model never got the request");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let signal = Command::new("/bin/kill")
+        .args(["-s", "INT", &child.id().to_string()])
+        .status()
+        .expect("the signal is sent");
+    assert!(signal.success(), "the signal was sent to the child");
+
+    // The child ends on its own, bounded: the run ends at its next
+    // step.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let status = loop {
+        match child.try_wait().expect("the child's status is known") {
+            Some(status) => break status,
+            None => {
+                assert!(
+                    Instant::now() < deadline,
+                    "the child did not end after the interrupt"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    };
+    assert_eq!(status.code(), Some(130), "the run was interrupted");
+
+    let mut stdout = Vec::new();
+    child
+        .stdout
+        .take()
+        .expect("standard output is piped")
+        .read_to_end(&mut stdout)
+        .expect("the events are read");
+    let stdout = String::from_utf8(stdout).expect("the events are text");
+    assert_eq!(the_last_status(&stdout), "stopped");
+
+    // The session file is complete: the same bytes as the events.
+    let run_id = run_id_of(&stdout);
+    let session =
+        std::fs::read_to_string(world.home.join("sessions").join(format!("{run_id}.jsonl")))
+            .expect("the session file is there");
+    assert_eq!(
+        stdout, session,
+        "the events and the session are the same bytes"
+    );
+}
+
+/// The tools work in the run's working directory, and the default
+/// policy file is read from there: `--cwd` points at a directory of
+/// the test's own whose `omatik.toml` allows `pwd`, the current
+/// directory has no `omatik.toml`, the model asks for `pwd`, and the
+/// `tool.result` names the `--cwd` directory in its canonical
+/// spelling, allowed by the rule of the `--cwd` directory's own file.
+#[test]
+fn the_tools_work_in_the_cwd_directory_and_read_its_policy() {
+    let world = sandbox();
+    let run_dir = world.root().join("run-here");
+    std::fs::create_dir_all(&run_dir).expect("the run directory is made");
+    std::fs::write(
+        run_dir.join("omatik.toml"),
+        "[[rules]]\ntool = \"shell\"\ncommand = \"pwd\"\ndecision = \"allow\"\n",
+    )
+    .expect("the run directory's omatik.toml is written");
+    let canonical = std::fs::canonicalize(&run_dir).expect("the run directory resolves");
+    let server = start_server();
+    server.script(tool_call_stream("call_1", "shell", r#"{"command":"pwd"}"#));
+    server.script(text_stream("There you are."));
+    let outcome = run_binary(
+        &[
+            "run",
+            "--format",
+            "json",
+            "--model",
+            "test-model",
+            "--base-url",
+            &server_url(&server),
+            "--cwd",
+            &canonical.display().to_string(),
+            "Where are we?",
+        ],
+        &[],
+        &world.work,
+        &world.home,
+        b"",
+    );
+
+    assert_eq!(outcome.code, 0, "the run completed: {:?}", outcome.stderr);
+    let run_events = events(&String::from_utf8(outcome.stdout).expect("the events are text"));
+    let result = event_of(&run_events, "tool.result").expect("the call ran");
+    let output = result
+        .get("output")
+        .and_then(serde_json::Value::as_str)
+        .expect("an output");
+    assert!(
+        output.contains(&canonical.display().to_string()),
+        "the tool worked in the --cwd directory: {output:?}"
+    );
+    assert_eq!(
+        result.get("allowed_by").and_then(serde_json::Value::as_str),
+        Some("rule"),
+        "the policy file of the --cwd directory allowed it: {result}"
+    );
+}
