@@ -420,7 +420,10 @@ impl LinePicker {
         if left > 0 {
             let next_offset = offset.saturating_add(u64::try_from(self.shown).unwrap_or(u64::MAX));
             answer.output.push_str(&format!(
-                "[truncated: {left} more lines in the file; call again with offset {next_offset}]\n"
+                "[truncated: {left} more {} in the file; call again with offset {next_offset}]\n",
+                // One line left is said as one line, like the notice of
+                // an offset past the end.
+                if left == 1 { "line" } else { "lines" },
             ));
             truncated = true;
         }
@@ -520,7 +523,7 @@ mod tests {
         .expect("the file is read");
         assert_eq!(
             answer.output,
-            "2: beta\n[truncated: 1 more lines in the file; call again with offset 3]\n"
+            "2: beta\n[truncated: 1 more line in the file; call again with offset 3]\n"
         );
         assert!(answer.truncated);
     }
@@ -906,7 +909,7 @@ mod tests {
         assert!(
             answer
                 .output
-                .contains("[truncated: 1 more lines in the file; call again with offset 3]"),
+                .contains("[truncated: 1 more line in the file; call again with offset 3]"),
             "the unread last line is counted: {}",
             answer.output
         );
