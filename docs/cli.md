@@ -80,7 +80,8 @@ reads reversed from where it stands in most terminals: a text can say
 one thing and show another. The arguments of a tool call are JSON
 already, and the whole line is escaped. To anything else, a file or a
 pipe, the bytes go out as they came, so `omatik run > answer.txt` is
-the exact answer.
+the exact answer — and `cat answer.txt` shows a terminal what the file
+holds, escapes and all.
 
 ## JSON mode
 
