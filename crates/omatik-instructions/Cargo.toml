@@ -4,3 +4,12 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+
+[dependencies]
+# The `Instructions` slot this crate fills, and the boxed future it
+# returns.
+omatik-core = { path = "../omatik-core" }
+# The files are read on a blocking thread, so the thread the core's
+# loop runs on is not held up by a slow disk (SPEC-instructions.md,
+# task in-4).
+tokio = { version = "1.54.1", default-features = false, features = ["rt"] }
