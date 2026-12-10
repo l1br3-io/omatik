@@ -90,7 +90,8 @@ pub(crate) async fn run_one(
     // exit: whatever of the hook is still running when the limit lands
     // is killed with everything it started. One thing is beyond the
     // kill, and the page says so: a child that leaves the process
-    // group on purpose (it calls setsid) is not reached by it.
+    // group on purpose - it calls setsid, or setpgid to join another
+    // group - is not reached by it.
     let limit = std::time::Duration::from_secs(hook.timeout_s);
     let body = async {
         // One join for everything: the JSON goes out on standard input

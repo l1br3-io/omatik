@@ -44,9 +44,15 @@ after it at that moment runs.
 ```
 
 - It gets the same filtered environment a `shell` call gets: the
-  variables of the run, minus the key variable omatik read the provider
-  key from and every variable named in `[secrets] env`. A hook never
-  sees a secret.
+  variables of the run, minus the two names a key may come under
+  (`OMATIK_API_KEY` and `OPENAI_API_KEY`, whichever the order picked)
+  and every variable named in `[secrets] env`. No key reaches a hook
+  through its environment.
+- The arguments of the call it is asked about reach it as the model
+  wrote them, not masked: a secret the model put into an argument is
+  there. The core page says so in the order of a run, where `Ask`,
+  `Hooks` and `Policy` are handed the arguments; whatever leaves the
+  machine through them is masked there.
 - Its standard output goes nowhere. Its standard error is kept — the
   first and last ten thousand characters of it, with a note of what was
   left out in the middle — and nothing is shown while the hook runs.
@@ -64,7 +70,9 @@ whether it blocked, its error if any, and how long it took.
 | Any other code, a script that could not start, or one that hit the time limit | An error. It is reported in `hook.ran`, and the action goes on |
 
 A block then shows as `tool.denied` with `by: "hook"`, and the model
-gets the hook's own text as the tool's result.
+gets the hook's own text as the tool's result — unless the run's cancel
+flag is set, in which case the block is in `hook.ran` and goes no
+further: the run ends stopped, and the call is neither denied nor run.
 
 **A hook that fails lets the action through.** That is a decision, not
 a given: in a pipeline, a broken guard would let everything by. It
@@ -78,13 +86,21 @@ error, never a block, and is killed with everything it started: the
 hook leads a process group of its own, and the whole group is killed —
 including when the hook's own shell has ended but something it started
 still holds its output open. The `hook.ran` event then says what was
-killed. One thing is beyond the kill: a child that leaves the process
-group on purpose (it calls `setsid`) is not reached by it. Each hook
-has its own limit, so nothing bounds the sum over many hooks.
+killed. One case goes the other way: if the hook's own shell has
+already ended with 2 when the limit lands, and only something it
+started kept the hook open, the hook's own exit code decides, and it is
+a block. One thing is beyond the kill: a child that leaves the process
+group on purpose — it calls `setsid`, or `setpgid` to join another
+group — is not reached by it. Each hook has its own limit, so nothing
+bounds the sum over many hooks.
 
 A run that is cancelled ends a hook that is running, the same way: an
 error, never a block, and the group is killed with everything the hook
-started.
+started — unless the hook's own shell had already ended with 2, in
+which case its own exit code decides, and it is a block. This holds for
+the first Ctrl-C. A second Ctrl-C ends omatik at once, and a hook still
+running is not ended: nothing stops the processes it started, and its
+time limit ends with omatik.
 
 ## Never allowed
 
