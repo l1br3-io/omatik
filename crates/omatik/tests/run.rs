@@ -592,13 +592,13 @@ fn continue_twice_holds_the_whole_line() {
     );
 }
 
-/// A run further back on the line that the store no longer has ends
-/// A run further back on the line that the store no longer has ends
-/// the walk there, and the walk reads what is after that run: a line
-/// of three runs, each resumed from the one before, with the oldest
-/// removed. `--resume` of the third holds the second run's prompt and
-/// the third's, and nothing of the first - which no walk holds either,
-/// so this is red without the walk.
+/// A line of four runs, each resumed from the one before, with the
+/// oldest removed. `--resume` of the third ends with exit 0, and its
+/// request holds the prompts of the second, the third and the fourth,
+/// and nothing of the first: the walk stops where the store has no
+/// run, and reads what is after that. Without the walk the request
+/// would hold the third's and the fourth's alone, so the test is red
+/// without it.
 #[test]
 fn a_run_of_the_line_that_is_gone_ends_the_walk_there() {
     let world = sandbox();
