@@ -63,9 +63,10 @@ impl Settings {
     /// # Errors
     /// `ProviderError::Config` when no model is set anywhere, with how to
     /// set one, when the base url that won is not `http` or `https`, when
-    /// the base url carries a password or percent escapes that cannot be
-    /// read, or when a key is set and the base url is plain `http` to a
-    /// host that is not this machine.
+    /// the base url carries a password in its user information, or
+    /// percent escapes there that cannot be read, or when a key is set
+    /// and the base url is plain `http` to a host that is not this
+    /// machine.
     pub fn resolve(
         base_url: &SettingSources,
         model: &SettingSources,
@@ -93,9 +94,10 @@ impl Settings {
         // the scheme.
         if refused_user_information(&base_url) {
             return Err(ProviderError::Config(
-                "the base url carries a password in it, or percent escapes that \
-                 cannot be read, which is refused: the key belongs in \
-                 OMATIK_API_KEY or OPENAI_API_KEY, not in the base url"
+                "the base url carries a password in it, or user information \
+                 whose percent escapes cannot be read, which is refused: \
+                 the key belongs in OMATIK_API_KEY or OPENAI_API_KEY, \
+                 not in the base url"
                     .to_owned(),
             ));
         }
@@ -121,7 +123,8 @@ impl Settings {
                 };
                 return Err(ProviderError::Config(format!(
                     "a key does not go over plain http to another machine: {where_to}; \
-                     use https, or a server on this machine (localhost, 127.x.x.x, ::1)"
+                     use https, or a server on this machine (localhost, an address in \
+                     127.x.x.x with each number written without a leading zero, ::1)"
                 )));
             }
         }
@@ -236,17 +239,27 @@ fn is_this_machine(host: &str) -> bool {
 }
 
 /// Whether a host is an IPv4 address in `127.x.x.x`: the first octet
-/// written `127` and the three after it one to three ASCII digits, from
-/// zero to 255, so a name that merely begins with `127.` is not waved
-/// through. No sign is taken: a reader of addresses refuses `+1`, so a
-/// host that carries one is a name.
+/// written `127` and the three after it decimal numbers from zero to
+/// 255 written without a leading zero — `0` on its own, or a digit from
+/// 1 to 9 and at most two digits after it — so a name that merely
+/// begins with `127.` is not waved through, and every spelling taken
+/// here is read as `127.x.x.x` by every reader of addresses, whatever
+/// it does with octal and hex. A leading zero is not taken: one reader
+/// of addresses reads `127.0.0.08` as no address at all, and a host
+/// that is no address is looked up as a name. No sign is taken: a
+/// reader of addresses refuses `+1`, so a host that carries one is a
+/// name.
 fn is_loopback_ipv4(host: &str) -> bool {
     let octets: Vec<&str> = host.split('.').collect();
     octets.len() == 4
         && octets[0] == "127"
         && octets.iter().skip(1).all(|octet| {
+            if *octet == "0" {
+                return true;
+            }
             (1..=3).contains(&octet.len())
                 && octet.bytes().all(|byte| byte.is_ascii_digit())
+                && !octet.starts_with('0')
                 && octet.parse::<u8>().is_ok()
         })
 }
@@ -558,7 +571,10 @@ mod tests {
                 "says a server on this machine is allowed: {message}"
             );
             assert!(
-                message.contains("(localhost, 127.x.x.x, ::1)"),
+                message.contains(
+                    "(localhost, an address in 127.x.x.x with each number written \
+                     without a leading zero, ::1)"
+                ),
                 "names the hosts of this machine: {message}"
             );
             assert!(
@@ -596,9 +612,12 @@ mod tests {
 
     /// What counts as this machine is held to the letter: a host that
     /// merely begins with `127`, or carries a form no IPv4 parser would
-    /// read as `127.0.0.1`, is another machine, and an address in
-    /// `127.x.x.x` — with its port, and in other octets — is this
-    /// machine. `resolve` only: no request is made here.
+    /// read as an address in `127.x.x.x` — an octet with a leading zero
+    /// among them, which one reader takes as an address and another as
+    /// a name — is another machine, and an address in `127.x.x.x` with
+    /// each octet written without a leading zero, with its port and in
+    /// other octets, is this machine. `resolve` only: no request is
+    /// made here.
     #[test]
     fn a_host_that_merely_looks_like_the_loopback_is_another_machine() {
         let resolve_with = |base_url: &str| {
@@ -625,6 +644,10 @@ mod tests {
             "http://127.0.0.1.5/v1",
             "http://127.0.0.+1/v1",
             "http://127.+0.+0.+1/v1",
+            "http://127.0.0.01/v1",
+            "http://127.0.0.08/v1",
+            "http://127.0.0.09/v1",
+            "http://127.00.0.1/v1",
         ] {
             let error = resolve_with(base_url)
                 .expect_err("a host that is not the loopback address is another machine");
@@ -634,13 +657,16 @@ mod tests {
             );
         }
 
-        // A leading zero stays an address: `127.0.0.01` is read as
-        // `127.0.0.1` by an address reader, and with the first octet
-        // written `127` every later octet stays inside `127.x.x.x`.
+        // A leading zero is refused: the system's own reader takes
+        // `127.0.0.01` as the address `127.0.0.1` but `127.0.0.08` as no
+        // address at all, and a host that is no address is looked up as
+        // a name, so where it goes is not known here. Written without a
+        // leading zero, every reader of addresses reads `127.x.x.x`.
         for base_url in [
             "http://127.0.0.1:11434/v1",
             "http://127.1.2.3/v1",
-            "http://127.0.0.01/v1",
+            "http://127.0.0.0/v1",
+            "http://127.255.255.255/v1",
         ] {
             resolve_with(base_url).unwrap_or_else(|error| {
                 panic!("an address in 127.x.x.x is this machine: {base_url}: {error}")
@@ -656,7 +682,7 @@ mod tests {
     fn a_base_url_with_a_password_is_refused_and_names_nothing_of_it() {
         let error = Settings::resolve(
             &SettingSources {
-                flag: Some("http://user:super-secret@plain.example/v1".to_owned()),
+                flag: Some("http://someone:super-secret@plain.example/v1".to_owned()),
                 file: None,
             },
             &SettingSources {
@@ -674,7 +700,7 @@ mod tests {
             message.contains("OMATIK_API_KEY") && message.contains("OPENAI_API_KEY"),
             "says where the key belongs: {message}"
         );
-        for part in ["user", "super-secret", "plain.example", "/v1", "http://"] {
+        for part in ["someone", "super-secret", "plain.example", "/v1", "http://"] {
             assert!(
                 !message.contains(part),
                 "no part of the url in it: {message}"
@@ -689,7 +715,7 @@ mod tests {
     fn a_base_url_with_a_password_and_a_scheme_that_is_not_http_prints_nothing_of_it() {
         let error = Settings::resolve(
             &SettingSources {
-                flag: Some("ftp://user:super-secret@plain.example/v1".to_owned()),
+                flag: Some("ftp://someone:super-secret@plain.example/v1".to_owned()),
                 file: None,
             },
             &SettingSources {
@@ -702,7 +728,7 @@ mod tests {
         let ProviderError::Config(message) = error else {
             panic!("a password in the base url read as {error:?}");
         };
-        for part in ["user", "super-secret", "plain.example", "/v1", "ftp"] {
+        for part in ["someone", "super-secret", "plain.example", "/v1", "ftp"] {
             assert!(
                 !message.contains(part),
                 "no part of the url in it: {message}"
@@ -839,8 +865,8 @@ mod tests {
             )
         };
         for base_url in [
-            "http://user%3Asecret@plain.example/v1",
-            "http://user%3asecret@plain.example/v1",
+            "http://someone%3Asecret@plain.example/v1",
+            "http://someone%3asecret@plain.example/v1",
         ] {
             for key in [Some("a-made-up-key-word"), None] {
                 let error = resolve_with(base_url, key)
@@ -848,7 +874,7 @@ mod tests {
                 let ProviderError::Config(message) = error else {
                     panic!("a password in escapes read as {error:?}");
                 };
-                for part in ["user", "secret", "plain.example", "%3A", "%3a"] {
+                for part in ["someone", "secret", "plain.example", "%3A", "%3a"] {
                     assert!(
                         !message.contains(part),
                         "no part of the url in it: {message}"

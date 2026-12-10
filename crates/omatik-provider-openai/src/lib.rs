@@ -8,11 +8,12 @@
 //! printed; put it there and never in the base url, on which a connect
 //! error builds the address it prints. Two refusals stand before any
 //! request: a base url whose authority carries a password in it —
-//! plainly written, or behind an escaped colon — or whose percent
-//! escapes cannot be read, and a key over plain `http` to another
-//! machine — `localhost`, `127.x.x.x`, and `::1` are this machine. The
-//! proxy variables of the shell have no effect: the client is built with
-//! no proxy.
+//! plainly written, or behind an escaped colon — or whose user
+//! information holds percent escapes that cannot be read, and a key
+//! over plain `http` to another machine — `localhost`, an address in
+//! `127.x.x.x` with each number written without a leading zero, and
+//! `::1` are this machine. The proxy variables of the shell have no
+//! effect: the client is built with no proxy.
 //!
 //! One turn is one streaming chat completion. It makes at most three
 //! attempts, that is two retries, only for the status 429, a 5xx, or a
