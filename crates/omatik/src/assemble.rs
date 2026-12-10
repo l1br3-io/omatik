@@ -171,12 +171,13 @@ pub fn assemble(
 
     // The hooks adapter, with the same filtered environment the `shell`
     // tool gets, the run's id for its JSON, and the run's working
-    // directory.
+    // directory, as a path: a hook starts in the directory whatever its
+    // name's bytes are, and only the JSON's `cwd` is the lossy text.
     let hooks = omatik_hooks::Hooks::new(
         hook_list,
         filtered_environment,
         run.as_str(),
-        settings.working_directory.to_string_lossy(),
+        settings.working_directory.clone(),
     );
 
     // The secrets: each key variable that is set, whichever the order

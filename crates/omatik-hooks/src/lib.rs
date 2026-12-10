@@ -38,7 +38,7 @@ pub mod prelude {
 
 pub use crate::config::{Hook, HookList, HooksError};
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use omatik_core::adapter::{BoxFut, CallRequest, HookOutcome, Moment};
 
@@ -54,20 +54,23 @@ pub struct Hooks {
     environment: Vec<(String, String)>,
     /// The run's id, as its 32 hex characters.
     run: String,
-    /// The run's working directory.
-    cwd: String,
+    /// The run's working directory, as a path: the hook starts here as
+    /// the directory is named, whatever its bytes are.
+    cwd: PathBuf,
 }
 
 impl Hooks {
     /// Builds the hooks from the tables the file parsed, the filtered
     /// environment a hook is given, the run's id, and the run's
     /// working directory: the four things a hook is handed when it is
-    /// asked.
+    /// asked. The directory is taken as a path, so a hook starts in it
+    /// whatever its name's bytes are; only the `cwd` in the JSON is
+    /// the lossy text of it.
     pub fn new(
         hooks: HookList,
         environment: Vec<(String, String)>,
         run: impl Into<String>,
-        cwd: impl Into<String>,
+        cwd: impl Into<PathBuf>,
     ) -> Self {
         Self {
             hooks,
@@ -80,8 +83,10 @@ impl Hooks {
 
 /// The one JSON object a hook of this moment is given on its standard
 /// input: the moment, the run's id, the directory, and at the two tool
-/// moments the tool and its arguments, as the call names them.
-fn given_json(moment: Moment, run: &str, cwd: &str, call: Option<&CallRequest>) -> String {
+/// moments the tool and its arguments, as the call names them. The
+/// directory is the lossy text of the path: a byte of the name that is
+/// not UTF-8 comes out as one replacement character.
+fn given_json(moment: Moment, run: &str, cwd: &Path, call: Option<&CallRequest>) -> String {
     use serde_json::Value;
     let mut object = serde_json::Map::new();
     object.insert(
@@ -89,7 +94,10 @@ fn given_json(moment: Moment, run: &str, cwd: &str, call: Option<&CallRequest>) 
         Value::from(config::moment_word(moment)),
     );
     object.insert(String::from("run"), Value::from(run));
-    object.insert(String::from("cwd"), Value::from(cwd));
+    object.insert(
+        String::from("cwd"),
+        Value::from(cwd.to_string_lossy().as_ref()),
+    );
     if let Some(call) = call {
         object.insert(String::from("tool"), Value::from(call.tool.as_str()));
         object.insert(
@@ -124,7 +132,7 @@ impl omatik_core::adapter::Hooks for Hooks {
             return Box::pin(std::future::ready(Vec::new()));
         }
         let input = given_json(moment, &self.run, &self.cwd, call);
-        let cwd = PathBuf::from(&self.cwd);
+        let cwd = self.cwd.clone();
         let environment = self.environment.clone();
         Box::pin(async move {
             let ran = run::run_moment(
@@ -401,6 +409,39 @@ mod tests {
             first.error.as_deref(),
             Some("no way"),
             "the hook's own text is the error: {first:?}"
+        );
+    }
+
+    /// The `cwd` in the JSON a hook is given is the lossy text of the
+    /// run's working directory: a byte of the name that is not UTF-8
+    /// comes out as one replacement character, and the command still
+    /// starts in the directory itself, which the adapter carries as a
+    /// path. No test can run a hook in such a directory on this
+    /// machine, so this test pins what the change keeps; there is no
+    /// red line for it.
+    #[test]
+    fn the_cwd_in_the_json_is_the_lossy_text_of_the_directory() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let dir = TestDir::new();
+        let not_utf8 = std::path::PathBuf::from(std::ffi::OsString::from_vec(
+            dir.path()
+                .as_os_str()
+                .as_encoded_bytes()
+                .iter()
+                .copied()
+                .chain([0xFF])
+                .collect::<Vec<u8>>(),
+        ));
+        let json = super::given_json(Moment::RunStarted, RUN, &not_utf8, None);
+        let given: Value = serde_json::from_str(&json).expect("the JSON is one object");
+        let cwd = given
+            .get("cwd")
+            .and_then(Value::as_str)
+            .expect("the directory is in the JSON");
+        assert!(
+            cwd.contains('\u{FFFD}'),
+            "the byte that is not UTF-8 is one replacement character: {cwd:?}"
         );
     }
 }
