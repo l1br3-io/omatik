@@ -55,9 +55,9 @@ impl Settings {
     ///
     /// # Errors
     /// `ProviderError::Config` when no model is set anywhere, with how to
-    /// set one, when the base url that won is not `http` or `https`, or
-    /// when a key is set and the base url is plain `http` to a host that
-    /// is not this machine.
+    /// set one, when the base url that won is not `http` or `https`, when
+    /// the base url carries a password, or when a key is set and the base
+    /// url is plain `http` to a host that is not this machine.
     pub fn resolve(
         base_url: &SettingSources,
         model: &SettingSources,
@@ -77,6 +77,16 @@ impl Settings {
         ])
         .unwrap_or(DEFAULT_BASE_URL)
         .to_owned();
+        // A password in the base url is refused: the key belongs in the
+        // environment. Judged first, so no error of this module can print
+        // any part of such a url, whatever the scheme.
+        if carries_a_password(&base_url) {
+            return Err(ProviderError::Config(
+                "the base url carries a password in it, which is refused: the key \
+                 belongs in OMATIK_API_KEY or OPENAI_API_KEY, not in the base url"
+                    .to_owned(),
+            ));
+        }
         if !(base_url.starts_with("http://") || base_url.starts_with("https://")) {
             return Err(ProviderError::Config(format!(
                 "the base url `{base_url}` is not http or https: set --base-url, \
@@ -140,6 +150,16 @@ fn first_non_empty<'a>(levels: &[Option<&'a str>]) -> Option<&'a str> {
 /// A value that is there and not empty, or none.
 fn non_empty(value: Option<String>) -> Option<String> {
     value.filter(|value| !value.is_empty())
+}
+
+/// Whether the base url carries a password in its authority, in the form
+/// `user:password@host`: a colon in the part before the first `@`. The
+/// rest of the url is left alone: a user name alone is no password, a
+/// port after the host is not the user, and a query is not the authority.
+fn carries_a_password(url: &str) -> bool {
+    authority_of(url)
+        .split_once('@')
+        .is_some_and(|(userinfo, _)| userinfo.contains(':'))
 }
 
 /// The host of a base url: between `://` and the first `/`, `?` or `#`,
@@ -484,6 +504,96 @@ mod tests {
             |_| None,
         )
         .unwrap_or_else(|error| panic!("no key, nothing is refused: {error}"));
+    }
+
+    /// A base url whose authority carries a password is refused: the key
+    /// belongs in the environment, and no part of such a url comes out in
+    /// the error — not the password, not the user name, not the host.
+    /// Nothing is sent: the settings never resolve.
+    #[test]
+    fn a_base_url_with_a_password_is_refused_and_names_nothing_of_it() {
+        let error = Settings::resolve(
+            &SettingSources {
+                flag: Some("http://user:super-secret@plain.example/v1".to_owned()),
+                file: None,
+            },
+            &SettingSources {
+                flag: Some("test-model".to_owned()),
+                file: None,
+            },
+            |_| None,
+        )
+        .expect_err("a password in the base url is refused");
+        let ProviderError::Config(message) = error else {
+            panic!("a password in the base url read as {error:?}");
+        };
+        assert!(message.contains("password"), "says so: {message}");
+        assert!(
+            message.contains("OMATIK_API_KEY") && message.contains("OPENAI_API_KEY"),
+            "says where the key belongs: {message}"
+        );
+        for part in ["user", "super-secret", "plain.example", "/v1", "http://"] {
+            assert!(
+                !message.contains(part),
+                "no part of the url in it: {message}"
+            );
+        }
+    }
+
+    /// A password comes out through no error, whatever the scheme: a
+    /// scheme that is not http or https is refused too, and prints no
+    /// part of the url.
+    #[test]
+    fn a_base_url_with_a_password_and_a_scheme_that_is_not_http_prints_nothing_of_it() {
+        let error = Settings::resolve(
+            &SettingSources {
+                flag: Some("ftp://user:super-secret@plain.example/v1".to_owned()),
+                file: None,
+            },
+            &SettingSources {
+                flag: Some("test-model".to_owned()),
+                file: None,
+            },
+            |_| None,
+        )
+        .expect_err("a password in the base url is refused");
+        let ProviderError::Config(message) = error else {
+            panic!("a password in the base url read as {error:?}");
+        };
+        for part in ["user", "super-secret", "plain.example", "/v1", "ftp"] {
+            assert!(
+                !message.contains(part),
+                "no part of the url in it: {message}"
+            );
+        }
+    }
+
+    /// The rest of the url is left alone: a user name with no password is
+    /// not refused, a query on the url is not refused, and a query that
+    /// carries a colon and an `@` is not read as a password.
+    #[test]
+    fn a_user_name_without_a_password_and_a_query_are_not_refused() {
+        let resolve_with = |base_url: &str| {
+            Settings::resolve(
+                &SettingSources {
+                    flag: Some(base_url.to_owned()),
+                    file: None,
+                },
+                &SettingSources {
+                    flag: Some("test-model".to_owned()),
+                    file: None,
+                },
+                |_| None,
+            )
+        };
+        resolve_with("http://user@plain.example/v1").unwrap_or_else(|error| {
+            panic!("a user name alone is not refused: {error}")
+        });
+        resolve_with("http://plain.example/v1?api-version=2024")
+            .unwrap_or_else(|error| panic!("a query is not refused: {error}"));
+        resolve_with("http://plain.example/v1?redirect=user:pass@other").unwrap_or_else(|error| {
+            panic!("a query with a colon and an @ is not refused: {error}")
+        });
     }
 
     #[test]
