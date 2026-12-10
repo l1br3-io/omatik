@@ -130,9 +130,10 @@ fn judged_path_texts(request: &CallRequest, working_directory: &str) -> Vec<Opti
 /// where it leads.
 ///
 /// The base is nothing for an absolute path, and the real path of the
-/// working directory for a relative one, so that a working directory
-/// reached through a link changes nothing; only a link the call's own
-/// path goes through can. The longest start of the joined text that
+/// working directory for a relative one: a working directory reached
+/// through a link is judged by where the link leads, so the rules for
+/// it are written under the real path, or under both spellings. The
+/// longest start of the joined text that
 /// the disk can read is found — `canonicalize` of the whole text,
 /// then of the text without its last part, and so on, one lookup per
 /// part, with no cap that gives up — and the real path is that start's
@@ -1128,6 +1129,95 @@ mod tests {
             Decision::Allow {
                 allowed_by: AllowedBy::Rule
             }
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_working_directory_reached_through_a_link_is_judged_by_both_spellings() {
+        // The working directory is a link: a call in it is judged on
+        // both spellings, so an allow written under the link's name
+        // alone asks, an allow under the real path alone asks, both
+        // allow, and a deny under either spelling denies.
+        let dir = TestDir::new();
+        let real = dir.file("real-wd");
+        std::fs::create_dir(&real).expect("the real working directory is made");
+        let link = dir.file("wd-link");
+        std::os::unix::fs::symlink(&real, &link).expect("the link is made");
+        let wd = link.to_str().expect("a text path");
+        let parse = |text: &str| {
+            Policy::parse(text)
+                .expect("a good file")
+                .with_working_directory(wd)
+        };
+        let call_victim = call("write_file", &[("path", "new/victim")]);
+        assert_eq!(
+            parse(
+                "[[rules]]\ntool = \"write_file\"\npath = \"**/wd-link/**\"\ndecision = \"allow\""
+            )
+            .decide(&call_victim, false),
+            Decision::Ask {
+                rule: Rule::Default
+            },
+            "an allow under the link's name alone asks"
+        );
+        assert_eq!(
+            parse(
+                "[[rules]]\ntool = \"write_file\"\npath = \"**/real-wd/**\"\ndecision = \"allow\""
+            )
+            .decide(&call_victim, false),
+            Decision::Ask {
+                rule: Rule::Default
+            },
+            "an allow under the real path alone asks"
+        );
+        assert_eq!(
+            parse(
+                "[[rules]]\ntool = \"write_file\"\npath = \"**/wd-link/**\"\ndecision = \"allow\"\n\n[[rules]]\ntool = \"write_file\"\npath = \"**/real-wd/**\"\ndecision = \"allow\""
+            )
+            .decide(&call_victim, false),
+            Decision::Allow {
+                allowed_by: AllowedBy::Rule
+            },
+            "both spellings allowed allow"
+        );
+        for denied in ["**/wd-link/**", "**/real-wd/**"] {
+            let text = format!(
+                "[[rules]]\ntool = \"write_file\"\npath = \"**/wd-link/**\"\ndecision = \"allow\"\n\n[[rules]]\ntool = \"write_file\"\npath = \"**/real-wd/**\"\ndecision = \"allow\"\n\n[[rules]]\ntool = \"write_file\"\npath = \"{denied}\"\ndecision = \"deny\""
+            );
+            assert_eq!(
+                parse(&text).decide(&call_victim, false),
+                Decision::Deny {
+                    reason: String::from("denied by rule 3")
+                },
+                "a deny under {denied} denies"
+            );
+        }
+    }
+
+    #[test]
+    fn a_deny_on_a_name_not_there_yet_holds_for_one_spelling_only() {
+        // The deny is written with `é` as one character and the call
+        // spells it `e` plus the mark, with the folder not there yet:
+        // the folder would be made in the call's spelling, so the deny
+        // holds for the one spelling it is written in. This pins a
+        // written limit, not a wish: closing it needs a Unicode
+        // normalization, a new dependency that is the owner's call and
+        // is not made here.
+        let policy = Policy::parse(
+            "[[rules]]\ntool = \"write_file\"\npath = \"**/wd/**\"\ndecision = \"allow\"\n\n[[rules]]\ntool = \"write_file\"\npath = \"**/caf\u{e9}/**\"\ndecision = \"deny\"",
+        )
+        .expect("a good file")
+        .with_working_directory("/wd");
+        assert_eq!(
+            policy.decide(
+                &call("write_file", &[("path", "cafe\u{301}/victim")]),
+                false
+            ),
+            Decision::Allow {
+                allowed_by: AllowedBy::Rule
+            },
+            "the deny written in one spelling does not match the call's other spelling"
         );
     }
 

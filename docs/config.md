@@ -76,18 +76,21 @@ with `.` and `..` resolved on paper. The second text is the real path
 behind links, read by following the path as the call gives it: the disk
 follows a link before any `..` is walked, so a link followed by `..` is
 judged by where it leads, not by where the text stands. In plain words:
-a link to a denied place is denied, and an allow written for a link
-does not cover what is behind it. A working directory reached through a
-link changes nothing; only a link the call's own path goes through can.
-When the file is not there yet — a call about to write it — the deepest
-folder of the path that is there is judged the same way, with the rest
-of the path joined on: a folder made behind a link is judged where the
-link leads, not where the text stands. A link whose target is not there
-yet is judged by where it points, so a write that would create the file
-there is denied there. On macOS `/tmp` and `/var` are
-links themselves (`/tmp` points at `/private/tmp`, `/var` at
-`/private/var`), and the real path is judged too, so an allow written
-under `/tmp` does not allow: a rule goes under the real path.
+a call is allowed only when both texts are allowed, and it is denied
+when either text meets a `deny`. So an allow that goes through a link
+is written for both spellings, the link's own name and the place behind
+it. The same holds for a working directory that is reached through a
+link: give it as its real path, or allow both spellings. On macOS
+`/tmp` and `/var` are links themselves (`/tmp` points at
+`/private/tmp`, `/var` at `/private/var`), so a project given as under
+`/tmp` has `/private/tmp` as its real path. When the file is not there
+yet — a call about to write it — the deepest folder of the path that is
+there is judged the same way, with the rest of the path joined on: a
+folder made behind a link is judged where the link leads, not where the
+text stands. A link whose target is not there yet is judged by where it
+points, so a write that would create the file there is denied there.
+The judgment and the open are two steps: omatik judges a path, and the
+tool opens the file after, so a link changed in between is not seen.
 
 Names with accented letters have more than one spelling: `é` can be
 written as one character, or as `e` with the mark after it. On macOS
@@ -95,9 +98,13 @@ written as one character, or as `e` with the mark after it. On macOS
 other, and `canonicalize` gives back the spelling stored on the disk —
 so the real path is judged the way the name is stored. The rule,
 though, compares after `to_lowercase` only, and lowercasing keeps the
-two spellings apart, so a `deny` on such a name must be written the way
-the name is stored; the disk still finds the file under the other
-spelling. A ligature (`ﬁ`, the single character for `fi`) and a sharp s
+two spellings apart, so a `deny` on such a name holds for the one
+spelling it is written in. A folder that is there is judged by the
+spelling stored on the disk, and a folder that is not there yet takes
+the spelling of the call. Such a `deny` is not to be relied on: deny a
+folder above the name, or write the rule in every spelling of it. The
+disk still finds the file under the other spelling. A ligature (`ﬁ`,
+the single character for `fi`) and a sharp s
 (`ß`) are not equated with their other spellings by the comparison
 either: lowercasing leaves them as they are, so `ﬁle/**` and `file/**`,
 `straße/**` and `strasse/**` never match the same call's text.
