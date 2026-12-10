@@ -593,4 +593,62 @@ mod tests {
             outcome.duration_ms
         );
     }
+
+    /// Makes a first-in-first-out file at the path.
+    fn make_fifo(path: &Path) {
+        let named = std::ffi::CString::new(path.to_string_lossy().as_bytes())
+            .expect("the test path has no NUL byte");
+        // SAFETY: makes the fifo node at the test's own path; nothing
+        // is read or written through the call.
+        let made = unsafe { libc::mkfifo(named.as_ptr(), 0o600) };
+        assert_eq!(made, 0, "the fifo is made");
+    }
+
+    /// Opens a path the way the file tools open it: reading, without
+    /// waiting.
+    fn open_as_the_tools_open(full: &Path) -> Result<std::fs::File, ToolError> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).custom_flags(libc::O_NONBLOCK);
+        open_regular(full, &options, "read_file", "shown.txt")
+    }
+
+    /// The judgment on what was opened stands guard when a path is
+    /// swapped for a fifo between the check and the open: a fifo with
+    /// no other end, opened the way the tools open it (`O_NONBLOCK`, so
+    /// the open answers at once), is refused with the guard's own
+    /// words.
+    #[test]
+    fn what_was_opened_is_judged_a_fifo_is_refused() {
+        let dir = TestDir::new();
+        make_fifo(&dir.file("swapped.fifo"));
+        let error = open_as_the_tools_open(&dir.file("swapped.fifo"))
+            .expect_err("a fifo is refused once it is opened");
+        let shown = error.to_string();
+        assert!(shown.contains("not a regular file"), "{shown}");
+    }
+
+    /// A directory opened the way the tools open it is refused by the
+    /// same judgment, with its own words.
+    #[test]
+    fn what_was_opened_is_judged_a_directory_is_refused() {
+        let dir = TestDir::new();
+        let error = open_as_the_tools_open(dir.path())
+            .expect_err("a directory is refused once it is opened");
+        let shown = error.to_string();
+        assert!(shown.contains("it is a directory, not a file"), "{shown}");
+    }
+
+    /// A regular file opened the way the tools open it is given back.
+    #[test]
+    fn what_was_opened_is_judged_a_regular_file_is_opened() {
+        let dir = TestDir::new();
+        dir.write("plain.txt", "plain\n");
+        let file = open_as_the_tools_open(&dir.file("plain.txt"))
+            .expect("a regular file is opened");
+        assert!(
+            file.metadata().expect("the file is known").is_file(),
+            "what came back is the file that was opened"
+        );
+    }
 }
