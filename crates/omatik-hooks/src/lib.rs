@@ -108,7 +108,11 @@ impl omatik_core::adapter::Hooks for Hooks {
         cancel: omatik_core::adapter::Cancel,
     ) -> BoxFut<'static, Vec<HookOutcome>> {
         // The hooks of the moment, in the order of the file; a hook of
-        // another moment is not run.
+        // another moment is not run. With no hook of the moment there
+        // is nothing to run, and none of the work below happens: no
+        // JSON, no directory, no environment. What is handed on is
+        // cloned, not shared in an Arc: it is built once per ask that
+        // has a hook, and the lists are small.
         let hooks: Vec<Hook> = self
             .hooks
             .hooks()
@@ -116,6 +120,9 @@ impl omatik_core::adapter::Hooks for Hooks {
             .filter(|hook| hook.event == moment)
             .cloned()
             .collect();
+        if hooks.is_empty() {
+            return Box::pin(std::future::ready(Vec::new()));
+        }
         let input = given_json(moment, &self.run, &self.cwd, call);
         let cwd = PathBuf::from(&self.cwd);
         let environment = self.environment.clone();
