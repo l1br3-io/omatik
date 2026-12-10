@@ -23,9 +23,9 @@ use crate::find;
 /// the front matter at the top of the file, between two `---` lines;
 /// with no front matter, or with none of the two lines in it, the
 /// skill is listed with the name of its directory and no description,
-/// and so is a file that cannot be read. A skill whose link leads
-/// outside the range is not listed, the same as a skill above the
-/// root.
+/// and so is a file that cannot be read, and a link at the last step
+/// of the path whose target is gone. A skill whose link leads outside
+/// the range is not listed, the same as a skill above the root.
 pub fn list(directories: &[PathBuf]) -> Vec<String> {
     let mut skills: Vec<String> = Vec::new();
     for directory in directories {
@@ -44,6 +44,18 @@ pub fn list(directories: &[PathBuf]) -> Vec<String> {
         paths.sort();
         for path in paths {
             let file = path.join("SKILL.md");
+            // A link at the last step of the path whose target is gone
+            // is a file that cannot be read, before the range check:
+            // its real path cannot be had, and the outside is not true
+            // of it.
+            if std::fs::symlink_metadata(&file)
+                .map(|entry| entry.file_type().is_symlink())
+                .unwrap_or(false)
+                && std::fs::canonicalize(&file).is_err()
+            {
+                skills.push(line_of_unreadable(&path, &file));
+                continue;
+            }
             if !file.is_file() {
                 continue;
             }
@@ -60,10 +72,6 @@ pub fn list(directories: &[PathBuf]) -> Vec<String> {
 /// its directory's name when the front matter gives none, and the path
 /// the model reads the file at.
 fn line_of(directory: &Path, file: &Path) -> String {
-    let listed_name = directory
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
     let (name, description) = match std::fs::File::open(file).and_then(|mut file| take(&mut file)) {
         Ok(bytes) => front_matter(&bytes)
             .map(|text| named(&text))
@@ -72,7 +80,29 @@ fn line_of(directory: &Path, file: &Path) -> String {
         // name of its directory, no description.
         Err(_) => (None, None),
     };
-    let name = name.unwrap_or(listed_name);
+    line_from(directory, name, description, file)
+}
+
+/// The same line for a file that cannot be read: the folder's name,
+/// no description.
+fn line_of_unreadable(directory: &Path, file: &Path) -> String {
+    line_from(directory, None, None, file)
+}
+
+/// One skill's line from a name and a description: the folder's name
+/// stands in when the name is none.
+fn line_from(
+    directory: &Path,
+    name: Option<String>,
+    description: Option<String>,
+    file: &Path,
+) -> String {
+    let name = name.unwrap_or_else(|| {
+        directory
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    });
     match description {
         Some(description) => format!("- {name}: {description} ({})", file.display()),
         None => format!("- {name} ({})", file.display()),
@@ -602,6 +632,47 @@ mod tests {
             found,
             Vec::<String>::new(),
             "the link out is not listed: {found:?}"
+        );
+    }
+
+    /// A `SKILL.md` that is a link whose target is gone is a file that
+    /// cannot be read: listed under its folder's name, no description.
+    #[test]
+    fn a_skill_file_whose_link_target_is_gone_is_still_listed() {
+        let dir = TestDir::new();
+        let root = dir.file("root");
+        let greet = root.join(".agents").join("skills").join("greet");
+        std::fs::create_dir_all(&greet).expect("the skill's directory is made");
+        let skill_file = greet.join("SKILL.md");
+        std::os::unix::fs::symlink(dir.file("nowhere"), &skill_file).expect("the link is made");
+
+        let found = list(&[root]);
+        assert_eq!(
+            found,
+            vec![format!("- greet ({})", skill_file.display())],
+            "the folder's name, no description: {found:?}"
+        );
+    }
+
+    /// A skill folder that is a link whose target is gone is still not
+    /// listed: the file behind it cannot be asked about.
+    #[test]
+    fn a_skill_folder_whose_link_target_is_gone_is_not_listed() {
+        let dir = TestDir::new();
+        let root = dir.file("root");
+        std::fs::create_dir_all(root.join(".agents").join("skills"))
+            .expect("the skills directory is made");
+        std::os::unix::fs::symlink(
+            dir.file("nowhere"),
+            root.join(".agents").join("skills").join("greet"),
+        )
+        .expect("the link is made");
+
+        let found = list(&[root]);
+        assert_eq!(
+            found,
+            Vec::<String>::new(),
+            "the broken folder is not listed: {found:?}"
         );
     }
 }

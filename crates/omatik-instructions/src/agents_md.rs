@@ -32,12 +32,26 @@ const OUTSIDE_NOTE: &str = "A link to a file outside the range; the file is skip
 /// text. A file over [`CAP`] is cut there, and a line under its header
 /// says so; a file that is not UTF-8 is skipped, and a line in the
 /// place of its text says so; a file that cannot be read is skipped
-/// the same way; a file whose link leads outside the range is not
+/// the same way, and so is a link at the last step of the path whose
+/// target is gone; a file whose link leads outside the range is not
 /// read, and a line in the place of its text says so.
 pub fn read(directories: &[PathBuf]) -> Vec<String> {
     let mut files: Vec<String> = Vec::new();
     for directory in directories {
         let path = directory.join("AGENTS.md");
+        // A link at the last step of the path whose target is gone is
+        // a file that cannot be read, before the range check: its real
+        // path cannot be had, and the outside is not true of it. A
+        // link whose target is a directory, and a directory with the
+        // file's name, are skipped as ever.
+        if std::fs::symlink_metadata(&path)
+            .map(|entry| entry.file_type().is_symlink())
+            .unwrap_or(false)
+            && std::fs::canonicalize(&path).is_err()
+        {
+            files.push(piece(&path, Some(UNREADABLE_NOTE), None));
+            continue;
+        }
         if !path.is_file() {
             continue;
         }
@@ -389,6 +403,47 @@ mod tests {
     #[test]
     fn the_cap_is_64_kib() {
         assert_eq!(CAP, 65_536);
+    }
+
+    /// An `AGENTS.md` that is a link whose target is gone is a file
+    /// that cannot be read: the header and the unreadable note, not
+    /// silence.
+    #[test]
+    fn an_agents_md_whose_link_target_is_gone_is_unreadable() {
+        let dir = TestDir::new();
+        let root = dir.file("root");
+        std::fs::create_dir_all(&root).expect("the root is made");
+        let agents = root.join("AGENTS.md");
+        std::os::unix::fs::symlink(dir.file("nowhere"), &agents).expect("the link is made");
+
+        let found = read(&[root]);
+        assert_eq!(
+            found,
+            vec![format!("# From: {}\n{UNREADABLE_NOTE}", agents.display())],
+            "the note in the place of the text: {found:?}"
+        );
+    }
+
+    /// The shapes that are skipped, as they ever were: a link whose
+    /// target is a directory, and a directory with the file's name.
+    #[test]
+    fn a_directory_in_the_file_s_name_is_skipped() {
+        let dir = TestDir::new();
+        let other = dir.file("other-dir");
+        std::fs::create_dir_all(&other).expect("the other directory is made");
+        let root = dir.file("root");
+        std::fs::create_dir_all(&root).expect("the root is made");
+        std::os::unix::fs::symlink(&other, root.join("AGENTS.md"))
+            .expect("the link to the directory is made");
+        std::fs::create_dir(dir.file("root-b")).expect("the second root is made");
+        std::fs::create_dir(dir.file("root-b").join("AGENTS.md"))
+            .expect("the directory with the file's name is made");
+
+        assert!(read(&[root]).is_empty(), "a link to a directory is skipped");
+        assert!(
+            read(&[dir.file("root-b")]).is_empty(),
+            "a directory with the file's name is skipped"
+        );
     }
 
     /// A file that cannot be read is skipped with a line: the header
