@@ -97,8 +97,9 @@ program that waits on the terminal stops at once.
 
 The answer is the output, then a last line `exit status: N`. A line
 `exit status: N` with N over zero is not the error flag: the failure is
-part of the output, and the result's error is set only when the command
-was killed. Standard output and standard error are joined in the order
+part of the output. The result's error is set when the run was
+cancelled or the time limit lapsed, whether the kill landed or not.
+Standard output and standard error are joined in the order
 the command wrote them. Output is capped at 10,000 characters from the
 start and 10,000 from the end; when the middle is cut, one line says how
 many characters were left out.
@@ -106,14 +107,17 @@ many characters were left out.
 When the time limit lapses, the process group is killed: the command and
 everything it started that stayed in the group. A process that left the
 group (with `setsid`) survives. The answer is the output so far, with an
-error that says it timed out. If the kill cannot take effect, the call
-still answers after a short wait, and says the command was told to stop
-and may still be running; its last line is `exit status: unknown`.
+error that says it timed out; when the kill lands, the last line is
+`exit status: killed by signal N`. If the kill cannot take effect, the
+call still answers after a short wait, and says the command was told to
+stop and may still be running; its last line is `exit status: unknown`.
 
 A cancelled run is answered at once: the process group is killed the
 same way, and the answer is the output so far, with an error that says
-the run was cancelled. When the kill cannot take effect, the last line
-of the answer is `exit status: unknown` too.
+the run was cancelled; when the kill lands, the last line is
+`exit status: killed by signal N` here too. When the kill cannot take
+effect, the call says the command was told to stop and may still be
+running, and its last line is `exit status: unknown`.
 
 ## What a command can see
 
