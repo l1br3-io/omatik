@@ -6,9 +6,10 @@
 //!
 //! Every file here was dropped in by a person or by another tool, so
 //! none of it is trusted: there is no indexing on its lines, and at
-//! most the first 64 KiB leave the disk, with only the lines before
-//! the second marker decoded, so a body that is not UTF-8 is never
-//! read.
+//! most the first 64 KiB and one byte more leave the disk, the extra
+//! byte there to know that the file was cut, with only the lines
+//! before the second marker decoded, so a body that is not UTF-8 is
+//! never read.
 #![warn(clippy::indexing_slicing, clippy::arithmetic_side_effects)]
 
 use std::path::{Path, PathBuf};
@@ -80,9 +81,10 @@ fn line_of(directory: &Path, file: &Path) -> String {
 
 /// The text between the first `---` line of the head of the file and
 /// the next, or none when the head holds no second one, or when a line
-/// between them is not UTF-8. At most the first 64 KiB of a file are
-/// read from disk, and only the lines before the second marker are
-/// decoded: a body that is not UTF-8 is never read.
+/// between them is not UTF-8. At most the first 64 KiB and one byte
+/// more of a file are read from disk, the extra byte there to know
+/// that the file was cut, and only the lines before the second marker
+/// are decoded: a body that is not UTF-8 is never read.
 fn front_matter(bytes: &[u8]) -> Option<String> {
     let marker = |line: &[u8]| line.trim_ascii() == b"---";
     let mut lines = bytes.split(|byte| *byte == b'\n');
@@ -106,17 +108,17 @@ fn front_matter(bytes: &[u8]) -> Option<String> {
 /// The name and the description in a front matter text: the values of
 /// its `name:` and `description:` lines, the first of each. A value
 /// that is a block (`>` or `|`, with or without a `-` or a `+` after
-/// it) is the lines that follow it, up to the closing marker or a line
-/// that starts a key: each trimmed, the empty ones dropped, joined
-/// with one space. A value inside one pair of double quotes or one
-/// pair of single quotes is taken without them. A value that is empty
-/// after all that is no value.
+/// it) is the lines that follow it, up to a line that starts a key, or
+/// to the end of the front matter: each trimmed, the empty ones
+/// dropped, joined with one space. A value inside one pair of double
+/// quotes or one pair of single quotes is taken without them. A value
+/// that is empty after all that is no value.
 fn named(text: &str) -> (Option<String>, Option<String>) {
     let mut name: Option<String> = None;
     let mut description: Option<String> = None;
     // Peekable, because a block must look at the line it stops at
-    // without eating it: that line is the next key, or the closing
-    // marker, and the walk reads it as what it is.
+    // without eating it: that line is the next key, and the walk
+    // reads it as what it is.
     let mut lines = text.lines().peekable();
     while let Some(line) = lines.next() {
         if name.is_none()
@@ -174,18 +176,16 @@ fn is_block_marker(value: &str) -> bool {
     matches!(value, ">" | ">-" | ">+" | "|" | "|-" | "|+")
 }
 
-/// The lines that follow a block marker, up to the closing marker or a
-/// line that starts a key: each trimmed, the empty ones dropped,
-/// joined with one space. No description when the block holds no line.
-/// The line the block stops at is only peeked at, not eaten: it is
-/// read as what it is, a key or the closing marker.
+/// The lines that follow a block marker, up to a line that starts a
+/// key, or to the end of the front matter: each trimmed, the empty
+/// ones dropped, joined with one space. No description when the block
+/// holds no line. The line the block stops at is only peeked at, not
+/// eaten: it is read as what it is, a key.
 fn block<'a, I: Iterator<Item = &'a str>>(lines: &mut std::iter::Peekable<I>) -> Option<String> {
     let mut parts: Vec<&str> = Vec::new();
     while let Some(line) = lines.peek() {
         let trimmed = line.trim();
-        if trimmed == "---"
-            || (!line.starts_with(' ') && !line.starts_with('\t') && !trimmed.is_empty())
-        {
+        if !line.starts_with(' ') && !line.starts_with('\t') && !trimmed.is_empty() {
             break;
         }
         if !trimmed.is_empty() {
