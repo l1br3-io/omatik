@@ -74,11 +74,15 @@ fn range(ancestors: &[PathBuf]) -> Vec<PathBuf> {
 /// whose target is gone) is outside.
 ///
 /// This is where the check lives because this module knows the range;
-/// the two readers call this one function. `omatik-policy` judges the
-/// real path of a call the same way for a path that exists and is
-/// UTF-8, which is all this function sees; the policy's lookup also
-/// covers paths that do not fully exist and ones that are not UTF-8,
-/// which this one never takes in.
+/// the two readers call this one function. The two agree for a path
+/// that exists and is UTF-8; the policy's lookup also covers a path
+/// that does not fully exist, which this function is never handed.
+/// Whole paths only come here, and each is judged by its real path, a
+/// name that is not UTF-8 included: the skills reader hands every
+/// entry of a `.agents/skills` folder over as it is named, and on a
+/// system that allows such a name, such a path is judged the same way.
+/// The policy's lookup, the other way round, finds no rule for a real
+/// path that is not UTF-8.
 pub fn contains(directories: &[PathBuf], path: &Path) -> bool {
     let real = match std::fs::canonicalize(path) {
         Ok(real) => real,
