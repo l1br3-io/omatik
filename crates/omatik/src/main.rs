@@ -84,7 +84,9 @@ fn main() -> ExitCode {
     match dispatch(args) {
         Ok(code) => code,
         Err(error) => {
-            eprintln!("omatik: {error:#}");
+            // The error's own text, and not the chain: each error the
+            // dispatch hands back says the whole reason itself.
+            eprintln!("omatik: {error}");
             ExitCode::from(2)
         }
     }

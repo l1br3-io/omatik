@@ -40,7 +40,10 @@ pub struct RunRequest {
 }
 
 /// What went wrong before or while the run. Each one is a usage error:
-/// the exit code is 2 and the message is one line on standard error.
+/// the exit code is 2 and the reason is on standard error, in one
+/// line - except for an `omatik.toml` that does not parse, where the
+/// parser's own message is a few lines. Each one's own text says the
+/// whole reason, with nothing left to the chain.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum RunError {
@@ -179,11 +182,14 @@ fn write_warnings<W: std::io::Write>(err: &mut W, warnings: &[String]) -> std::i
 /// `RunError::Resume` when the run is not a run id, or cannot be read
 /// from the store.
 fn resume_from(store: &SessionStore, id: &str) -> Result<(RunId, Vec<Message>), RunError> {
-    let events = store
-        .read(id)
-        .map_err(|error| RunError::Resume(error.to_string()))?;
+    // The run id is checked before the store reads: what keeps the run
+    // safe is plain in the order, and no text outside `sessions/` is
+    // opened for a text that was never a run id.
     let id =
         RunId::from_text(id).ok_or_else(|| RunError::Resume("it is not a run id".to_owned()))?;
+    let events = store
+        .read(id.as_str())
+        .map_err(|error| RunError::Resume(error.to_string()))?;
     Ok((id, conversation_of(&events)))
 }
 

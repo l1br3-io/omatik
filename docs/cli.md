@@ -100,7 +100,8 @@ The exit codes are the events format's own, on
 | 130 | Interrupted: Ctrl-C, or a cancel through `omatik serve` | `stopped` |
 
 With exit code 2 nothing is written to standard output. The reason is
-one line on standard error.
+on standard error, in one line — except for an `omatik.toml` that does
+not parse, where the parser's own message is a few lines.
 
 ## Settings
 

@@ -189,7 +189,9 @@ pub fn resolve(
     // message is this one.
     let home = match omatik_store::paths::default_dir(&env_value) {
         Ok(home) => home,
-        Err(_) => return Err(SettingsError::NoHomeDirectory),
+        Err(StoreError::NoHomeDirectory) | Err(_) => {
+            return Err(SettingsError::NoHomeDirectory);
+        }
     };
     let (working_directory, policy_path) = paths(flags, current_directory);
     Ok(Settings {
@@ -268,8 +270,15 @@ struct FileDocument {
     input_price: Option<String>,
     /// The price of the tokens a turn writes, per million.
     output_price: Option<String>,
-    /// The key, refused: it never comes from this file.
-    api_key: Option<String>,
+    /// The key, refused: it never comes from this file. Held as any
+    /// value, so the refusal fires in every shape the key can take - a
+    /// string, a table, a number - and the parser's message never shows
+    /// instead.
+    #[allow(
+        dead_code,
+        reason = "held only so the key is refused in every shape; the value is never read"
+    )]
+    api_key: Option<toml::Value>,
     /// The `[[rules]]` tables, the policy crate's own. Named here only
     /// so the key is known; the policy crate reads its part out of the
     /// same text.
@@ -957,6 +966,30 @@ output_price = "0.60"
             !shown.contains("never-in-a-file"),
             "the value is not shown: {shown}"
         );
+    }
+
+    /// `api_key` is refused in every form it can take: a string, empty
+    /// or not, a table, a number. The refusal tells where the key
+    /// belongs, and the parser's message never shows instead.
+    #[test]
+    fn api_key_is_refused_in_every_form_it_can_take() {
+        for text in [
+            "api_key = \"never-in-a-file\"\n",
+            "api_key = \"\"\n",
+            "[api_key]\nserver = \"x\"\n",
+            "api_key = 5\n",
+        ] {
+            let error = parse_settings(text).expect_err("api_key is refused");
+            assert!(
+                matches!(error, SettingsError::ApiKeyInFile),
+                "the refusal, not the parser's message: {text:?} gave {error}"
+            );
+            let shown = error.to_string();
+            assert!(
+                shown.contains("OMATIK_API_KEY"),
+                "says where the key belongs: {shown}"
+            );
+        }
     }
 
     /// A price is a string that becomes whole millionths of a dollar

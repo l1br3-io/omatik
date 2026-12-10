@@ -263,6 +263,107 @@ fn an_ignored_table_is_one_line_on_standard_error_in_both_modes() {
     );
 }
 
+/// `--policy` naming a file that is not there is a usage error:
+/// exit 2, one line on standard error, and the reason is in it once.
+#[test]
+fn a_missing_policy_file_is_one_line_with_the_reason_once() {
+    let world = sandbox();
+    let outcome = run_binary(
+        &[
+            "run",
+            "--policy",
+            "no-such-policy.toml",
+            "--model",
+            "test-model",
+            "Say hello.",
+        ],
+        &[],
+        &world.work,
+        &world.home,
+        b"",
+    );
+
+    assert_eq!(outcome.code, 2);
+    assert!(
+        outcome.stdout.is_empty(),
+        "nothing on standard output: {:?}",
+        outcome.stdout
+    );
+    let stderr = String::from_utf8(outcome.stderr).expect("the reason is text");
+    assert_eq!(stderr.lines().count(), 1, "one line: {stderr:?}");
+    assert_eq!(
+        stderr.matches("No such file or directory").count(),
+        1,
+        "the reason is in it once: {stderr:?}"
+    );
+}
+
+/// An `omatik.toml` that does not parse prints the parser's message
+/// once: exit 2, nothing on standard output, and `TOML parse error` on
+/// standard error once, in the few lines the parser writes.
+#[test]
+fn a_file_that_does_not_parse_prints_the_parsers_message_once() {
+    let world = sandbox();
+    std::fs::write(world.work.join("omatik.toml"), "modle = \"x\"\n")
+        .expect("the test's omatik.toml is written");
+    let outcome = run_binary(
+        &["run", "--model", "test-model", "Say hello."],
+        &[],
+        &world.work,
+        &world.home,
+        b"",
+    );
+
+    assert_eq!(outcome.code, 2);
+    assert!(
+        outcome.stdout.is_empty(),
+        "nothing on standard output: {:?}",
+        outcome.stdout
+    );
+    let stderr = String::from_utf8(outcome.stderr).expect("the reason is text");
+    assert_eq!(
+        stderr.matches("TOML parse error").count(),
+        1,
+        "the parser's message is in it once: {stderr:?}"
+    );
+    assert!(stderr.contains("modle"), "names the key: {stderr}");
+}
+
+/// A `--resume` text that is not a run id, with `..` in it, is refused
+/// before the store opens anything: exit 2, one line on standard
+/// error, and it says the text is not a run id.
+#[test]
+fn a_resume_text_that_is_not_a_run_id_is_refused_before_the_store() {
+    let world = sandbox();
+    let outcome = run_binary(
+        &[
+            "run",
+            "--model",
+            "test-model",
+            "--resume",
+            "../../../../etc/passwd",
+            "Say hello.",
+        ],
+        &[],
+        &world.work,
+        &world.home,
+        b"",
+    );
+
+    assert_eq!(outcome.code, 2);
+    assert!(
+        outcome.stdout.is_empty(),
+        "nothing on standard output: {:?}",
+        outcome.stdout
+    );
+    let stderr = String::from_utf8(outcome.stderr).expect("the reason is text");
+    assert_eq!(stderr.lines().count(), 1, "one line: {stderr:?}");
+    assert!(
+        stderr.contains("not a run id"),
+        "says what is wrong: {stderr}"
+    );
+}
+
 /// The run's id, from the first event of a JSON-mode run.
 fn run_id_of(text: &str) -> String {
     let first = text.lines().next().expect("the run wrote events");
