@@ -688,7 +688,7 @@ mod tests {
     fn a_front_matter_past_the_cap_is_not_used() {
         let dir = TestDir::new();
         let root = dir.file("root");
-        let mut file = b"---\nname: past\ndescription: ".to_vec();
+        let mut file = b"---\nname: given\ndescription: ".to_vec();
         file.extend_from_slice(&[b'a'; CAP]);
         file.extend_from_slice(b"\n---\n\nbody\n");
         let path = skill(&root, "past", &file);
