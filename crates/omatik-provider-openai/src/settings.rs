@@ -235,16 +235,20 @@ fn is_this_machine(host: &str) -> bool {
     host.eq_ignore_ascii_case("localhost") || host == "::1" || is_loopback_ipv4(host)
 }
 
-/// Whether a host is an IPv4 address in `127.x.x.x`, every octet a
-/// number, so a name that merely begins with `127.` is not waved through.
+/// Whether a host is an IPv4 address in `127.x.x.x`: the first octet
+/// written `127` and the three after it one to three ASCII digits, from
+/// zero to 255, so a name that merely begins with `127.` is not waved
+/// through. No sign is taken: a reader of addresses refuses `+1`, so a
+/// host that carries one is a name.
 fn is_loopback_ipv4(host: &str) -> bool {
     let octets: Vec<&str> = host.split('.').collect();
     octets.len() == 4
         && octets[0] == "127"
-        && octets
-            .iter()
-            .skip(1)
-            .all(|octet| octet.parse::<u8>().is_ok())
+        && octets.iter().skip(1).all(|octet| {
+            (1..=3).contains(&octet.len())
+                && octet.bytes().all(|byte| byte.is_ascii_digit())
+                && octet.parse::<u8>().is_ok()
+        })
 }
 
 #[cfg(test)]
@@ -598,6 +602,8 @@ mod tests {
             "http://1270.0.0.1/v1",
             "http://127.0.0.256/v1",
             "http://127.0.0.1.5/v1",
+            "http://127.0.0.+1/v1",
+            "http://127.+0.+0.+1/v1",
         ] {
             let error = resolve_with(base_url)
                 .expect_err("a host that is not the loopback address is another machine");
@@ -607,7 +613,14 @@ mod tests {
             );
         }
 
-        for base_url in ["http://127.0.0.1:11434/v1", "http://127.1.2.3/v1"] {
+        // A leading zero stays an address: `127.0.0.01` is read as
+        // `127.0.0.1` by an address reader, and with the first octet
+        // written `127` every later octet stays inside `127.x.x.x`.
+        for base_url in [
+            "http://127.0.0.1:11434/v1",
+            "http://127.1.2.3/v1",
+            "http://127.0.0.01/v1",
+        ] {
             resolve_with(base_url).unwrap_or_else(|error| {
                 panic!("an address in 127.x.x.x is this machine: {base_url}: {error}")
             });
