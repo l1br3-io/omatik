@@ -11,7 +11,7 @@ use std::time::SystemTime;
 
 use omatik_core::adapter::{Cancel, Clock};
 use omatik_core::conversation::{Message, from_events};
-use omatik_core::event::{Kind, RunStarted, RunStatus};
+use omatik_core::event::{Kind, RunStatus};
 use omatik_core::run::{RunId, RunInput, RunOutput};
 use omatik_store::{SessionStore, StoreError};
 
@@ -331,7 +331,7 @@ impl Clock for WallClock {
 mod tests {
     use super::{RunOutput, WallClock, exit_code, write_warnings};
     use omatik_core::adapter::Clock as _;
-    use omatik_core::event::{Kind, RunStarted, RunStatus};
+    use omatik_core::event::RunStatus;
     use omatik_core::run::Totals;
 
     /// A run output with a status and nothing denied.

@@ -669,11 +669,7 @@ fn a_line_that_loops_stops_before_a_run_is_read_again() {
     // The loop: run 1's `run.started` names run 2.
     let run_one_file = world.home.join("sessions").join(format!("{run_one}.jsonl"));
     let line = std::fs::read_to_string(&run_one_file).expect("run 1's session file is read");
-    let edited = line.replacen(
-        &format!("\"resumed\":null"),
-        &format!("\"resumed\":\"{run_two}\""),
-        1,
-    );
+    let edited = line.replacen("\"resumed\":null", &format!("\"resumed\":\"{run_two}\""), 1);
     std::fs::write(&run_one_file, edited).expect("run 1's session file is written");
 
     let third = resumed_run(&server, &world, &run_two, "And after that?");
