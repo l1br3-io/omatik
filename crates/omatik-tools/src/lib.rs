@@ -644,8 +644,8 @@ mod tests {
     fn what_was_opened_is_judged_a_regular_file_is_opened() {
         let dir = TestDir::new();
         dir.write("plain.txt", "plain\n");
-        let file = open_as_the_tools_open(&dir.file("plain.txt"))
-            .expect("a regular file is opened");
+        let file =
+            open_as_the_tools_open(&dir.file("plain.txt")).expect("a regular file is opened");
         assert!(
             file.metadata().expect("the file is known").is_file(),
             "what came back is the file that was opened"
