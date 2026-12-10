@@ -15,6 +15,9 @@ toml = "1.2.3"
 # One hook is a child process with its JSON on standard input; the JSON
 # a hook is given is built here (SPEC-hooks.md, "Tech stack").
 serde_json = { workspace = true }
+# Signals a hook's whole process group when it hits its time limit
+# (SPEC-hooks.md, "Tech stack").
+libc = "0.2.191"
 tokio = { version = "1.54.1", default-features = false, features = [
     "rt",
     "process",

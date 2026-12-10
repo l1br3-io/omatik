@@ -535,6 +535,7 @@ dependencies = [
 name = "omatik-hooks"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "omatik-core",
  "serde",
  "serde_json",

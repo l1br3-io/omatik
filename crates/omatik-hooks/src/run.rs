@@ -14,6 +14,8 @@ use std::process::Stdio;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+use omatik_core::adapter::Moment;
+
 use crate::config::Hook;
 
 /// What came of one hook that ran, less the hook's own command: the
@@ -53,6 +55,11 @@ pub(crate) async fn run_one(
     shell.stdin(Stdio::piped());
     shell.stdout(Stdio::piped());
     shell.stderr(Stdio::piped());
+    // The hook leads a process group of its own, so its time limit can
+    // end it and everything it started together. A wait that goes away
+    // takes its child with it.
+    shell.process_group(0);
+    shell.kill_on_drop(true);
 
     let mut child = match shell.spawn() {
         Ok(child) => child,
@@ -64,25 +71,82 @@ pub(crate) async fn run_one(
             };
         }
     };
+    let mut guard = GroupOnDrop {
+        pid: child.id().and_then(|pid| i32::try_from(pid).ok()),
+    };
 
-    // The JSON goes out on standard input, and its end follows at once,
-    // so a hook that reads to the end reads an end. A hook that never
-    // reads gets the write's own error, and nothing of it is ours to
-    // keep.
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(input).await;
+    // Each hook runs inside its limit, around the JSON on its standard
+    // input, the read of its two streams, and the wait for its exit:
+    // nothing of a hook outlives the limit, and whatever is still
+    // running when it lands is killed with everything it started.
+    let limit = std::time::Duration::from_secs(hook.timeout_s);
+    let body = async {
+        // The JSON goes out on standard input, and its end follows at
+        // once, so a hook that reads to the end reads an end. A hook
+        // that never reads gets the write's own error, and nothing of
+        // it is ours to keep.
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(input).await;
+        }
+        // Both streams are read to their ends while the wait goes on,
+        // so a hook that writes a pipeful is never stuck on a full pipe
+        // of its own.
+        tokio::join!(
+            read_pipe(child.stdout.take()),
+            read_pipe(child.stderr.take()),
+            child.wait(),
+        )
+    };
+    let (blocked, reason) = match tokio::time::timeout(limit, body).await {
+        Ok((stdout_bytes, stderr_bytes, status)) => {
+            // The hook ended inside its limit, and is reaped: a later
+            // drop of the guard must not signal a group whose number
+            // another process may hold by then.
+            guard.pid = None;
+            // Standard output is kept, not used: the spec's table gives
+            // it no say at any exit code.
+            let _ = stdout_bytes;
+            what_the_exit_code_means(&stderr_bytes, &status)
+        }
+        Err(_over_the_limit) => {
+            kill_group(&mut child);
+            let ended = reaped_after_kill(&mut child).await;
+            if ended {
+                guard.pid = None;
+            }
+            let reason = if ended {
+                format!(
+                    "the hook timed out after {} seconds and was killed",
+                    hook.timeout_s
+                )
+            } else {
+                format!(
+                    "the hook timed out after {} seconds and was told to stop; \
+                     it may still be running",
+                    hook.timeout_s
+                )
+            };
+            // A timeout is an error, never a block.
+            (false, Some(reason))
+        }
+    };
+    RanHook {
+        reason,
+        blocked,
+        duration_ms: elapsed_ms(&started),
     }
+}
 
-    // Both streams are read to their ends while the wait goes on, so a
-    // hook that writes a pipeful is never stuck on a full pipe of its
-    // own.
-    let (stdout_bytes, stderr_bytes, status) = tokio::join!(
-        read_pipe(child.stdout.take()),
-        read_pipe(child.stderr.take()),
-        child.wait(),
-    );
-    let stderr = String::from_utf8_lossy(&stderr_bytes);
-    let (blocked, reason) = match &status {
+/// What the exit code means, as the spec's table says: 0 goes on, 2
+/// blocks with the standard error as the reason, and any other end -
+/// another code, a wait that failed - is an error, and the action goes
+/// on.
+fn what_the_exit_code_means(
+    stderr_bytes: &[u8],
+    status: &Result<std::process::ExitStatus, std::io::Error>,
+) -> (bool, Option<String>) {
+    let stderr = String::from_utf8_lossy(stderr_bytes);
+    match status {
         Ok(status) => match status.code() {
             Some(0) => (false, None),
             Some(2) => {
@@ -112,15 +176,30 @@ pub(crate) async fn run_one(
             false,
             Some(format!("the hook could not be waited for: {cause}")),
         ),
-    };
-    // Standard output is kept, not used: the spec's table gives it no
-    // say at any exit code.
-    let _ = stdout_bytes;
-    RanHook {
-        reason,
-        blocked,
-        duration_ms: elapsed_ms(&started),
     }
+}
+
+/// Runs the hooks of one moment, one after another, in the order of
+/// the file. At `before_tool` the first block ends the matter: the
+/// hooks after it are not run. At a moment that cannot stop anything,
+/// every hook of the moment runs.
+pub(crate) async fn run_moment(
+    moment: Moment,
+    hooks: &[Hook],
+    cwd: &Path,
+    environment: &[(String, String)],
+    input: &[u8],
+) -> Vec<RanHook> {
+    let mut ran = Vec::with_capacity(hooks.len());
+    for hook in hooks {
+        let outcome = run_one(hook, cwd, environment, input).await;
+        let ends_the_matter = outcome.blocked && moment == Moment::BeforeTool;
+        ran.push(outcome);
+        if ends_the_matter {
+            break;
+        }
+    }
+    ran
 }
 
 /// Reads one pipe of a hook to its end, as bytes. A pipe that was not
@@ -134,6 +213,70 @@ async fn read_pipe<R: tokio::io::AsyncRead + Unpin>(pipe: Option<R>) -> Vec<u8> 
     buffer
 }
 
+/// Kills the child's whole process group: the hook and everything it
+/// started. A second copy of the kill in
+/// `crates/omatik-tools/src/shell.rs` (`kill_group` and `GroupOnDrop`
+/// there, around lines 120 to 190 and 450 to 485): this crate may
+/// depend on no other adapter (SPEC-hooks.md, "What a hook is given"),
+/// so the pattern is repeated here, without that crate's reader thread
+/// and joined output, which this crate has none of.
+fn kill_group(child: &mut tokio::process::Child) {
+    if let Some(pid) = child.id()
+        && let Ok(pid) = i32::try_from(pid)
+    {
+        // The child leads a process group of its own, so the group's
+        // number is the child's pid; a negative pid names the group.
+        let group = pid.wrapping_neg();
+        // SAFETY: sending SIGKILL to the hook's process group ends
+        // processes; nothing is written through the signal, and the
+        // descriptor table is untouched.
+        let _ = unsafe { libc::kill(group, libc::SIGKILL) };
+    }
+}
+
+/// Waits a bounded time for the hook to end after its group was
+/// killed, so no zombie is left behind, and answers whether it ended.
+/// SIGKILL normally lands at once. When the kill cannot take effect (a
+/// process stuck in an uninterruptible wait), the wait gives up after
+/// two seconds and answers no: the timeout's text then says the hook
+/// was told to stop and may still be running, and the leader is left
+/// to the child's own kill-on-drop.
+async fn reaped_after_kill(child: &mut tokio::process::Child) -> bool {
+    let deadline = std::time::Duration::from_secs(2);
+    let started = std::time::Instant::now();
+    let poll = std::time::Duration::from_millis(50);
+    loop {
+        let slice = poll.min(deadline.saturating_sub(started.elapsed()));
+        match tokio::time::timeout(slice, child.wait()).await {
+            Ok(result) => return result.is_ok(),
+            Err(_slice_over) if started.elapsed() >= deadline => return false,
+            Err(_slice_over) => {}
+        }
+    }
+}
+
+/// Ends the hook's process group when the wait goes away without an
+/// answer: a caller that drops the future takes the hook and
+/// everything it started with it. Tokio kills the leader on drop; a
+/// child that outlives its leader does not die with it, so the group
+/// is signalled too.
+struct GroupOnDrop {
+    /// The hook's pid while it runs. `None` once the child is reaped,
+    /// so a late drop never signals a reused pid.
+    pid: Option<i32>,
+}
+
+impl Drop for GroupOnDrop {
+    fn drop(&mut self) {
+        if let Some(pid) = self.pid {
+            // SAFETY: SIGKILL to the hook's own group ends the hook and
+            // everything it started; nothing is written through the
+            // signal.
+            let _ = unsafe { libc::kill(pid.wrapping_neg(), libc::SIGKILL) };
+        }
+    }
+}
+
 /// How long since `started`, in milliseconds. A wait longer than a
 /// u64 holds is beyond absurd; the answer is the largest number then.
 fn elapsed_ms(started: &std::time::Instant) -> u64 {
@@ -143,10 +286,11 @@ fn elapsed_ms(started: &std::time::Instant) -> u64 {
 #[cfg(test)]
 mod tests {
     use std::path::Path;
+    use std::time::{Duration, Instant};
 
     use omatik_core::adapter::Moment;
 
-    use super::run_one;
+    use super::{run_moment, run_one};
     use crate::config::Hook;
     use crate::testdir::{TestDir, block_on};
 
@@ -354,5 +498,216 @@ mod tests {
                 .as_path(),
             "the hook ran in the run's working directory: {where_it_ran:?}"
         );
+    }
+
+    /// A hook that starts a long sleep in the background and waits,
+    /// with a limit of one second, comes back within a few seconds,
+    /// and the sleep is gone: the whole process group was killed. The
+    /// test has the sleep's process id from the hook's own file
+    /// output.
+    #[test]
+    fn a_hook_over_its_time_limit_is_killed_with_its_group() {
+        let dir = TestDir::new();
+        let started = Instant::now();
+        let hook = Hook {
+            event: Moment::BeforeTool,
+            command: String::from("/bin/sleep 3000 & echo $! > asleep.pid; wait"),
+            timeout_s: 1,
+        };
+        let ran = block_on(run_one(&hook, dir.path(), &[], b"{}"));
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the hook ended with its limit, not after the sleep: {:?}",
+            started.elapsed()
+        );
+        assert!(!ran.blocked, "a timeout is an error and never a block");
+        let reason = ran.reason.expect("a timeout is an error");
+        assert!(
+            reason.contains("timed out after 1 seconds"),
+            "the reason names the limit: {reason}"
+        );
+        let pid_line = std::fs::read_to_string(dir.file("asleep.pid")).expect("the pid is written");
+        let pid: i32 = pid_line
+            .trim()
+            .parse()
+            .expect("the background sleep's process id is in the output");
+        // The sleep is gone: kill with signal 0 asks whether it is
+        // there, and the answer is no once it is reaped.
+        let mut gone = false;
+        for _ in 0..50 {
+            // SAFETY: asking the system whether process `pid` exists;
+            // signal 0 changes nothing.
+            if unsafe { libc::kill(pid, 0) } != 0 {
+                gone = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(gone, "the background sleep is gone");
+    }
+
+    /// Two hooks at one moment run in the order of the file.
+    #[test]
+    fn two_hooks_at_one_moment_run_in_the_order_of_the_file() {
+        let dir = TestDir::new();
+        let hooks = vec![
+            Hook {
+                event: Moment::AfterTool,
+                command: String::from("echo first >> order.txt"),
+                timeout_s: 30,
+            },
+            Hook {
+                event: Moment::AfterTool,
+                command: String::from("echo second >> order.txt"),
+                timeout_s: 30,
+            },
+        ];
+        let ran = block_on(run_moment(
+            Moment::AfterTool,
+            &hooks,
+            dir.path(),
+            &[],
+            b"{}",
+        ));
+        assert_eq!(ran.len(), 2, "both hooks ran");
+        let order = std::fs::read_to_string(dir.file("order.txt")).expect("the order is written");
+        assert_eq!(order, "first\nsecond\n", "the order of the file");
+    }
+
+    /// At `before_tool` the first block ends the matter: the hooks
+    /// after it are not run.
+    #[test]
+    fn a_block_at_before_tool_ends_the_matter() {
+        let dir = TestDir::new();
+        let hooks = vec![
+            Hook {
+                event: Moment::BeforeTool,
+                command: String::from("echo first >> order.txt; echo no way >&2; exit 2"),
+                timeout_s: 30,
+            },
+            Hook {
+                event: Moment::BeforeTool,
+                command: String::from("echo second >> order.txt"),
+                timeout_s: 30,
+            },
+        ];
+        let ran = block_on(run_moment(
+            Moment::BeforeTool,
+            &hooks,
+            dir.path(),
+            &[],
+            b"{}",
+        ));
+        assert_eq!(ran.len(), 1, "the hooks after the block are not run");
+        let first = ran.first().expect("the one hook that ran");
+        assert!(first.blocked, "the first hook blocked");
+        let order = std::fs::read_to_string(dir.file("order.txt")).expect("the order is written");
+        assert_eq!(order, "first\n", "the second hook never ran: {order:?}");
+    }
+
+    /// At a moment that cannot stop anything, every hook of the moment
+    /// runs, whatever one of them says.
+    #[test]
+    fn a_block_at_another_moment_ends_nothing() {
+        let dir = TestDir::new();
+        let hooks = vec![
+            Hook {
+                event: Moment::RunStarted,
+                command: String::from("echo first >> order.txt; exit 2"),
+                timeout_s: 30,
+            },
+            Hook {
+                event: Moment::RunStarted,
+                command: String::from("echo second >> order.txt"),
+                timeout_s: 30,
+            },
+        ];
+        let ran = block_on(run_moment(
+            Moment::RunStarted,
+            &hooks,
+            dir.path(),
+            &[],
+            b"{}",
+        ));
+        assert_eq!(ran.len(), 2, "both hooks ran");
+        assert!(ran.first().expect("the first hook").blocked);
+        let order = std::fs::read_to_string(dir.file("order.txt")).expect("the order is written");
+        assert_eq!(order, "first\nsecond\n", "the second hook ran too");
+    }
+
+    /// The process id of a process whose command line carries
+    /// `needle`, or none. The list comes from `ps`, which ends at
+    /// once.
+    fn pid_with_argument(needle: &str) -> Option<i32> {
+        let listed = std::process::Command::new("/bin/ps")
+            .arg("-axo")
+            .arg("pid=,command=")
+            .output()
+            .expect("ps lists the processes");
+        let text = String::from_utf8_lossy(&listed.stdout);
+        for row in text.lines() {
+            if !row.contains(needle) {
+                continue;
+            }
+            let pid = row
+                .split_whitespace()
+                .next()
+                .and_then(|word| word.parse::<i32>().ok());
+            if pid.is_some() {
+                return pid;
+            }
+        }
+        None
+    }
+
+    /// A wait that goes away without an answer - the caller dropped the
+    /// future - takes the whole process group with it, not only the
+    /// shell that led it: the hook started a sleep, and after the drop
+    /// no process with the sleep's unique argument may exist.
+    #[test]
+    fn a_dropped_wait_kills_the_whole_process_group() {
+        let dir = TestDir::new();
+        // The test's process id is in the sleep's argument, so the
+        // process is ours and no other test's.
+        let marker = format!("61.{}", std::process::id());
+        let hook = Hook {
+            event: Moment::BeforeTool,
+            command: format!("echo go; /bin/sleep {marker}; echo never"),
+            timeout_s: 30,
+        };
+        // Drop the wait 300 milliseconds in: the timeout ends (and so
+        // drops) the future while the hook still runs.
+        let dropped = block_on(async {
+            tokio::time::timeout(
+                Duration::from_millis(300),
+                run_one(&hook, dir.path(), &[], b"{}"),
+            )
+            .await
+        });
+        assert!(
+            dropped.is_err(),
+            "the wait is dropped while the sleep still runs"
+        );
+        // Within five seconds nothing with the marker may exist.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut gone = false;
+        while Instant::now() < deadline {
+            if pid_with_argument(&marker).is_none() {
+                gone = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        // Whatever the answer, the test ends no process of its own: if
+        // something with the marker is still there, kill it by the pid
+        // the system named.
+        if let Some(pid) = pid_with_argument(&marker) {
+            // SAFETY: ending this test's own leftover sleep by its pid;
+            // SIGKILL writes nothing.
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+            }
+        }
+        assert!(gone, "the sleep died with the dropped wait");
     }
 }
