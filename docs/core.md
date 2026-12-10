@@ -129,7 +129,12 @@ whole, so it is replaced only in the completed text.
 
 A run's events are its conversation. `from_events` turns them back: the
 prompts, the completed messages, the tool calls and their results or
-denials. The pieces of text are not needed for it; the completed text is.
+denials. A denial reads back as the result the model was given in the
+run. A call that has neither a result nor a denial reads back with a
+result that says the run ended before the call had one and that it may
+have run in part, so the model looks before it tries the call again:
+the history never holds a call without its answer. The pieces of text
+are not needed for it; the completed text is.
 A run that continues another hands in that conversation, and its
 `run.started` names the run it continues.
 
