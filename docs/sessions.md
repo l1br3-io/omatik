@@ -25,7 +25,9 @@ session file is the same bytes that `omatik run --format json` prints. The
 same lines are the machine stream, the audit, and the session: `cat` a
 session file and you are reading exactly what the run reported. A line is
 flushed when it is written, and the file is synced to disk when the run
-ends, so even a killed run has every event it got to.
+ends, so even a killed run has every event it got to. The `sessions/`
+folder itself is synced once per run, right after the run's file is made,
+so a new run's name is on disk from its first event on.
 
 The directory is created with mode `0700` and each file with `0600`. A
 directory that is already there keeps its mode.
@@ -36,14 +38,20 @@ them.
 If a run was killed mid-write, the file can end with half a line. A reader
 drops that half line and reads the events before it; a line it cannot read
 names its line number, and nothing else in the file is treated leniently.
-A reader refuses a line longer than 16 MiB. A listing is kinder about the
-last line: if it is text but not a readable event, the run is listed as
-`incomplete`.
+A reader refuses a line longer than 16 MiB. omatik writes nothing behind
+a half line: the next append to such a file is refused with an error that
+names the line, and nothing repairs the file — the half line stays the
+file's last line, and the run can still be read up to it. A listing is
+kinder about the last line: the run is listed as `incomplete` when its
+last line is text but not a readable event, and also when its bytes are
+not UTF-8. omatik still appends to such a file, but reading the run
+back stops at that line with an error that names it, so what is written
+after it sits on disk and is never read back.
 
-A half line can also end up with lines after it: a write that stopped part
-way (a full disk, say) left half a line, and the run went on writing
-behind it. A reader cannot read the run back from that line on, and a
-listing still shows the run.
+A file with lines behind a half line can come from an older omatik only,
+which went on writing after a write stopped part way (a full disk, say).
+A reader cannot read the run back from that line on, and a listing still
+shows the run.
 
 A session file that holds no complete line — an empty one, or one whose
 only bytes are a half line — is not a run: a listing skips it, and the
