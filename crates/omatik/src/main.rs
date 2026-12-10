@@ -1,10 +1,19 @@
 //! The command line: parse, dispatch, exit code. `main` only decides
-//! and exits; everything it calls returns a value or an error.
+//! and exits; everything it calls returns a value or an error. The
+//! machine is read here, at the edge: the current directory, the
+//! environment, and whether each output stream is a terminal, once
+//! each, and handed down.
 
+use std::io::IsTerminal as _;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
+
+// The library part of this package: the command calls into it.
+use omatik::output::Mode;
+use omatik::run::RunRequest;
+use omatik::settings::Flags;
 
 /// The `omatik` command line.
 #[derive(Debug, Parser)]
@@ -79,35 +88,58 @@ fn main() -> ExitCode {
     }
 }
 
-/// Sends one command to its work.
+/// Sends one command to its work, with the machine read once, here.
 fn dispatch(args: Args) -> anyhow::Result<ExitCode> {
     match args.command {
         Command::Run {
             prompt,
-            format: _,
-            resume: _,
-            r#continue: _,
-            max_turns: _,
-            policy: _,
-            model: _,
-            base_url: _,
-            cwd: _,
-        } => run(prompt),
+            format,
+            resume,
+            r#continue,
+            max_turns,
+            policy,
+            model,
+            base_url,
+            cwd,
+        } => {
+            // The edge: the current directory, the environment, and the
+            // terminal flags of the two streams, each read once. A
+            // variable whose name or value is not text is passed over:
+            // a command could not take it, and a mask cannot match it.
+            let current_directory = std::env::current_dir().map_err(|error| {
+                anyhow::anyhow!("the current directory could not be read: {error}")
+            })?;
+            let environment = std::env::vars_os()
+                .filter_map(|(name, value)| {
+                    let name = name.into_string().ok()?;
+                    let value = value.into_string().ok()?;
+                    Some((name, value))
+                })
+                .collect();
+            let mode = match format {
+                Format::Text => Mode::Text {
+                    out_is_terminal: std::io::stdout().is_terminal(),
+                    err_is_terminal: std::io::stderr().is_terminal(),
+                },
+                Format::Json => Mode::Json,
+            };
+            Ok(omatik::run::run(
+                RunRequest {
+                    prompt,
+                    mode,
+                    flags: Flags {
+                        model,
+                        base_url,
+                        max_turns: Some(max_turns),
+                        policy,
+                        cwd,
+                    },
+                    resume,
+                    continue_latest: r#continue,
+                },
+                &current_directory,
+                environment,
+            )?)
+        }
     }
-}
-
-/// The `run` command: the prompt, then the run.
-fn run(prompt: Option<String>) -> anyhow::Result<ExitCode> {
-    let prompt = match prompt.as_deref() {
-        Some("-") | None => std::io::read_to_string(std::io::stdin()).map_err(|error| {
-            anyhow::anyhow!("the prompt on standard input could not be read: {error}")
-        })?,
-        Some(text) => text.to_owned(),
-    };
-    if prompt.trim().is_empty() {
-        anyhow::bail!("no prompt was given: give it as an argument, or pipe it on standard input");
-    }
-    // Until the run is wired together, a prompt with nothing to run it
-    // with is said so. The tasks after this one hand the pieces in.
-    anyhow::bail!("the run command is not wired yet")
 }

@@ -3,6 +3,7 @@
 
 pub mod assemble;
 pub mod output;
+pub mod run;
 pub mod settings;
 
 pub mod prelude {
@@ -10,6 +11,7 @@ pub mod prelude {
 
     pub use crate::assemble::{Agent, AssembleError, assemble};
     pub use crate::output::{JsonSink, Mode, TextSink};
+    pub use crate::run::{RunError, RunRequest};
     pub use crate::settings::{
         FileSettings, FileText, Flags, PolicyPath, Settings, SettingsError, cost_micros,
         read_policy_file,

@@ -183,11 +183,7 @@ pub fn resolve(
         .or(file.max_turns)
         .unwrap_or(DEFAULT_MAX_TURNS);
     let home = home_of(&env_value)?;
-    let working_directory = absolute_working_directory(flags.cwd.as_deref(), current_directory);
-    let policy_path = match &flags.policy {
-        Some(path) => PolicyPath::Named(path.clone()),
-        None => PolicyPath::Default(working_directory.join("omatik.toml")),
-    };
+    let (working_directory, policy_path) = paths(flags, current_directory);
     Ok(Settings {
         model,
         base_url,
@@ -209,16 +205,27 @@ fn home_of(env: &impl Fn(&str) -> Option<String>) -> Result<PathBuf, SettingsErr
         .ok_or(SettingsError::NoHomeDirectory)
 }
 
-/// The run's working directory, made absolute: a relative `--cwd` is
-/// joined onto the current directory, an absolute one stands as it is,
-/// and with no `--cwd` the current directory stands. The current
-/// directory handed in is absolute, as `current_dir` gives it.
-fn absolute_working_directory(cwd: Option<&Path>, current_directory: &Path) -> PathBuf {
-    match cwd {
+/// The run's working directory, made absolute, and the policy file to
+/// read: what the flags and the current directory make of the two
+/// paths. The run command calls this before it resolves, to read the
+/// policy file once, and [`resolve`] calls it again for its own
+/// settings; both read the same two paths, from the same two inputs.
+///
+/// The working directory is made absolute: a relative `--cwd` is joined
+/// onto the current directory, an absolute one stands as it is, and
+/// with no `--cwd` the current directory stands. The current directory
+/// handed in is absolute, as `current_dir` gives it.
+pub fn paths(flags: &Flags, current_directory: &Path) -> (PathBuf, PolicyPath) {
+    let working_directory = match flags.cwd.as_deref() {
         None => current_directory.to_path_buf(),
         Some(cwd) if cwd.is_absolute() => cwd.to_path_buf(),
         Some(cwd) => current_directory.join(cwd),
-    }
+    };
+    let policy_path = match &flags.policy {
+        Some(path) => PolicyPath::Named(path.clone()),
+        None => PolicyPath::Default(working_directory.join("omatik.toml")),
+    };
+    (working_directory, policy_path)
 }
 
 /// The first value that is there and not empty, or none.
