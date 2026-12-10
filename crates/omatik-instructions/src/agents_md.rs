@@ -316,4 +316,13 @@ mod tests {
             "the head is the file's own head"
         );
     }
+
+    /// The cap is the spec's number, 64 KiB (SPEC-instructions.md,
+    /// P24): one assertion, so the constant cannot drift a byte either
+    /// way while the tests that build their expectations out of it
+    /// stay green.
+    #[test]
+    fn the_cap_is_64_kib() {
+        assert_eq!(CAP, 65_536);
+    }
 }
