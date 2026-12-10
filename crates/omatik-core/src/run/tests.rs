@@ -192,6 +192,7 @@ fn a_run_hands_back_completed_its_totals_and_the_conversation() {
     let output = block_on(run(request));
 
     assert_eq!(output.status, RunStatus::Completed);
+    assert!(output.failure.is_none(), "a completed run fails nothing");
     assert_eq!(output.totals.turns, 1);
     assert_eq!(output.totals.calls, 0);
     assert_eq!(output.totals.denied, 0);
@@ -1121,6 +1122,11 @@ fn case_8_the_provider_fails_mid_turn() {
 
     assert_events_match(&store, include_str!("golden/provider-failed.jsonl"));
     assert_eq!(output.status, RunStatus::Failed);
+    assert_eq!(
+        output.failure.as_deref(),
+        Some("the endpoint did not answer"),
+        "the failure is the text of the error event"
+    );
     assert_eq!(output.totals.turns, 0);
 }
 
@@ -1170,6 +1176,11 @@ fn case_9_the_store_fails_on_the_third_event() {
 
     assert_events_match(&store, include_str!("golden/store-failed.jsonl"));
     assert_eq!(output.status, RunStatus::Failed);
+    assert_eq!(
+        output.failure.as_deref(),
+        Some("the store could not write event 3"),
+        "the failure is the text of the error event"
+    );
     assert!(tools.ran().is_empty(), "no tool runs after the failed step");
 }
 
@@ -1205,7 +1216,7 @@ fn a_store_that_keeps_failing_leaves_the_reason_in_the_sinks() {
         Some(Box::new(policy)),
         None,
     );
-    block_on(run(request));
+    let output = block_on(run(request));
 
     let golden = include_str!("golden/store-failed.jsonl");
     let stored = store.events();
@@ -1215,6 +1226,19 @@ fn a_store_that_keeps_failing_leaves_the_reason_in_the_sinks() {
         &golden.lines().take(2).collect::<Vec<_>>().join("\n"),
     );
     assert_lines_match(&sink.events(), golden);
+    let error_text = sink
+        .events()
+        .iter()
+        .find_map(|event| match event.kind() {
+            Kind::Error(error) => Some(error.message.clone()),
+            _ => None,
+        })
+        .expect("the sink holds the error event");
+    assert_eq!(
+        output.failure.as_deref(),
+        Some(error_text.as_str()),
+        "the failure is the text of the error event the sink holds"
+    );
     assert!(tools.ran().is_empty(), "no tool runs after the failed step");
 }
 
@@ -1468,7 +1492,7 @@ fn what_only_emit_masks_is_masked_in_the_stored_line() {
     );
     request.secrets = Secrets::new(["supersecretkey42"]);
     request.adapters.hooks = Some(Box::new(hooks));
-    block_on(run(request));
+    let output = block_on(run(request));
 
     let mut saw_delta = false;
     let mut saw_completed = false;
@@ -1514,6 +1538,11 @@ fn what_only_emit_masks_is_masked_in_the_stored_line() {
     assert!(
         saw_delta && saw_completed && saw_call && saw_hook && saw_denied && saw_error,
         "every kind of the run was seen"
+    );
+    assert_eq!(
+        output.failure.as_deref(),
+        Some("the endpoint says ***"),
+        "the failure is masked like the error event is"
     );
     for event in store.events() {
         let line = event.to_line().expect("a stored event writes back");

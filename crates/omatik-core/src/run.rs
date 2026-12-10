@@ -154,6 +154,12 @@ pub struct RunOutput {
     /// The conversation the run ended with, without the system text: that
     /// is asked of the instructions again on the next run.
     pub conversation: Vec<Message>,
+    /// The text of the failure, when the run failed, and nothing when it
+    /// did not: what the run's `error` event carries, taken from the
+    /// event after the mask has run on it, so a secret in the failure's
+    /// text is `***` here as it is in the event. A program that embeds
+    /// the core without a sink holds this when the sinks hold nothing.
+    pub failure: Option<String>,
 }
 
 /// The token figures of one turn, as the provider reported them.
@@ -188,6 +194,7 @@ struct Run {
     cancel: Cancel,
     seq: u64,
     status: RunStatus,
+    failure: Option<String>,
     system_text: Option<String>,
     conversation: Vec<Message>,
     totals: Totals,
@@ -209,6 +216,7 @@ pub async fn run(input: RunInput) -> RunOutput {
         cancel: input.cancel,
         seq: 0,
         status: RunStatus::Failed,
+        failure: None,
         system_text: None,
         conversation: input.conversation,
         totals: Totals::default(),
@@ -221,6 +229,7 @@ pub async fn run(input: RunInput) -> RunOutput {
         status: run.status,
         totals: run.totals,
         conversation: run.conversation,
+        failure: run.failure,
     }
 }
 
@@ -719,6 +728,12 @@ impl Run {
         ];
         for kind in ends {
             let event = self.event(kind);
+            // The failure's text is taken from the event after the mask
+            // has run on it, so the field the run hands back and the
+            // event the sinks hold can never differ.
+            if let Kind::Error(failed) = event.kind() {
+                self.failure = Some(failed.message.clone());
+            }
             if store_holds_the_run {
                 let _ = self.adapters.store.save(&event).await;
             }

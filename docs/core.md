@@ -26,9 +26,12 @@ Everything a run needs comes in through `RunInput`:
   that continues;
 - the id of the run this one continues, when it continues one.
 
-The run hands back how it ended, the counts it summed, and the conversation
+The run hands back how it ended, the counts it summed, the conversation
 it ended with — without the system text, which is asked of the instructions
-again on the next run.
+again on the next run — and, when it failed, the text of the failure: what
+the `error` event carries, masked as every event is masked, so a secret in
+it is `***` in the field as it is in the event. When the run did not fail,
+that field is nothing.
 
 ## The nine adapters
 
