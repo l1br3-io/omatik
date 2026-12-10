@@ -188,7 +188,7 @@ fn unescaped(text: &str) -> Option<Vec<u8>> {
     let mut bytes = Vec::with_capacity(text.len());
     let mut rest = text;
     while let Some(at) = rest.find('%') {
-        bytes.extend_from_slice(rest[..at].as_bytes());
+        bytes.extend_from_slice(&rest.as_bytes()[..at]);
         let digits = rest.get(at + 1..at + 3)?;
         let high = (digits.as_bytes()[0] as char).to_digit(16)?;
         let low = (digits.as_bytes()[1] as char).to_digit(16)?;
