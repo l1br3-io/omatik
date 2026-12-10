@@ -10,6 +10,8 @@ license.workspace = true
 clap = { version = "4.6.10", features = ["derive"] }
 # Errors in the binary.
 anyhow = "1.0.105"
+# The error enums of the library part.
+thiserror.workspace = true
 
 [dev-dependencies]
 # The fake model server the end-to-end tests start, built only with the
