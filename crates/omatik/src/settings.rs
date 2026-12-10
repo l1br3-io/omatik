@@ -117,6 +117,9 @@ pub struct Settings {
     pub base_url: String,
     /// The key, from the environment alone, or none.
     pub api_key: Option<String>,
+    /// The variable the key came from, or none when there is no key: a
+    /// command is stripped of it, so it never sees the key.
+    pub api_key_variable: Option<&'static str>,
     /// How many turns a run may take before it stops at the limit. 50
     /// by default.
     pub max_turns: u32,
@@ -168,7 +171,13 @@ pub fn resolve(
     ])
     .unwrap_or(DEFAULT_BASE_URL)
     .to_owned();
-    let api_key = env_value("OMATIK_API_KEY").or_else(|| env_value("OPENAI_API_KEY"));
+    let (api_key, api_key_variable) = match env_value("OMATIK_API_KEY") {
+        Some(value) => (Some(value), Some("OMATIK_API_KEY")),
+        None => match env_value("OPENAI_API_KEY") {
+            Some(value) => (Some(value), Some("OPENAI_API_KEY")),
+            None => (None, None),
+        },
+    };
     let max_turns = flags
         .max_turns
         .or(file.max_turns)
@@ -183,6 +192,7 @@ pub fn resolve(
         model,
         base_url,
         api_key,
+        api_key_variable,
         max_turns,
         home,
         working_directory,

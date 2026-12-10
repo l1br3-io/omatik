@@ -22,6 +22,22 @@ serde_json.workspace = true
 [dependencies.omatik-core]
 path = "../omatik-core"
 
+# The provider talks with the three settings.
+[dependencies.omatik-provider-openai]
+path = "../omatik-provider-openai"
+
+# The four built-in tools, and the environment a command gets.
+[dependencies.omatik-tools]
+path = "../omatik-tools"
+
+# The rules and the secrets of omatik.toml.
+[dependencies.omatik-policy]
+path = "../omatik-policy"
+
+# The store at the home directory.
+[dependencies.omatik-store]
+path = "../omatik-store"
+
 [dev-dependencies]
 # The fake model server the end-to-end tests start, built only with the
 # `testing` feature on. The normal build keeps the feature off.

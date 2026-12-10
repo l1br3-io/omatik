@@ -28,6 +28,22 @@ use omatik_core::adapter::{AdapterError, EventSink};
 use omatik_core::event::{Event, Kind};
 use omatik_core::prelude::BoxFut;
 
+/// What the run writes where: the output mode, and for text mode
+/// whether each stream is a terminal, which `main` finds out once, at
+/// the edge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// Text mode, told whether each stream is a terminal.
+    Text {
+        /// Whether the stream the model's text goes to is a terminal.
+        out_is_terminal: bool,
+        /// Whether the stream the activity lines go to is a terminal.
+        err_is_terminal: bool,
+    },
+    /// JSON mode: every event line, and nothing else.
+    Json,
+}
+
 /// The text mode sink: the model's text on `out`, one line per
 /// happening on `err`.
 pub struct TextSink<Out, Err> {
