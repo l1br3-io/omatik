@@ -4,9 +4,11 @@ The command runs one prompt with the model, headless: the prompt goes
 in, the model's answer or the run's events come out, and the exit code
 says what happened. It is the command scripts and CI pipelines call.
 
-It works with no configuration: the settings it reads are on
-[Models](models.md), the rules and the prices on
-[Configuration](config.md), and the events it writes on
+With no `omatik.toml` the run goes by the defaults, once a model is
+named: with `--model`, or `OMATIK_MODEL` or `OPENAI_MODEL` in the
+environment. Without a model anywhere, the run stops with exit code 2.
+The settings it reads are on [Models](models.md), the rules and the
+prices on [Configuration](config.md), and the events it writes on
 [Events](events.md).
 
 ## The command
@@ -29,7 +31,7 @@ empty is a usage error: nothing ran.
 | `--format text` or `json` | `text` is the default |
 | `--resume <run id>` | Begin from the conversation of that run |
 | `--continue` | Begin from the latest run started in this directory |
-| `--max-turns <n>` | How many turns a run may take. 50 by default |
+| `--max-turns <N>` | How many turns a run may take. 50 by default |
 | `--policy <path>` | The policy file. `omatik.toml` in the run's working directory by default |
 | `--model <name>`, `--base-url <url>` | The two model settings |
 | `--cwd <dir>` | The run's working directory. The current directory by default |

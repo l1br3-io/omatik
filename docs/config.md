@@ -196,8 +196,10 @@ matches both and asks, because `ask` beats `allow`.
 
 A call no rule names falls to the default: reading is allowed, and every
 other tool asks before it runs. That is also the whole policy with no
-`omatik.toml` at all — it works with zero configuration, and it still
-asks before the first write.
+`omatik.toml` at all: the defaults decide, and it still asks before the
+first write — once a model is named, with `--model` or `OMATIK_MODEL`
+or `OPENAI_MODEL`; without one anywhere, the run stops before it
+starts.
 
 ```toml
 # An empty omatik.toml: read_file runs, write_file, edit_file and shell ask.
