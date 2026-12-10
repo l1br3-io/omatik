@@ -108,6 +108,12 @@ pub enum ScriptedTurn {
     /// turn, so the flag is clear at that check and set when the error
     /// comes back.
     CancelsThen(Vec<TurnItem>, AdapterError),
+    /// The provider sets the cancel flag itself with the handle it was
+    /// given when it is asked, and then refuses the turn: the error
+    /// comes back from the ask of the provider itself, before any
+    /// piece of the stream. This is the arm at the provider call, which
+    /// the arms in the stream cannot cover.
+    CancelsAndRefuses(AdapterError),
 }
 
 /// A provider that hands out scripted turns, one per call of `turn`, and
@@ -175,6 +181,10 @@ impl Provider for ScriptedProvider {
             Some(ScriptedTurn::CancelsThen(items, error)) => {
                 cancel.cancel();
                 Ok(scripted(items, Some(error), None))
+            }
+            Some(ScriptedTurn::CancelsAndRefuses(error)) => {
+                cancel.cancel();
+                Err(error)
             }
             Some(ScriptedTurn::Fails(error)) => Err(error),
             None => Err(AdapterError::new("the scripted provider has no turns left")),

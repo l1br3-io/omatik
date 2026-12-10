@@ -1072,6 +1072,26 @@ fn a_cancelled_run_whose_sink_fails_on_the_end_event_ends_failed() {
     }
 }
 
+/// A cancel that lands at the call of the provider itself: the
+/// provider answers the ask of the turn with the cancellation, before
+/// any piece of the stream, and the run ends stopped with the events
+/// of every cancelled run and no error spoken.
+#[test]
+fn a_cancel_that_lands_at_the_provider_call_ends_stopped() {
+    let store = FakeStore::new();
+    let request = plain_request(
+        ScriptedTurn::CancelsAndRefuses(AdapterError::new(String::new())),
+        &store,
+        Vec::new(),
+        None,
+    );
+    let output = block_on(run(request));
+
+    assert_events_match(&store, include_str!("golden/stopped.jsonl"));
+    assert_eq!(output.status, RunStatus::Stopped);
+    assert_eq!(output.failure, None, "no error is spoken");
+}
+
 /// A cancel that comes after `tool.call` leaves nothing from that tool in
 /// the events: the permission was being decided when the flag was set, and
 /// the call does not run.
