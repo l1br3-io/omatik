@@ -171,8 +171,8 @@ impl HookList {
         };
         let mut hooks = Vec::with_capacity(tables.len());
         for (position, table) in tables.into_iter().enumerate() {
-            let table = table.as_table().ok_or(HooksError::BadHooks)?;
-            hooks.push(hook_from_table(table.clone(), hook_number(position))?);
+            let table = table.into_table().ok_or(HooksError::BadHooks)?;
+            hooks.push(hook_from_table(table, hook_number(position))?);
         }
         Ok(Self { hooks })
     }
