@@ -28,6 +28,10 @@ pub struct RunRequest {
     /// The output mode, with the terminal flags `main` found at the
     /// edge.
     pub mode: Mode,
+    /// Whether standard error is a terminal, which `main` finds out
+    /// once, at the edge: the lines it writes there get the same care
+    /// as the lines of text mode.
+    pub err_is_terminal: bool,
     /// What the command line carried for the settings.
     pub flags: Flags,
     /// The run to resume, when there is one.
@@ -151,7 +155,7 @@ pub fn run(
             .as_ref()
             .map(|file| file.warnings.as_slice())
             .unwrap_or(&[]);
-        let _ = write_warnings(&mut std::io::stderr(), warnings);
+        let _ = write_warnings(&mut std::io::stderr(), warnings, request.err_is_terminal);
         assemble(&resolved, file_text.as_ref(), request.mode, environment)?
     };
     let (conversation, resumed) = resumed
@@ -165,9 +169,24 @@ pub fn run(
 ///
 /// # Errors
 /// When the writer cannot take a line.
-fn write_warnings<W: std::io::Write>(err: &mut W, warnings: &[String]) -> std::io::Result<()> {
+fn write_warnings<W: std::io::Write>(
+    err: &mut W,
+    warnings: &[String],
+    err_is_terminal: bool,
+) -> std::io::Result<()> {
     for warning in warnings {
-        writeln!(err, "omatik: {warning}")?;
+        // To a terminal the whole line is escaped, the way the lines of
+        // text mode are: a parse error can name the line of
+        // `omatik.toml` that failed, and a control of direction in it
+        // must not read as something else. A line break and a tab pass,
+        // so a message of a few lines stays a few lines.
+        let line = format!("omatik: {warning}");
+        let line = if err_is_terminal {
+            crate::output::escape_for_terminal(&line).into_owned()
+        } else {
+            line
+        };
+        writeln!(err, "{line}")?;
     }
     Ok(())
 }
@@ -381,6 +400,7 @@ mod tests {
                 "mcp servers are a part this build does not have: the mcp table is ignored"
                     .to_owned(),
             ],
+            false,
         )
         .expect("the line is written");
         assert_eq!(
@@ -394,11 +414,36 @@ mod tests {
         write_warnings(
             &mut buffer,
             &["the first".to_owned(), "the second".to_owned()],
+            false,
         )
         .expect("the lines are written");
         assert_eq!(
             String::from_utf8(buffer).expect("the lines are text"),
             "omatik: the first\nomatik: the second\n"
+        );
+    }
+
+    /// A warning that holds a control of direction or an escape: to a
+    /// terminal both come out written as `\u` and four digits, and to a
+    /// file the bytes are the ones that went in.
+    #[test]
+    fn a_warning_is_escaped_only_to_a_terminal() {
+        let warning = "the mcp line: \u{202e}reversed \u{1b}[31m".to_owned();
+
+        let mut buffer = Vec::new();
+        write_warnings(&mut buffer, &[warning.clone()], true).expect("the line is written");
+        assert_eq!(
+            String::from_utf8(buffer).expect("the line is text"),
+            "omatik: the mcp line: \\u202ereversed \\u001b[31m\n",
+            "to a terminal the controls are written as \\u and four digits"
+        );
+
+        let mut buffer = Vec::new();
+        write_warnings(&mut buffer, &[warning], false).expect("the line is written");
+        assert_eq!(
+            String::from_utf8(buffer).expect("the line is text"),
+            "omatik: the mcp line: \u{202e}reversed \u{1b}[31m\n",
+            "to a file the bytes are the ones that went in"
         );
     }
 }

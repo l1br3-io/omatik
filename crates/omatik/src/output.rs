@@ -267,7 +267,7 @@ const BIDI_CONTROLS: [char; 12] = [
 /// zero-width character and a combining mark pass as they came: they
 /// are part of honest text in some scripts, and they cannot reverse a
 /// line.
-fn escape_for_terminal(text: &str) -> Cow<'_, str> {
+pub fn escape_for_terminal(text: &str) -> Cow<'_, str> {
     let escapes = |character: char| {
         (character.is_control() && character != '\n' && character != '\t')
             || BIDI_CONTROLS.contains(&character)

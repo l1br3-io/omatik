@@ -81,19 +81,32 @@ enum Format {
 
 fn main() -> ExitCode {
     let args = Args::parse();
-    match dispatch(args) {
+    // The edge: whether standard error is a terminal, read once, the
+    // way text mode is told, so the lines this command writes there get
+    // the same care.
+    let err_is_terminal = std::io::stderr().is_terminal();
+    match dispatch(args, err_is_terminal) {
         Ok(code) => code,
         Err(error) => {
             // The error's own text, and not the chain: each error the
-            // dispatch hands back says the whole reason itself.
-            eprintln!("omatik: {error}");
+            // dispatch hands back says the whole reason itself. To a
+            // terminal the line is escaped, the way the lines of text
+            // mode are: the parse error of a broken `omatik.toml`
+            // prints the line of the file that failed, and a control of
+            // direction in it must not read as something else.
+            let line = format!("omatik: {error}");
+            if err_is_terminal {
+                eprintln!("{}", omatik::output::escape_for_terminal(&line));
+            } else {
+                eprintln!("{line}");
+            }
             ExitCode::from(2)
         }
     }
 }
 
 /// Sends one command to its work, with the machine read once, here.
-fn dispatch(args: Args) -> anyhow::Result<ExitCode> {
+fn dispatch(args: Args, err_is_terminal: bool) -> anyhow::Result<ExitCode> {
     match args.command {
         Command::Run {
             prompt,
@@ -123,7 +136,7 @@ fn dispatch(args: Args) -> anyhow::Result<ExitCode> {
             let mode = match format {
                 Format::Text => Mode::Text {
                     out_is_terminal: std::io::stdout().is_terminal(),
-                    err_is_terminal: std::io::stderr().is_terminal(),
+                    err_is_terminal,
                 },
                 Format::Json => Mode::Json,
             };
@@ -131,6 +144,7 @@ fn dispatch(args: Args) -> anyhow::Result<ExitCode> {
                 RunRequest {
                     prompt,
                     mode,
+                    err_is_terminal,
                     flags: Flags {
                         model,
                         base_url,
