@@ -120,11 +120,7 @@ where
     fn take(&self, event: &Event) -> Result<(), AdapterError> {
         match event.kind() {
             Kind::MessageDelta(fields) => {
-                let text = if self.out_is_terminal {
-                    escape_for_terminal(&fields.text)
-                } else {
-                    Cow::Borrowed(fields.text.as_str())
-                };
+                let text = for_stream(&fields.text, self.out_is_terminal);
                 self.write_out(text.as_bytes())
             }
             Kind::ToolCall(fields) => {
@@ -179,11 +175,7 @@ where
     /// # Errors
     /// When the writer cannot take it.
     fn write_err_line(&self, line: &str) -> Result<(), AdapterError> {
-        let line = if self.err_is_terminal {
-            escape_for_terminal(line)
-        } else {
-            Cow::Borrowed(line)
-        };
+        let line = for_stream(line, self.err_is_terminal);
         let mut err = self.err.lock().expect("the err lock holds");
         err.write_all(line.as_bytes())
             .and_then(|()| err.write_all(b"\n"))
@@ -289,9 +281,10 @@ pub fn escape_for_terminal(text: &str) -> Cow<'_, str> {
 }
 
 /// The line a stream gets: escaped when the stream is a terminal, and
-/// the bytes as they came to anything else. The one place the branch
-/// lives; the usage error of `main` and the warnings of the run write
-/// their lines through it, the way the sink does.
+/// the bytes as they came to anything else. Every line omatik writes in
+/// text mode gets its care here: the model's text and the activity
+/// lines in the sink, the warnings of the run, and the usage error of
+/// `main`.
 pub fn for_stream(text: &str, is_terminal: bool) -> Cow<'_, str> {
     if is_terminal {
         escape_for_terminal(text)
