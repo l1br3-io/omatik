@@ -187,7 +187,7 @@ pub fn resolve(
     // when the lookup has it, else `.omatik` under `HOME`, else no home
     // directory. The store hands back no other error for it, and its
     // message is this one.
-    let home = match omatik_store::paths::default_dir(&env_value) {
+    let home = match omatik_store::paths::default_dir(env_value) {
         Ok(home) => home,
         Err(StoreError::NoHomeDirectory) | Err(_) => {
             return Err(SettingsError::NoHomeDirectory);

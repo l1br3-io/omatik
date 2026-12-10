@@ -254,7 +254,7 @@ fn an_ignored_table_is_one_line_on_standard_error_in_both_modes() {
     assert_eq!(outcome.code, 0, "the run completed: {:?}", outcome.stderr);
     let stderr = String::from_utf8(outcome.stderr).expect("the warning is text");
     assert!(
-        stderr.starts_with(&warning),
+        stderr.starts_with(warning),
         "the line comes before everything else: {stderr:?}"
     );
     assert!(
