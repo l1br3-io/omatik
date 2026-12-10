@@ -12,13 +12,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// A fresh temporary directory, removed when the value drops.
 ///
 /// It is made in the directory that holds the test binary: the parent
-/// of what `current_exe()` gives. That directory is cargo's,
-/// made for the files of the build, whatever the target directory is
-/// called, and `cargo clean` takes it away with the rest. The test
-/// binary usually sits in the workspace's `target/`, under
-/// `debug/deps`, unless cargo's target directory is set somewhere
-/// else. No variable of the machine is read (`tasks/tools.md`, task
-/// tl-1; the owner's ruling of 2026-12-10).
+/// of what `current_exe()` gives, the directory cargo built the test
+/// binary in, under the workspace's `target/` unless the target
+/// directory is set somewhere else. That directory is cargo's, made
+/// for the files of the build, and `cargo clean` takes it away with
+/// the rest. No variable of the machine is read (`tasks/tools.md`,
+/// task tl-1; the owner's ruling of 2026-12-10).
 pub struct TestDir {
     path: PathBuf,
 }
@@ -28,8 +27,10 @@ impl TestDir {
     ///
     /// # Panics
     ///
-    /// When the test binary's path is not known, or has no parent
-    /// directory, the helper says so.
+    /// When the test binary's path is not known; when it has no parent
+    /// directory; when a directory cannot be created for another
+    /// reason than its name being taken already; or when a thousand
+    /// names are taken already, the helper says so.
     pub fn new() -> Self {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let path = take_free_dir(next_candidate(&COUNTER), || next_candidate(&COUNTER));
@@ -96,15 +97,24 @@ fn next_candidate(counter: &AtomicU64) -> PathBuf {
 /// so a name that exists is never used.
 fn take_free_dir(first: PathBuf, mut next: impl FnMut() -> PathBuf) -> PathBuf {
     let tries = 1_000;
-    let mut candidate = first;
+    let mut candidate = first.clone();
     for _ in 0..tries {
         match std::fs::create_dir(&candidate) {
             Ok(()) => return candidate,
             Err(error) if error.kind() == ErrorKind::AlreadyExists => candidate = next(),
-            Err(error) => panic!("a fresh temporary directory is created: {error}"),
+            Err(error) => panic!(
+                "a fresh temporary directory is created at {}: {error}",
+                candidate.display()
+            ),
         }
     }
-    panic!("{tries} names for a fresh temporary directory were taken already");
+    // Every candidate sits in one folder, so the first name's folder is
+    // the folder the thousand names were tried in.
+    let folder = first
+        .parent()
+        .map(|folder| folder.display().to_string())
+        .unwrap_or_else(|| "a folder with no name of its own".to_owned());
+    panic!("{tries} names for a fresh temporary directory in {folder} were taken already");
 }
 
 /// Runs one future to its end. The crate has no runtime of its own; a
@@ -156,5 +166,26 @@ mod tests {
             dir.path(),
             beside
         );
+    }
+
+    /// A create error that is not a taken name panics with the path
+    /// it tried: a candidate inside a file cannot be made, and the
+    /// panic names it.
+    #[test]
+    #[should_panic(expected = "omatik-tools-blocked-0")]
+    fn a_create_error_that_is_not_a_taken_name_names_the_path_it_tried() {
+        /// Removes its file when the test unwinds past it.
+        struct RemoveOnDrop(std::path::PathBuf);
+        impl Drop for RemoveOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let beside = binary_dir();
+        let file = beside.join(format!("omatik-tools-not-a-dir-{}", std::process::id()));
+        std::fs::write(&file, "").expect("the test's own file is written");
+        let _guard = RemoveOnDrop(file.clone());
+        let candidate = file.join("omatik-tools-blocked-0");
+        take_free_dir(candidate.clone(), || candidate.clone());
     }
 }
