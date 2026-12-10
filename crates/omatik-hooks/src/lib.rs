@@ -133,11 +133,24 @@ impl omatik_core::adapter::Hooks for Hooks {
             hooks
                 .iter()
                 .zip(ran)
-                .map(|(hook, outcome)| HookOutcome {
-                    hook: hook.command.clone(),
-                    blocked: outcome.blocked,
-                    error: outcome.reason,
-                    duration_ms: outcome.duration_ms,
+                .map(|(hook, outcome)| {
+                    // Exit 2 can only block at before_tool: at a moment
+                    // that cannot block, it is an error, and the hook's
+                    // own text is the error.
+                    let blocked = outcome.blocked && moment == Moment::BeforeTool;
+                    let error = match outcome.reason {
+                        Some(reason) => Some(reason),
+                        None if outcome.blocked && !blocked => {
+                            Some(String::from("the hook exited with status 2"))
+                        }
+                        None => None,
+                    };
+                    HookOutcome {
+                        hook: hook.command.clone(),
+                        blocked,
+                        error,
+                        duration_ms: outcome.duration_ms,
+                    }
                 })
                 .collect()
         })
@@ -356,6 +369,31 @@ mod tests {
         assert!(
             !dir.file("which.txt").exists(),
             "the second hook wrote nothing"
+        );
+    }
+
+    /// Exit 2 at a moment that cannot block is an error: `blocked` is
+    /// false, and the hook's own text is the error, so `hook.ran` says
+    /// the truth.
+    #[test]
+    fn exit_two_at_a_moment_that_cannot_block_is_an_error() {
+        let dir = TestDir::new();
+        let list = HookList::parse(
+            "[[hooks]]\nevent = \"run_started\"\ncommand = \"echo no way >&2; exit 2\"\n",
+        )
+        .expect("the hooks parse");
+        let hooks = Hooks::new(list, Vec::new(), RUN, dir.path().display().to_string());
+        let outcomes = block_on(hooks.run(Moment::RunStarted, None, Cancel::new()));
+        assert_eq!(outcomes.len(), 1, "the one hook ran");
+        let first = outcomes.first().expect("the one outcome");
+        assert!(
+            !first.blocked,
+            "exit 2 at run_started is an error, never a block: {first:?}"
+        );
+        assert_eq!(
+            first.error.as_deref(),
+            Some("no way"),
+            "the hook's own text is the error: {first:?}"
         );
     }
 }
