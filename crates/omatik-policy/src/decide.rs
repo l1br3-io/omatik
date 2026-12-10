@@ -136,11 +136,20 @@ fn judged_path_texts(request: &CallRequest, working_directory: &str) -> Vec<Opti
 /// the disk can read is found — `canonicalize` of the whole text,
 /// then of the text without its last part, and so on, one lookup per
 /// part, with no cap that gives up — and the real path is that start's
-/// real path with the parts cut off joined on. The answer is `None`
-/// only when no start can be read at all, or when the text is not
-/// valid as a path. The lookup is a few calls of the system on a local
-/// file system, and `decide` is synchronous: the cost, once per call
-/// with a path, is accepted.
+/// real path with the parts cut off joined on. When the disk cannot
+/// read a start and that start is itself a link — seen with
+/// `symlink_metadata`, which does not follow — the lookup follows the
+/// link: the new text is the link's target when that is absolute, or
+/// the link's folder with the target joined on when it is relative,
+/// and the parts that were cut off are joined on after it, and the
+/// same lookup runs on the new text, so a link behind a link is read
+/// too. At most 40 links are followed — the kernel's own limit is
+/// lower: 32 on macOS, 40 on Linux — and past that the answer is
+/// `None`, as it is when a link's target is not UTF-8. The answer is
+/// `None` also when no start can be read at all, or when the text is
+/// not valid as a path. The lookup is a few calls of the system on a
+/// local file system, and `decide` is synchronous: the cost, once per
+/// call with a path, is accepted.
 fn real_path_text(path: &str, working_directory: &str) -> Option<String> {
     // An absolute path joins onto nothing. A relative one is joined
     // onto the working directory as it really is; when that cannot be
@@ -155,7 +164,7 @@ fn real_path_text(path: &str, working_directory: &str) -> Option<String> {
     };
     // The path as the call gives it, dots included. It is never
     // resolved on paper: the disk walks it, link by link.
-    let joined = if path.starts_with('/') {
+    let mut joined = if path.starts_with('/') {
         String::from(path)
     } else {
         format!("{base}/{path}")
@@ -167,8 +176,11 @@ fn real_path_text(path: &str, working_directory: &str) -> Option<String> {
     // The longest start of the joined text the disk can read: the
     // whole text first, then the text without its last part, and so
     // on. Each failed lookup cuts one part, so there are never more
-    // lookups than the text has parts, and nothing gives up early.
+    // lookups than the text has parts, and nothing gives up early. A
+    // start that is itself a link the disk cannot read is followed
+    // instead of cut, and the lookup starts over on the new text.
     let mut end = joined.len();
+    let mut links = 0;
     loop {
         let text = joined
             .get(..end)
@@ -180,6 +192,21 @@ fn real_path_text(path: &str, working_directory: &str) -> Option<String> {
                 .expect("a boundary at a slash is a character boundary");
             return Some(format!("{real}{rest}"));
         }
+        let rest = joined
+            .get(end..)
+            .expect("a boundary at a slash is a character boundary");
+        // When the start is itself a link, the disk cannot read it
+        // because its target is not there: follow the link, and run
+        // the same lookup on the new text.
+        if let Some(next) = followed_link(text, rest) {
+            links += 1;
+            if links > 40 {
+                return None;
+            }
+            joined = next;
+            end = joined.len();
+            continue;
+        }
         end = match text.rfind('/') {
             // "/part" is cut to the root: the last start there is.
             Some(0) if end > 1 => 1,
@@ -189,6 +216,35 @@ fn real_path_text(path: &str, working_directory: &str) -> Option<String> {
             // start can be read at all.
             _ => return None,
         };
+    }
+}
+
+/// The text to look up next when `text` cannot be read and is itself
+/// a link, with `rest` the parts that were cut off after it: the
+/// link's target when that is absolute, or the link's folder with the
+/// target joined on when it is relative, and the parts cut off joined
+/// on after. `None` when `text` is not a link, when its target cannot
+/// be read, or when the target is not UTF-8.
+fn followed_link(text: &str, rest: &str) -> Option<String> {
+    let is_link = std::fs::symlink_metadata(text)
+        .ok()?
+        .file_type()
+        .is_symlink();
+    if !is_link {
+        return None;
+    }
+    let target = std::fs::read_link(text).ok()?.to_str()?.to_owned();
+    if target.starts_with('/') {
+        return Some(format!("{target}{rest}"));
+    }
+    match text.rfind('/') {
+        Some(at) => {
+            let folder = text
+                .get(..at)
+                .expect("a boundary at a slash is a character boundary");
+            Some(format!("{folder}/{target}{rest}"))
+        }
+        None => Some(format!("{target}{rest}")),
     }
 }
 
@@ -958,6 +1014,119 @@ mod tests {
             policy.decide(&call("write_file", &[("path", "l/new/victim")]), false),
             Decision::Deny {
                 reason: String::from("denied by rule 2")
+            }
+        );
+    }
+
+    /// The round of a link whose target is not there yet: a working
+    /// directory `wd7`, and a folder `out7` beside it that the rules
+    /// deny, with nothing made inside `out7`. The folder is not named
+    /// `out`, because that is the name of a folder cargo puts build
+    /// files in, and a rule of `out7` must not match one.
+    #[cfg(unix)]
+    fn dangling_round(dir: &TestDir) -> Policy {
+        let wd = dir.file("wd7");
+        std::fs::create_dir(&wd).expect("the working directory is made");
+        let out = dir.file("out7");
+        std::fs::create_dir(&out).expect("the folder beside it is made");
+        Policy::parse(
+            "[[rules]]\ntool = \"write_file\"\npath = \"**/wd7/**\"\ndecision = \"allow\"\n\n[[rules]]\ntool = \"write_file\"\npath = \"**/out7/**\"\ndecision = \"deny\"",
+        )
+        .expect("a good file")
+        .with_working_directory(wd.to_str().expect("a text path"))
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_link_to_a_file_not_there_yet_in_a_denied_folder_is_denied() {
+        // The link's target is missing, so `canonicalize` cannot read
+        // the link: judged on the link's own name alone, the call is
+        // allowed — and `write_file` opens with `create(true)`, so the
+        // write would create the file in the denied folder. Judged by
+        // where the link points, it is denied.
+        let dir = TestDir::new();
+        let policy = dangling_round(&dir);
+        std::os::unix::fs::symlink(
+            dir.file("out7").join("victim"),
+            dir.file("wd7").join("dangling"),
+        )
+        .expect("the link is made");
+        assert_eq!(
+            policy.decide(&call("write_file", &[("path", "dangling")]), false),
+            Decision::Deny {
+                reason: String::from("denied by rule 2")
+            }
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_relative_link_to_a_file_not_there_yet_in_a_denied_folder_is_denied() {
+        // The same, with the target spelled `..` out of the working
+        // directory: a relative target is joined onto the link's own
+        // folder, and the lookup starts over on the new text.
+        let dir = TestDir::new();
+        let policy = dangling_round(&dir);
+        std::os::unix::fs::symlink("../out7/victim", dir.file("wd7").join("dangling"))
+            .expect("the link is made");
+        assert_eq!(
+            policy.decide(&call("write_file", &[("path", "dangling")]), false),
+            Decision::Deny {
+                reason: String::from("denied by rule 2")
+            }
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_link_to_a_file_not_there_yet_inside_the_working_directory_is_allowed() {
+        // The lookup follows the link and judges the name behind it,
+        // which the allow names too: the call stays allowed.
+        let dir = TestDir::new();
+        let policy = dangling_round(&dir);
+        std::os::unix::fs::symlink("newfile", dir.file("wd7").join("dangling"))
+            .expect("the link is made");
+        assert_eq!(
+            policy.decide(&call("write_file", &[("path", "dangling")]), false),
+            Decision::Allow {
+                allowed_by: AllowedBy::Rule
+            }
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_link_behind_a_link_to_a_denied_folder_is_denied() {
+        // `dangling` points at `second`, and `second` at the denied
+        // folder: the lookup follows one link and runs again on the
+        // new text, so the link behind it is read too.
+        let dir = TestDir::new();
+        let policy = dangling_round(&dir);
+        std::os::unix::fs::symlink("second", dir.file("wd7").join("dangling"))
+            .expect("the first link is made");
+        std::os::unix::fs::symlink("../out7/victim", dir.file("wd7").join("second"))
+            .expect("the second link is made");
+        assert_eq!(
+            policy.decide(&call("write_file", &[("path", "dangling")]), false),
+            Decision::Deny {
+                reason: String::from("denied by rule 2")
+            }
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_link_that_points_at_itself_is_judged_once_on_its_own_name() {
+        // The lookup follows the link, meets the same text again, and
+        // stops at the cap of links: the answer is none, and the call
+        // is judged once, on the text as given.
+        let dir = TestDir::new();
+        let policy = dangling_round(&dir);
+        std::os::unix::fs::symlink("loop", dir.file("wd7").join("loop")).expect("the link is made");
+        assert_eq!(
+            policy.decide(&call("write_file", &[("path", "loop")]), false),
+            Decision::Allow {
+                allowed_by: AllowedBy::Rule
             }
         );
     }

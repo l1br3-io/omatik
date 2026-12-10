@@ -82,7 +82,9 @@ link changes nothing; only a link the call's own path goes through can.
 When the file is not there yet — a call about to write it — the deepest
 folder of the path that is there is judged the same way, with the rest
 of the path joined on: a folder made behind a link is judged where the
-link leads, not where the text stands. On macOS `/tmp` and `/var` are
+link leads, not where the text stands. A link whose target is not there
+yet is judged by where it points, so a write that would create the file
+there is denied there. On macOS `/tmp` and `/var` are
 links themselves (`/tmp` points at `/private/tmp`, `/var` at
 `/private/var`), and the real path is judged too, so an allow written
 under `/tmp` does not allow: a rule goes under the real path.
