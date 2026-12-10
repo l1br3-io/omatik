@@ -91,10 +91,15 @@ pub struct Sandbox {
 /// Makes a fresh working directory and a fresh home directory.
 pub fn sandbox() -> Sandbox {
     let dir = TestDir::new();
-    let work = dir.path().join("work");
+    let mut work = dir.path().join("work");
     let home = dir.path().join("home");
     std::fs::create_dir_all(&work).expect("the work directory is made");
     std::fs::create_dir_all(&home).expect("the home directory is made");
+    // The kernel spells the work directory with its links resolved, and
+    // that is the spelling the binary answers with in its events: the
+    // tests get the canonical form, so a target directory reached
+    // through a link still matches what a run wrote.
+    work = std::fs::canonicalize(&work).expect("the work directory has a canonical form");
     Sandbox {
         _dir: dir,
         work,
