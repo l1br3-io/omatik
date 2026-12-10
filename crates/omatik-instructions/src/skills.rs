@@ -152,13 +152,13 @@ fn value_at<'a, I: Iterator<Item = &'a str>>(
 }
 
 /// The value of one front-matter line, or none when there is no value:
-/// the text trimmed, one pair of quotes taken off, and an empty remainder
-/// left out.
+/// the text trimmed, one pair of quotes taken off when the text between
+/// them holds no quote of its own kind, and an empty remainder left out.
 fn value_of(value: &str) -> Option<String> {
     let value = value.trim();
     let quoted = value.len() >= 2
-        && ((value.starts_with('"') && value.ends_with('"'))
-            || (value.starts_with('\'') && value.ends_with('\'')));
+        && ((value.starts_with('"') && value.ends_with('"') && no_quote_inside(value, '"'))
+            || (value.starts_with('\'') && value.ends_with('\'') && no_quote_inside(value, '\'')));
     let taken = match quoted {
         true => value.get(1..value.len().saturating_sub(1)).unwrap_or(""),
         false => value,
@@ -168,6 +168,15 @@ fn value_of(value: &str) -> Option<String> {
         true => None,
         false => Some(taken.to_owned()),
     }
+}
+
+/// Whether the text between the first and the last character of
+/// `value` holds no quote of its own kind: one pair around text, and
+/// nothing else.
+fn no_quote_inside(value: &str, quote: char) -> bool {
+    value
+        .get(1..value.len().saturating_sub(1))
+        .is_some_and(|inner| !inner.contains(quote))
 }
 
 /// Whether a value opens a block: `>` or `|`, with or without a `-` or
@@ -362,6 +371,34 @@ mod tests {
             found,
             vec![format!("- the folded name ({})", path.display())],
             "the block under the name: {found:?}"
+        );
+    }
+
+    /// Quotes come off only as one pair around the text: a value whose
+    /// inside holds a quote of its own kind is not one pair, and is
+    /// listed as written.
+    #[test]
+    fn quotes_come_off_only_as_one_pair_around_the_text() {
+        let dir = TestDir::new();
+        let root = dir.file("root");
+        let double = skill(
+            &root,
+            "double",
+            b"---\nname: double\ndescription: \"a\" extra\"\n---\n\nbody\n",
+        );
+        let single = skill(
+            &root,
+            "single",
+            b"---\nname: single\ndescription: 'it's'\n---\n\nbody\n",
+        );
+        let found = list(&[root]);
+        assert_eq!(
+            found,
+            vec![
+                format!("- double: \"a\" extra\" ({})", double.display()),
+                format!("- single: 'it's' ({})", single.display()),
+            ],
+            "as written: {found:?}"
         );
     }
 
