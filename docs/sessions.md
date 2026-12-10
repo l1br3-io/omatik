@@ -67,7 +67,8 @@ skips it, and reading or appending refuses it rather than following it.
 - The latest run that started in a directory, for `omatik run --continue`,
   which picks up the conversation the earlier run ended with. A run that
   was resumed itself brings the runs it continues along, oldest first;
-  a run of that line which the store no longer has ends it there.
+  a run of that line which the store no longer has ends it there, and
+  so does a line edited into a loop.
 - One run's events, in order, whatever kinds they are. An event kind from a
   newer omatik comes back as that unknown kind, whole, so a session written
   today still reads completely tomorrow.

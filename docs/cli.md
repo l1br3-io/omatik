@@ -49,7 +49,7 @@ working directory. With both flags, the run `--resume` names is the one
 that continues. A run that cannot be found is a usage error. A run
 that was resumed itself brings the runs it continues along, oldest
 first; a run of that line which the store no longer has ends it
-there.
+there, and so does a line edited into a loop.
 
 ## Text mode
 
