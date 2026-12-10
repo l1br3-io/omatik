@@ -1340,38 +1340,51 @@ mod tests {
     /// The command gets exactly the environment the host hands the
     /// tool. That `env_clear()` is what keeps anything else out is held
     /// in a child test process the parent starts with an empty
-    /// environment and the canary alone: everything the child sees was
-    /// built by the test, so no path of this test, green or red, prints
-    /// a variable of this machine, and a machine whose environment is
-    /// not UTF-8 does not matter.
+    /// environment and the canary alone, running the helper through
+    /// `--ignored`, so a plain run of the suite reads nothing of any
+    /// environment: everything the child sees was built by the test, so
+    /// no path of this test, green or red, prints a variable of this
+    /// machine, and a machine whose environment is not UTF-8 does not
+    /// matter. The parent also checks libtest's own line that says one
+    /// test passed, so a child that runs zero tests cannot pass.
     #[test]
     fn a_command_gets_only_the_handed_environment() {
         let exe = std::env::current_exe().expect("the test binary is known");
         let ran = std::process::Command::new(exe)
             .arg("--exact")
             .arg("shell::tests::helper_a_command_does_not_see_the_harness_canary")
+            .arg("--ignored")
             .env_clear()
             .env(CANARY_NAME, "marker")
             .output()
             .expect("the child test process runs");
-        assert!(
-            ran.status.success(),
-            "the helper failed loudly: {}{}",
+        let child_output = format!(
+            "{}{}",
             String::from_utf8_lossy(&ran.stdout),
             String::from_utf8_lossy(&ran.stderr)
+        );
+        assert!(
+            ran.status.success(),
+            "the helper failed loudly: {child_output}"
+        );
+        assert!(
+            child_output.contains("1 passed; 0 failed"),
+            "the child did not run the helper; libtest's line must say one test passed: {child_output}"
         );
     }
 
     /// The helper half of `a_command_gets_only_the_handed_environment`.
-    /// It tells it is the child the parent started by a plain
-    /// `/usr/bin/env` of its own, which inherits this process's
-    /// environment: the canary in its output means this process is the
-    /// child, whose environment the parent built. Without the canary
-    /// this is a plain run of the suite, and there is nothing to hold.
-    /// No variable of the environment is read through the library's
-    /// functions, and no environment but the one the test built is ever
-    /// printed.
+    /// It is ignored, so a plain run of the suite runs nothing of it:
+    /// it runs only as the child its parent starts with `--ignored`.
+    /// It tells it is the child by a plain `/usr/bin/env` of its own,
+    /// which inherits this process's environment: the canary in its
+    /// output means this process is the child, whose environment the
+    /// parent built. Asked for alone, the listing holds no canary,
+    /// nothing is printed, and the helper returns at once. No variable
+    /// of the environment is read through the library's functions, and
+    /// no environment but the one the test built is ever printed.
     #[test]
+    #[ignore = "runs only as the child of a_command_gets_only_the_handed_environment"]
     fn helper_a_command_does_not_see_the_harness_canary() {
         let own = std::process::Command::new("/usr/bin/env")
             .output()
@@ -1408,11 +1421,12 @@ mod tests {
             "the handed variable arrives: {}",
             outcome.output
         );
+        // No command output in the message: even if the parent's
+        // `env_clear()` were dropped one day, a red run would print the
+        // sentence alone and nothing of any environment.
         assert!(
             !outcome.output.contains(canary_line),
-            "THE CANARY LEAKED INTO THE COMMAND: {} contains {}",
-            outcome.output,
-            canary_line
+            "the harness canary came through into the command's environment"
         );
     }
 
