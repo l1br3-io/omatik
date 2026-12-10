@@ -153,7 +153,7 @@ const DEFAULT_MAX_TURNS: u32 = 50;
 /// # Errors
 /// `SettingsError::NoModel` when no model is set anywhere, and
 /// `SettingsError::NoHomeDirectory` when neither `OMATIK_HOME` nor
-/// `HOME` is set.
+/// `HOME` has a value.
 pub fn resolve(
     flags: &Flags,
     file: &FileSettings,

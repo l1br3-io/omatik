@@ -175,11 +175,11 @@ fn write_warnings<W: std::io::Write>(
     err_is_terminal: bool,
 ) -> std::io::Result<()> {
     for warning in warnings {
-        // To a terminal the whole line is escaped, the way the lines of
-        // text mode are: a parse error can name the line of
-        // `omatik.toml` that failed, and a control of direction in it
-        // must not read as something else. A line break and a tab pass,
-        // so a message of a few lines stays a few lines.
+        // To a terminal the whole line is escaped, which is the care
+        // every line omatik writes there takes: a warning may quote a
+        // file one day, and a control of direction in it must not read
+        // as something else. A line break and a tab pass, so a message
+        // of a few lines stays a few lines.
         let line = format!("omatik: {warning}");
         let line = if err_is_terminal {
             crate::output::escape_for_terminal(&line).into_owned()
