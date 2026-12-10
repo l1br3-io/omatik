@@ -241,6 +241,7 @@ fn block<'a, I: Iterator<Item = &'a str>>(lines: &mut std::iter::Peekable<I>) ->
 #[cfg(test)]
 mod tests {
     use super::list;
+    use crate::agents_md::CAP;
     use crate::find;
     use crate::testdir::{TestDir, a_range_with_a_middle_link};
     use std::path::{Path, PathBuf};
@@ -673,6 +674,48 @@ mod tests {
             found,
             Vec::<String>::new(),
             "the broken folder is not listed: {found:?}"
+        );
+    }
+
+    /// A front matter that runs past the cap before its closing marker
+    /// is not used: the head holds no second marker, and the skill is
+    /// listed with its folder's name and no description.
+    #[test]
+    fn a_front_matter_past_the_cap_is_not_used() {
+        let dir = TestDir::new();
+        let root = dir.file("root");
+        let mut file = b"---\nname: past\ndescription: ".to_vec();
+        file.extend_from_slice(&[b'a'; CAP]);
+        file.extend_from_slice(b"\n---\n\nbody\n");
+        let path = skill(&root, "past", &file);
+
+        let found = list(&[root]);
+        assert_eq!(
+            found,
+            vec![format!("- past ({})", path.display())],
+            "the folder's name, no description: {found:?}"
+        );
+    }
+
+    /// The edge the extra byte holds: a front matter whose closing
+    /// marker ends on the last byte of the head is found, and the
+    /// skill is listed with its description.
+    #[test]
+    fn a_closing_marker_on_the_extra_byte_is_found() {
+        let dir = TestDir::new();
+        let root = dir.file("root");
+        let mut file = b"---\nname: edge\ndescription: the edge one.\n".to_vec();
+        let filler = CAP + 1 - file.len() - 4;
+        file.extend_from_slice(&vec![b'a'; filler]);
+        file.extend_from_slice(b"\n---");
+        assert_eq!(file.len(), CAP + 1, "the marker ends on the extra byte");
+        let path = skill(&root, "edge", &file);
+
+        let found = list(&[root]);
+        assert_eq!(
+            found,
+            vec![format!("- edge: the edge one. ({})", path.display())],
+            "the marker within the head: {found:?}"
         );
     }
 }
