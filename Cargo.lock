@@ -510,6 +510,7 @@ dependencies = [
  "anyhow",
  "clap",
  "omatik-core",
+ "omatik-hooks",
  "omatik-instructions",
  "omatik-policy",
  "omatik-provider-openai",
@@ -535,6 +536,15 @@ dependencies = [
 [[package]]
 name = "omatik-hooks"
 version = "0.1.0"
+dependencies = [
+ "libc",
+ "omatik-core",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "toml",
+]
 
 [[package]]
 name = "omatik-instructions"

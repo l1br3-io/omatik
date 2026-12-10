@@ -145,6 +145,10 @@ pub fn run(
         None
     };
 
+    // The run's id is made once, before the agent is put together, and
+    // handed to both the hooks' JSON and the run itself, so a hook sees
+    // the id the run's events carry.
+    let run_id = RunId::random();
     let agent = {
         // Each warning of the policy file is one line on standard
         // error, before the run's first event; every usage error above
@@ -162,12 +166,20 @@ pub fn run(
             request.mode,
             request.err_is_terminal,
             environment,
+            &run_id,
         )?
     };
     let (conversation, resumed) = resumed
         .map(|(id, conversation)| (conversation, Some(id)))
         .unwrap_or_else(|| (Vec::new(), None));
-    run_agent(agent, &prompt, &working_directory, conversation, resumed)
+    run_agent(
+        agent,
+        &prompt,
+        &working_directory,
+        conversation,
+        resumed,
+        run_id,
+    )
 }
 
 /// Writes each warning of the policy file as one line on `err`,
@@ -268,6 +280,7 @@ fn run_agent(
     working_directory: &Path,
     conversation: Vec<Message>,
     resumed: Option<RunId>,
+    run: RunId,
 ) -> Result<ExitCode, RunError> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -283,7 +296,7 @@ fn run_agent(
         conversation,
         resumed,
         prompt: prompt.to_owned(),
-        run: RunId::random(),
+        run,
         cwd: working_directory.display().to_string(),
         model: agent.model,
         turn_limit: agent.turn_limit,

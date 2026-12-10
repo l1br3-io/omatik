@@ -991,6 +991,75 @@ fn the_last_status(text: &str) -> String {
         .to_owned()
 }
 
+/// A run that fails still asks its hook at the end: the hook at
+/// `run_finished` runs before the fatal `error`, the run's last state
+/// is `failed` with exit 1, and the hook's own file holds the words it
+/// wrote.
+#[test]
+fn a_run_that_fails_still_asks_the_hook_at_its_end() {
+    let world = sandbox();
+    std::fs::write(
+        world.work.join("omatik.toml"),
+        "[[hooks]]\nevent = \"run_finished\"\ncommand = \"echo finished >> seen.txt\"\n",
+    )
+    .expect("the file is written");
+    let server = start_server();
+    drop(server);
+    let base_url = an_empty_address();
+    let outcome = run_binary(
+        &[
+            "run",
+            "--format",
+            "json",
+            "--model",
+            "test-model",
+            "--base-url",
+            &base_url,
+            "Say hello.",
+        ],
+        &[],
+        &world.work,
+        &world.home,
+        b"",
+    );
+    assert_eq!(outcome.code, 1, "the run failed");
+    let stdout = String::from_utf8(outcome.stdout).expect("the events are text");
+    let all = events(&stdout);
+    let hook_ran = event_of(&all, "hook.ran").expect("the hook.ran event");
+    assert_eq!(
+        hook_ran.get("event"),
+        Some(&serde_json::Value::from("run-finished")),
+        "the hook ran at the run's end: {hook_ran}"
+    );
+    // The hook ran before the fatal error, in the order of the lines.
+    let kind = |value: &serde_json::Value| {
+        value
+            .get("kind")
+            .and_then(serde_json::Value::as_str)
+            .expect("an event line names its kind")
+            .to_owned()
+    };
+    let hook_line = all
+        .iter()
+        .position(|value| kind(value) == "hook.ran")
+        .expect("the hook.ran line");
+    let error_line = all
+        .iter()
+        .position(|value| kind(value) == "error")
+        .expect("the fatal error line");
+    assert!(
+        hook_line < error_line,
+        "the hook ran before the error: hook at {hook_line}, error at {error_line}"
+    );
+    assert_eq!(
+        the_last_status(&stdout),
+        "failed",
+        "the run's last state is failed"
+    );
+    let seen = std::fs::read_to_string(world.work.join("seen.txt")).expect("the hook wrote");
+    assert_eq!(seen, "finished\n", "the hook's own file holds its words");
+}
+
 /// Case 5, nothing at the address: exit 1, and the last event says
 /// failed. The error event is in the events before the end.
 #[test]
@@ -1771,5 +1840,238 @@ fn a_skill_is_listed_in_the_system_prompt_and_read_file_returns_its_text() {
     assert!(
         output.contains("Say hello kindly."),
         "the tool result holds the skill's text: {output:?}"
+    );
+}
+
+/// A `before_tool` hook that exits 2 blocks a call the policy allowed:
+/// the call is a `read_file`, which the default allows. The exit code
+/// is 3, the events hold `hook.ran` with `blocked: true` and then
+/// `tool.denied` with `by: "hook"`, and the model's next ask holds the
+/// hook's own text as the tool result.
+#[test]
+fn a_before_tool_hook_that_blocks_an_allowed_call_denies_it() {
+    let world = sandbox();
+    std::fs::write(
+        world.work.join("omatik.toml"),
+        "[[hooks]]\nevent = \"before_tool\"\ncommand = \"echo no way >&2; exit 2\"\n",
+    )
+    .expect("the file is written");
+    std::fs::write(world.work.join("notes.txt"), "the notes").expect("the notes are written");
+    let server = start_server();
+    server.script(tool_call_stream(
+        "call_1",
+        "read_file",
+        r#"{"path":"notes.txt"}"#,
+    ));
+    server.script(text_stream("Skipping it."));
+    let args = json_run(&server, "Read the notes.");
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let outcome = run_binary(&refs, &[], &world.work, &world.home, b"");
+    assert_eq!(outcome.code, 3, "a call was denied: {:?}", outcome.stderr);
+    let all = events(&String::from_utf8(outcome.stdout).expect("the events are text"));
+    let hook_ran = event_of(&all, "hook.ran").expect("the hook.ran event");
+    assert_eq!(
+        hook_ran.get("blocked"),
+        Some(&serde_json::Value::from(true)),
+        "the hook blocked: {hook_ran}"
+    );
+    assert_eq!(
+        hook_ran.get("error"),
+        Some(&serde_json::Value::from("no way")),
+        "the hook's own text is in the event: {hook_ran}"
+    );
+    let denied = event_of(&all, "tool.denied").expect("the tool.denied event");
+    assert_eq!(
+        denied.get("by"),
+        Some(&serde_json::Value::from("hook")),
+        "a hook denied the call: {denied}"
+    );
+    assert_eq!(
+        denied.get("reason"),
+        Some(&serde_json::Value::from("no way")),
+        "the reason is the hook's own text: {denied}"
+    );
+    // The model's next ask holds the hook's own text as the tool
+    // result.
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2, "the call, then the result going back");
+    let asked = String::from_utf8(requests[1].body.clone()).expect("the body is text");
+    assert!(
+        asked.contains("no way"),
+        "the hook's text is in what the model is asked: {asked}"
+    );
+}
+
+/// A hook that exits 1 is reported in `hook.ran`, and the tool runs.
+/// The hook says, in fixed words to a file, whether each key variable
+/// is set - by `${name+x}`, so a variable set to an empty value is
+/// still set - and the run is handed both keys in its environment, and
+/// the hook says of both that it is not. No environment value is
+/// printed.
+#[test]
+fn an_exit_one_hook_is_reported_the_tool_runs_and_the_keys_are_not_handed_on() {
+    let world = sandbox();
+    std::fs::write(
+        world.work.join("omatik.toml"),
+        r#"[[hooks]]
+event = "before_tool"
+command = "if [ -z \"${OMATIK_API_KEY+x}\" ]; then echo OMATIK_UNSET >> seen.txt; else echo OMATIK_SET >> seen.txt; fi; if [ -z \"${OPENAI_API_KEY+x}\" ]; then echo OPENAI_UNSET >> seen.txt; else echo OPENAI_SET >> seen.txt; fi; exit 1"
+"#,
+    )
+    .expect("the file is written");
+    std::fs::write(world.work.join("notes.txt"), "the notes").expect("the notes are written");
+    let server = start_server();
+    server.script(tool_call_stream(
+        "call_1",
+        "read_file",
+        r#"{"path":"notes.txt"}"#,
+    ));
+    server.script(text_stream("Read it."));
+    let args = json_run(&server, "Read the notes.");
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let environment = vec![
+        (
+            "OMATIK_API_KEY".to_owned(),
+            "the-omatik-key-value".to_owned(),
+        ),
+        (
+            "OPENAI_API_KEY".to_owned(),
+            "the-openai-key-value".to_owned(),
+        ),
+    ];
+    let outcome = run_binary(&refs, &environment, &world.work, &world.home, b"");
+    assert_eq!(outcome.code, 0, "the run completed: {:?}", outcome.stderr);
+    let all = events(&String::from_utf8(outcome.stdout).expect("the events are text"));
+    let hook_ran = event_of(&all, "hook.ran").expect("the hook.ran event");
+    assert_eq!(
+        hook_ran.get("blocked"),
+        Some(&serde_json::Value::from(false)),
+        "exit 1 is never a block: {hook_ran}"
+    );
+    let error = hook_ran
+        .get("error")
+        .and_then(serde_json::Value::as_str)
+        .expect("exit 1 is an error");
+    assert!(error.contains("status 1"), "{error}");
+    assert!(
+        event_of(&all, "tool.result").is_some(),
+        "the tool ran: the result is in the events"
+    );
+    // The hook saw neither key variable, in its own fixed words. The
+    // values the run was handed are nowhere in what it wrote.
+    let seen = std::fs::read_to_string(world.work.join("seen.txt")).expect("the hook reported");
+    assert_eq!(
+        seen, "OMATIK_UNSET\nOPENAI_UNSET\n",
+        "neither key variable is handed on: {seen:?}"
+    );
+}
+
+/// A mistake in a `[[hooks]]` table is exit 2 before anything runs,
+/// and the line names the hook.
+#[test]
+fn a_mistake_in_the_hooks_table_exits_two_naming_the_hook() {
+    let world = sandbox();
+    std::fs::write(
+        world.work.join("omatik.toml"),
+        "[[hooks]]\nevent = \"whenever\"\ncommand = \"echo x\"\n",
+    )
+    .expect("the file is written");
+    let outcome = run_binary(
+        &["run", "--format", "json", "--model", "test-model", "Read."],
+        &[],
+        &world.work,
+        &world.home,
+        b"",
+    );
+    assert_eq!(outcome.code, 2, "a mistake in a hook is a usage error");
+    let stderr = String::from_utf8_lossy(&outcome.stderr);
+    assert!(stderr.contains("hook 1"), "{stderr}");
+}
+
+/// A `before_tool` hook that exits 0 lets the allowed call run.
+#[test]
+fn an_exit_zero_hook_lets_the_tool_run() {
+    let world = sandbox();
+    std::fs::write(
+        world.work.join("omatik.toml"),
+        "[[hooks]]\nevent = \"before_tool\"\ncommand = \"echo hi\"\n",
+    )
+    .expect("the file is written");
+    std::fs::write(world.work.join("notes.txt"), "the notes").expect("the notes are written");
+    let server = start_server();
+    server.script(tool_call_stream(
+        "call_1",
+        "read_file",
+        r#"{"path":"notes.txt"}"#,
+    ));
+    server.script(text_stream("Read it."));
+    let args = json_run(&server, "Read the notes.");
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let outcome = run_binary(&refs, &[], &world.work, &world.home, b"");
+    assert_eq!(outcome.code, 0, "the run completed: {:?}", outcome.stderr);
+    let all = events(&String::from_utf8(outcome.stdout).expect("the events are text"));
+    let hook_ran = event_of(&all, "hook.ran").expect("the hook.ran event");
+    assert_eq!(
+        hook_ran.get("blocked"),
+        Some(&serde_json::Value::from(false)),
+        "exit 0 goes on: {hook_ran}"
+    );
+    assert!(
+        event_of(&all, "tool.result").is_some(),
+        "the tool ran: the result is in the events"
+    );
+}
+
+/// A hook is given the run's own id: the `run` in its JSON is the id
+/// of the run's own `run.started`.
+#[test]
+fn the_hook_is_given_the_runs_own_id() {
+    let world = sandbox();
+    std::fs::write(
+        world.work.join("omatik.toml"),
+        "[[hooks]]\nevent = \"run_started\"\ncommand = \"cat > captured.json\"\n",
+    )
+    .expect("the file is written");
+    let server = start_server();
+    server.script(text_stream("All done."));
+    let args = json_run(&server, "Say hello.");
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let outcome = run_binary(&refs, &[], &world.work, &world.home, b"");
+    assert_eq!(outcome.code, 0, "the run completed: {:?}", outcome.stderr);
+    let run_id = run_id_of(&String::from_utf8(outcome.stdout).expect("the events are text"));
+    let captured = std::fs::read_to_string(world.work.join("captured.json"))
+        .expect("the hook copied its input");
+    let given: serde_json::Value = serde_json::from_str(&captured).expect("the copy is JSON");
+    assert_eq!(
+        given.get("run"),
+        Some(&serde_json::Value::from(run_id.as_str())),
+        "the run's own id: {given}"
+    );
+    assert_eq!(
+        given.get("event"),
+        Some(&serde_json::Value::from("run_started")),
+        "the moment: {given}"
+    );
+}
+
+/// A `hooks` key that is not a list of tables is exit 2, and the
+/// standard error is the hooks crate's own words: the file is valid
+/// TOML, and the key's shape is what is wrong.
+#[test]
+fn a_hooks_key_of_the_wrong_shape_exits_two_saying_list_of_tables() {
+    let world = sandbox();
+    std::fs::write(world.work.join("omatik.toml"), "hooks = 3\n").expect("the file is written");
+    let outcome = run_binary(
+        &["run", "--format", "json", "--model", "test-model", "Read."],
+        &[],
+        &world.work,
+        &world.home,
+        b"",
+    );
+    assert_eq!(outcome.code, 2, "a wrong-shaped key is a usage error");
+    let stderr = String::from_utf8_lossy(&outcome.stderr);
+    assert!(
+        stderr.contains("list of tables"),
+        "the hooks crate's words are what the user sees: {stderr}"
     );
 }

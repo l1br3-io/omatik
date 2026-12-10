@@ -14,3 +14,4 @@ The agent works on a codebase through built-in tools (read a file, write or edit
 - [Configuration](docs/config.md) — the permission rules and the secrets list of `omatik.toml`: the patterns, the strictest rule that wins, the default, and what happens to a mistaken file.
 - [Instructions](docs/instructions.md) — the `AGENTS.md` files and skills the model is told of: where to put them, the order they are read in, and the caps.
 - [Sessions](docs/sessions.md) — where runs are kept, what is in a session file, how to resume one, and that nothing is deleted.
+- [Hooks](docs/hooks.md) — your own scripts at the four moments of a run: what a hook is given, what its exit code means, and its time limit.
