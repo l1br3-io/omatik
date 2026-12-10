@@ -1445,11 +1445,14 @@ mod tests {
         assert_eq!(waits.iter().sum::<Duration>(), Duration::from_secs(3));
     }
 
-    /// The server holds its answer; the cancel flag ends the wait.
+    /// The server holds its answer; the cancel flag ends the wait. The
+    /// provider's read limit is far above the bound the test asserts, so
+    /// only the cancel can end the wait inside it, and a loaded machine
+    /// cannot turn the proof into the read limit's own timeout.
     #[tokio::test]
     async fn a_cancel_while_the_server_holds_its_answer_gives_cancelled() {
         let server = FakeModelServer::start(Duration::from_secs(30)).expect("the server starts");
-        // The headers come at once; the body is held past the read limit.
+        // The headers come at once; the body is held past the bound.
         server.script(ScriptedResponse {
             before: Duration::ZERO,
             abort: false,
@@ -1466,7 +1469,18 @@ mod tests {
                 },
             ],
         });
-        let provider = a_quick_provider(&server);
+        // A read limit of thirty seconds against a bound of five: the
+        // read limit cannot end the wait inside the bound, so if the
+        // assert holds, the cancel ended the wait.
+        let provider = OpenAiProvider::with_time_limits(
+            Settings {
+                base_url: format!("http://{}", server.address()),
+                model: "test-model".to_owned(),
+                api_key: None,
+            },
+            Duration::from_secs(5),
+            Duration::from_secs(30),
+        );
         let cancel = Cancel::new();
 
         let mut turn = provider
@@ -1479,7 +1493,7 @@ mod tests {
         let AdapterError { message } = piece.expect_err("the turn was cancelled");
         let waited = started.elapsed();
         assert!(
-            waited < Duration::from_secs(2),
+            waited < Duration::from_secs(5),
             "the cancel ends the wait, waited {waited:?}"
         );
         assert_eq!(message, "", "nothing is said: the run was cancelled");
