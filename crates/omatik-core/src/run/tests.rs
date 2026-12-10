@@ -858,6 +858,28 @@ fn a_hook_that_blocks_without_a_reason_hands_the_fixed_text() {
     );
 }
 
+/// A hook that blocks with an empty or blank reason counts as saying
+/// nothing, and the model gets the fixed text.
+#[test]
+fn an_empty_or_blank_hook_reason_counts_as_none() {
+    for reason in ["", "   "] {
+        let store = FakeStore::new();
+        let (request, provider) = blocked_hook_setup(&store, Some(reason));
+        let output = block_on(run(request));
+
+        assert_eq!(output.totals.denied, 1);
+        assert_eq!(
+            the_tool_result_the_model_got(&provider),
+            Part::ToolResult {
+                call: "call_1".to_owned(),
+                output: "a hook blocked the call".to_owned(),
+                error: None,
+            },
+            "an empty or blank reason is none, and the fixed text is the result"
+        );
+    }
+}
+
 /// A secret in a hook's reason is masked in the result the model gets.
 #[test]
 fn a_secret_in_a_hooks_reason_is_masked_for_the_model() {
