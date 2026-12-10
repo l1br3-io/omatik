@@ -542,6 +542,51 @@ mod tests {
         .unwrap_or_else(|error| panic!("no key, nothing is refused: {error}"));
     }
 
+    /// What counts as this machine is held to the letter: a host that
+    /// merely begins with `127`, or carries a form no IPv4 parser would
+    /// read as `127.0.0.1`, is another machine, and an address in
+    /// `127.x.x.x` — with its port, and in other octets — is this
+    /// machine. `resolve` only: no request is made here.
+    #[test]
+    fn a_host_that_merely_looks_like_the_loopback_is_another_machine() {
+        let resolve_with = |base_url: &str| {
+            Settings::resolve(
+                &SettingSources {
+                    flag: Some(base_url.to_owned()),
+                    file: None,
+                },
+                &SettingSources {
+                    flag: Some("test-model".to_owned()),
+                    file: None,
+                },
+                |name| match name {
+                    "OMATIK_API_KEY" => Some("a-made-up-key-word".to_owned()),
+                    _ => None,
+                },
+            )
+        };
+
+        for base_url in [
+            "http://127.0.0.1./v1",
+            "http://1270.0.0.1/v1",
+            "http://127.0.0.256/v1",
+            "http://127.0.0.1.5/v1",
+        ] {
+            let error = resolve_with(base_url)
+                .expect_err("a host that is not the loopback address is another machine");
+            assert!(
+                matches!(error, ProviderError::Config(_)),
+                "{base_url} read as {error:?}"
+            );
+        }
+
+        for base_url in ["http://127.0.0.1:11434/v1", "http://127.1.2.3/v1"] {
+            resolve_with(base_url).unwrap_or_else(|error| {
+                panic!("an address in 127.x.x.x is this machine: {base_url}: {error}")
+            });
+        }
+    }
+
     /// A base url whose authority carries a password is refused: the key
     /// belongs in the environment, and no part of such a url comes out in
     /// the error — not the password, not the user name, not the host.
