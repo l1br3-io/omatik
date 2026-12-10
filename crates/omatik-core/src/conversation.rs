@@ -609,10 +609,12 @@ mod tests {
                 }),
             ),
         ];
-        for (ordinal, call) in calls.iter().enumerate() {
+        let mut seq = 2_u64;
+        for call in calls {
+            seq = seq.saturating_add(1);
             events.push(Event::new(
                 run,
-                3 + ordinal as u64,
+                seq,
                 at,
                 Kind::ToolCall(ToolCall {
                     call: (*call).to_owned(),

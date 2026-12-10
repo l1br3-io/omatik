@@ -11,7 +11,7 @@ use std::time::SystemTime;
 
 use omatik_core::adapter::{Cancel, Clock};
 use omatik_core::conversation::{Message, from_events};
-use omatik_core::event::{Event, Kind, RunStatus};
+use omatik_core::event::RunStatus;
 use omatik_core::run::{RunId, RunInput, RunOutput};
 use omatik_store::{SessionStore, StoreError};
 
