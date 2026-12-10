@@ -560,8 +560,18 @@ impl HttpTurn {
         if !self.first_line_ended {
             self.keep_first_line(&buffer[..n]);
         }
-        let payloads = self.sse.feed(&buffer[..n])?;
-        self.queue_payloads(payloads)
+        // The good payloads of this read are queued first, then the
+        // error follows them, on the road the other errors take.
+        let (payloads, feed_error) = self.sse.feed(&buffer[..n]);
+        self.queue_payloads(payloads)?;
+        if let Some(error) = feed_error {
+            if self.failure.is_none() {
+                self.failure = Some(error);
+            }
+            self.reader = None;
+            self.done = true;
+        }
+        Ok(())
     }
 
     /// Keeps the body's first line, up to its first newline or 1 KiB.
@@ -978,6 +988,45 @@ mod tests {
             "names the arguments: {message}"
         );
         assert!(message.contains("broken"), "carries what came: {message}");
+        assert!(turn.next().await.is_none(), "nothing comes after");
+    }
+
+    /// One read holds a good `data:` line with a text delta, and behind
+    /// it a `data:` line whose payload is not UTF-8: the text piece comes
+    /// out first, then the error. The same lines split over two reads
+    /// already keep the piece.
+    #[tokio::test]
+    async fn the_pieces_of_one_read_that_came_before_a_bad_line_are_kept() {
+        let server = FakeModelServer::start(Duration::from_secs(5)).expect("the server starts");
+        let mut body = a_text_chunk("so far");
+        body.extend_from_slice(b"data: \xff\xfe\n\n");
+        server.script(ScriptedResponse {
+            before: Duration::ZERO,
+            abort: false,
+            status: 200,
+            headers: vec![("content-type".to_owned(), "text/event-stream".to_owned())],
+            body: vec![Piece {
+                delay: Duration::ZERO,
+                bytes: body,
+            }],
+        });
+        let provider = a_provider(&server, None);
+
+        let mut turn = provider
+            .turn(&[a_user_message()], &[], Cancel::new())
+            .await
+            .expect("the turn starts");
+        let first = turn.next().await.expect("the turn answers");
+        assert_eq!(
+            first.expect("the text came through"),
+            TurnItem::Text {
+                text: "so far".to_owned()
+            },
+            "the piece before the error is not taken back"
+        );
+        let piece = turn.next().await.expect("the turn answers the error");
+        let AdapterError { message } = piece.expect_err("the turn ends with the error");
+        assert!(message.contains("UTF-8"), "names what was wrong: {message}");
         assert!(turn.next().await.is_none(), "nothing comes after");
     }
 

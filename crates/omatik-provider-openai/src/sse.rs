@@ -33,13 +33,15 @@ impl SseParser {
     }
 
     /// Feeds one read of bytes and returns the payloads the read
-    /// completed. Bytes may be split anywhere; the payloads are the same
-    /// whatever the split.
+    /// completed, with the error that ended the read, when one did. The
+    /// payloads completed before the error come back with it: a read that
+    /// carries a good line and a bad one keeps the good payload. Bytes
+    /// may be split anywhere; the payloads are the same whatever the
+    /// split.
     ///
-    /// # Errors
-    /// `ProviderError::Decode` when a line goes over
+    /// The error is `ProviderError::Decode` when a line goes over
     /// [`LINE_LIMIT_BYTES`], or a payload is not UTF-8.
-    pub fn feed(&mut self, bytes: &[u8]) -> Result<Vec<String>, ProviderError> {
+    pub fn feed(&mut self, bytes: &[u8]) -> (Vec<String>, Option<ProviderError>) {
         let mut payloads = Vec::new();
         for byte in bytes {
             if *byte == b'\n' {
@@ -47,20 +49,25 @@ impl SseParser {
                 if is_data_line(&line) {
                     self.data_lines = self.data_lines.saturating_add(1);
                 }
-                if let Some(payload) = payload_of(&line)? {
-                    payloads.push(payload);
+                match payload_of(&line) {
+                    Ok(Some(payload)) => payloads.push(payload),
+                    Ok(None) => {}
+                    Err(error) => return (payloads, Some(error)),
                 }
             } else {
                 self.line.push(*byte);
                 if self.line.len() > LINE_LIMIT_BYTES {
                     self.line.clear();
-                    return Err(ProviderError::Decode(format!(
-                        "a line of the stream is over the limit of {LINE_LIMIT_BYTES} bytes"
-                    )));
+                    return (
+                        payloads,
+                        Some(ProviderError::Decode(format!(
+                            "a line of the stream is over the limit of {LINE_LIMIT_BYTES} bytes"
+                        ))),
+                    );
                 }
             }
         }
-        Ok(payloads)
+        (payloads, None)
     }
 
     /// The stream ended. The last line, if it never got its newline, still
@@ -141,10 +148,9 @@ mod tests {
     #[test]
     fn a_trailing_line_without_a_newline_comes_out_of_the_end() {
         let mut parser = SseParser::new();
-        assert_eq!(
-            parser.feed(b"data: last").expect("the feed holds"),
-            Vec::<String>::new()
-        );
+        let (payloads, error) = parser.feed(b"data: last");
+        assert!(error.is_none(), "the feed holds: {error:?}");
+        assert_eq!(payloads, Vec::<String>::new());
         assert_eq!(
             parser.finish().expect("the end holds"),
             vec!["last".to_owned()]
@@ -164,18 +170,17 @@ mod tests {
         let inside = format!("data: {payload}\n");
         assert_eq!(inside.len(), LINE_LIMIT_BYTES + 1);
         let mut parser = SseParser::new();
-        assert_eq!(
-            parser.feed(inside.as_bytes()).expect("the limit holds"),
-            vec![payload]
-        );
+        let (fed, error) = parser.feed(inside.as_bytes());
+        assert!(error.is_none(), "the limit holds: {error:?}");
+        assert_eq!(fed, vec![payload]);
 
         let payload = "x".repeat(LINE_LIMIT_BYTES - "data: ".len());
         let over = format!("data: {payload}y\n");
         assert_eq!(over.len(), LINE_LIMIT_BYTES + 2);
         let mut parser = SseParser::new();
-        let error = parser
-            .feed(over.as_bytes())
-            .expect_err("one byte over the limit is an error");
+        let (payloads, error) = parser.feed(over.as_bytes());
+        assert!(payloads.is_empty(), "nothing came before the limit");
+        let error = error.expect("one byte over the limit is an error");
         assert!(
             matches!(error, ProviderError::Decode(_)),
             "read as {error:?}"
@@ -195,18 +200,15 @@ mod tests {
             "the newline is not part of the line"
         );
         let mut parser = SseParser::new();
-        assert_eq!(
-            parser
-                .feed(inside.as_bytes())
-                .expect("the line inside the limit holds"),
-            vec![payload.clone()]
-        );
+        let (fed, error) = parser.feed(inside.as_bytes());
+        assert!(error.is_none(), "the line inside the limit holds: {error:?}");
+        assert_eq!(fed, vec![payload.clone()]);
 
         let over = format!("data: {payload}y\n");
         let mut parser = SseParser::new();
-        let error = parser
-            .feed(over.as_bytes())
-            .expect_err("one byte more is an error");
+        let (payloads, error) = parser.feed(over.as_bytes());
+        assert!(payloads.is_empty(), "nothing came before the limit");
+        let error = error.expect("one byte more is an error");
         assert!(
             matches!(error, ProviderError::Decode(_)),
             "read as {error:?}"
@@ -216,12 +218,26 @@ mod tests {
     #[test]
     fn bytes_that_are_not_utf8_are_decode() {
         let mut parser = SseParser::new();
-        let error = parser
-            .feed(b"data: \xff\xfe\n")
-            .expect_err("invalid utf-8 in a payload is an error");
+        let (payloads, error) = parser.feed(b"data: \xff\xfe\n");
+        assert!(payloads.is_empty(), "nothing came before the bad payload");
+        let error = error.expect("invalid utf-8 in a payload is an error");
         assert!(
             matches!(error, ProviderError::Decode(_)),
             "read as {error:?}"
+        );
+    }
+
+    /// A read that ends in an error still returns the payloads completed
+    /// before it: a good line and a bad one in the same read keep the
+    /// good payload.
+    #[test]
+    fn a_feed_that_ends_in_an_error_keeps_the_payloads_before_it() {
+        let mut parser = SseParser::new();
+        let (payloads, error) = parser.feed(b"data: one\ndata: \xff\xfe\n");
+        assert_eq!(payloads, vec!["one".to_owned()]);
+        assert!(
+            matches!(error, Some(ProviderError::Decode(_))),
+            "the error came with the payloads: {error:?}"
         );
     }
 
@@ -232,8 +248,13 @@ mod tests {
         let bytes = stream.as_bytes();
         let mut parser = SseParser::new();
         let mut payloads = Vec::new();
+        let mut feed = |slice: &[u8]| {
+            let (fed, error) = parser.feed(slice);
+            assert!(error.is_none(), "the stream holds: {error:?}");
+            payloads.extend(fed);
+        };
         if read_sizes.is_empty() {
-            payloads.extend(parser.feed(bytes).expect("the stream holds"));
+            feed(bytes);
         } else {
             let mut at = 0;
             let mut sizes = read_sizes.iter().cycle();
@@ -243,7 +264,7 @@ mod tests {
                 let Some(chunk) = bytes.get(at..end) else {
                     panic!("the read stays inside the stream");
                 };
-                payloads.extend(parser.feed(chunk).expect("the stream holds"));
+                feed(chunk);
                 at = end;
             }
         }
