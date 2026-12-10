@@ -191,7 +191,7 @@ fn real_path_text(path: &str, working_directory: &str) -> Option<String> {
     // start that is itself a link the disk cannot read is followed
     // instead of cut, and the lookup starts over on the new text.
     let mut end = joined.len();
-    let mut links = 0;
+    let mut links: usize = 0;
     loop {
         let text = joined
             .get(..end)
@@ -210,7 +210,7 @@ fn real_path_text(path: &str, working_directory: &str) -> Option<String> {
         // because its target is not there: follow the link, and run
         // the same lookup on the new text.
         if let Some(next) = followed_link(text, rest) {
-            links += 1;
+            links = links.saturating_add(1);
             if links > 40 {
                 return None;
             }
