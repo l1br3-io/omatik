@@ -124,9 +124,8 @@ fn blocked_hook_setup(store: &FakeStore, reason: Option<&str>) -> (RunInput, Scr
 /// id in the provider's last ask.
 fn the_tool_result_the_model_got(provider: &ScriptedProvider) -> Part {
     let asked = provider.asked_with();
-    let second = asked.last().expect("the second ask");
-    second
-        .iter()
+    let last = asked.last().expect("the last ask");
+    last.iter()
         .flat_map(|message| message.parts.iter())
         .find(|part| matches!(part, Part::ToolResult { call, .. } if call == "call_1"))
         .expect("the tool result for call_1")
