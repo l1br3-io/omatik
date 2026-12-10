@@ -102,13 +102,15 @@ fn text_of(bytes: &[u8]) -> Option<(&str, bool)> {
     let cut = bytes.len() > CAP;
     let mut taken = if cut { CAP } else { bytes.len() };
     loop {
-        match std::str::from_utf8(bytes.get(..taken).unwrap_or(bytes)) {
+        let (head, _) = bytes.split_at(taken);
+        match std::str::from_utf8(head) {
             Ok(text) => return Some((text, cut)),
             Err(error) => match error.error_len() {
                 // An incomplete sequence at the end of the taken
                 // bytes: only a cut can leave one there, and the torn
-                // bytes go out with the rest.
-                None if cut && taken > error.valid_up_to() => taken = error.valid_up_to(),
+                // bytes go out with the rest. The step back strictly
+                // shortens the head, so the loop ends.
+                None if cut => taken = error.valid_up_to(),
                 _ => return None,
             },
         }
@@ -211,6 +213,29 @@ mod tests {
                 "a".repeat(CAP - 1)
             )],
             "the torn byte is out, the text before it stands: {found:?}"
+        );
+    }
+
+    /// The same tear with a four-byte character: the cut keeps its
+    /// first two bytes, which are no character of their own, so they
+    /// go out with the rest.
+    #[test]
+    fn a_cut_that_tears_a_four_byte_character_leaves_the_torn_bytes_out() {
+        let dir = TestDir::new();
+        let agents = dir.file("AGENTS.md");
+        let mut whole = "a".repeat(CAP - 2);
+        whole.push('\u{1F600}');
+        assert_eq!(whole.len(), CAP + 2, "the file is over the cap");
+        std::fs::write(&agents, &whole).expect("the torn file is written");
+        let found = read(&beside(&agents));
+        assert_eq!(
+            found,
+            vec![format!(
+                "# From: {}\n{CUT_NOTE}\n{}",
+                agents.display(),
+                "a".repeat(CAP - 2)
+            )],
+            "the torn bytes are out, the text before them stands: {found:?}"
         );
     }
 
