@@ -11,7 +11,7 @@ use std::time::SystemTime;
 
 use omatik_core::adapter::{Cancel, Clock};
 use omatik_core::conversation::{Message, from_events};
-use omatik_core::event::RunStatus;
+use omatik_core::event::{Kind, RunStarted, RunStatus};
 use omatik_core::run::{RunId, RunInput, RunOutput};
 use omatik_store::{SessionStore, StoreError};
 
@@ -172,22 +172,63 @@ fn write_warnings<W: std::io::Write>(err: &mut W, warnings: &[String]) -> std::i
     Ok(())
 }
 
-/// The run to start from: its id, and the conversation its events
-/// hold.
+/// The run to start from: its id, and the conversation the line of
+/// runs it continues ended with. A resumed run names the run it began
+/// from in its `run.started`, that one names its own, and so on; the
+/// line is walked back run by run, oldest first. A run further back
+/// that the store no longer has ends the walk there, and so does a run
+/// met twice; nothing is said. The run the new one names in its own
+/// `resumed` is the one the flag named.
 ///
 /// # Errors
-/// `RunError::Resume` when the run is not a run id, or cannot be read
-/// from the store.
+/// `RunError::Resume` when the run is not a run id, or the run the
+/// flag named cannot be read from the store.
 fn resume_from(store: &SessionStore, id: &str) -> Result<(RunId, Vec<Message>), RunError> {
     // The run id is checked before the store reads: what keeps the run
     // safe is plain in the order, and no text outside `sessions/` is
     // opened for a text that was never a run id.
     let id =
         RunId::from_text(id).ok_or_else(|| RunError::Resume("it is not a run id".to_owned()))?;
-    let events = store
-        .read(id.as_str())
-        .map_err(|error| RunError::Resume(error.to_string()))?;
-    let conversation = from_events(&events).map_err(|error| RunError::Resume(error.to_string()))?;
+    // Each run's events are read through `from_events` on their own, so
+    // the message it gives a call with no result sits where that run
+    // ended, right after the call, and not after the later runs.
+    let mut pieces: Vec<Vec<Message>> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut current = Some(id.clone());
+    let mut named = true;
+    while let Some(one) = current {
+        if !seen.insert(one.as_str().to_owned()) {
+            // A run met twice is a line someone edited into a loop: the
+            // walk stops before that run is read again.
+            break;
+        }
+        let events = match store.read(one.as_str()) {
+            Ok(events) => events,
+            Err(error) => {
+                // The run the flag named must be readable: a run that
+                // cannot be found is a usage error.
+                if named {
+                    return Err(RunError::Resume(error.to_string()));
+                }
+                break;
+            }
+        };
+        let resumed = events.iter().find_map(|event| match event.kind() {
+            Kind::RunStarted(started) => started.resumed.clone(),
+            _ => None,
+        });
+        let conversation =
+            from_events(&events).map_err(|error| RunError::Resume(error.to_string()))?;
+        pieces.push(conversation);
+        // Only a text that is a run id is followed; anything else ends
+        // the line.
+        current = resumed.as_deref().and_then(RunId::from_text);
+        named = false;
+    }
+    let mut conversation = Vec::new();
+    for piece in pieces.iter().rev() {
+        conversation.extend(piece.iter().cloned());
+    }
     Ok((id, conversation))
 }
 
@@ -290,7 +331,7 @@ impl Clock for WallClock {
 mod tests {
     use super::{RunOutput, WallClock, exit_code, write_warnings};
     use omatik_core::adapter::Clock as _;
-    use omatik_core::event::RunStatus;
+    use omatik_core::event::{Kind, RunStarted, RunStatus};
     use omatik_core::run::Totals;
 
     /// A run output with a status and nothing denied.

@@ -487,6 +487,252 @@ fn with_only_one_price_set_the_last_line_shows_no_cost() {
     );
 }
 
+/// A run of a line of resumed runs brings the runs it continues along:
+/// run 1 asks for a call that is denied and answers, run 2 resumes run
+/// 1, run 3 resumes run 2. The third run's request holds the whole
+/// line, oldest first: the first run's prompt, the tool message of the
+/// first call, the second prompt, and the third.
+#[test]
+fn a_run_of_a_line_of_resumed_runs_holds_the_whole_line() {
+    let world = sandbox();
+    let server = start_server();
+    server.script(tool_call_stream(
+        "call_1",
+        "shell",
+        r#"{"command":"rm -rf build"}"#,
+    ));
+    server.script(text_stream("The call was denied, so I stopped."));
+    server.script(text_stream("Second answer."));
+    server.script(text_stream("Third answer."));
+
+    let args = json_run(&server, "Clean the build.");
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let first = run_binary(&refs, &[], &world.work, &world.home, b"");
+    assert_eq!(first.code, 3, "the call was denied");
+    let run_one = run_id_of(&String::from_utf8(first.stdout).expect("the events are text"));
+
+    let second = resumed_run(&server, &world, &run_one, "What next?");
+    assert_eq!(
+        second.code, 0,
+        "the second run completed: {:?}",
+        second.stderr
+    );
+    let run_two = run_id_of(&String::from_utf8(second.stdout).expect("the events are text"));
+
+    let third = resumed_run(&server, &world, &run_two, "And after that?");
+    assert_eq!(third.code, 0, "the third run completed: {:?}", third.stderr);
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 4, "two turns, then one request per run");
+    let asked = String::from_utf8(requests[3].body.clone()).expect("the body is text");
+    assert!(
+        asked.contains("Clean the build."),
+        "the first run's prompt is in it: {asked}"
+    );
+    assert!(
+        asked.contains("\"tool_call_id\":\"call_1\""),
+        "the tool message of the first call is in it: {asked}"
+    );
+    assert!(asked.contains("What next?"), "the second prompt is in it");
+    assert!(
+        asked.contains("And after that?"),
+        "the third prompt is in it"
+    );
+}
+
+/// `--continue` twice in a row gives the same third request: the whole
+/// line, oldest first.
+#[test]
+fn continue_twice_holds_the_whole_line() {
+    let world = sandbox();
+    let server = start_server();
+    server.script(tool_call_stream(
+        "call_1",
+        "shell",
+        r#"{"command":"rm -rf build"}"#,
+    ));
+    server.script(text_stream("The call was denied, so I stopped."));
+    server.script(text_stream("Second answer."));
+    server.script(text_stream("Third answer."));
+
+    let args = json_run(&server, "Clean the build.");
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let first = run_binary(&refs, &[], &world.work, &world.home, b"");
+    assert_eq!(first.code, 3, "the call was denied");
+
+    let continued = |world: &harness::Sandbox, prompt: &str| {
+        let args = json_run(&server, prompt);
+        let mut argv: Vec<&str> = Vec::new();
+        for argument in &args {
+            argv.push(argument);
+            if *argument == "json" {
+                argv.push("--continue");
+            }
+        }
+        run_binary(&argv, &[], &world.work, &world.home, b"")
+    };
+    let second = continued(&world, "What next?");
+    assert_eq!(
+        second.code, 0,
+        "the second run completed: {:?}",
+        second.stderr
+    );
+    let third = continued(&world, "And after that?");
+    assert_eq!(third.code, 0, "the third run completed: {:?}", third.stderr);
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 4, "two turns, then one request per run");
+    let asked = String::from_utf8(requests[3].body.clone()).expect("the body is text");
+    assert!(
+        asked.contains("Clean the build.")
+            && asked.contains("\"tool_call_id\":\"call_1\"")
+            && asked.contains("What next?")
+            && asked.contains("And after that?"),
+        "the third request holds the whole line, oldest first: {asked}"
+    );
+}
+
+/// A run further back on the line that the store no longer has ends
+/// the walk there: `--resume` of run 2, whose run 1 is gone, exits 0,
+/// and its request holds run 2's prompt and nothing of run 1.
+#[test]
+fn a_run_of_the_line_that_is_gone_ends_the_walk_there() {
+    let world = sandbox();
+    let server = start_server();
+    server.script(tool_call_stream(
+        "call_1",
+        "shell",
+        r#"{"command":"rm -rf build"}"#,
+    ));
+    server.script(text_stream("The call was denied, so I stopped."));
+    server.script(text_stream("Second answer."));
+    server.script(text_stream("Third answer."));
+
+    let args = json_run(&server, "Clean the build.");
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let first = run_binary(&refs, &[], &world.work, &world.home, b"");
+    assert_eq!(first.code, 3, "the call was denied");
+    let run_one = run_id_of(&String::from_utf8(first.stdout).expect("the events are text"));
+    let second = resumed_run(&server, &world, &run_one, "What next?");
+    assert_eq!(second.code, 0);
+
+    std::fs::remove_file(world.home.join("sessions").join(format!("{run_one}.jsonl")))
+        .expect("run 1's session file is removed");
+    let third = resumed_run(
+        &server,
+        &world,
+        &run_id_of(&String::from_utf8(second.stdout).expect("the events are text")),
+        "And after that?",
+    );
+    assert_eq!(
+        third.code, 0,
+        "the walk ends at the missing run: {:?}",
+        third.stderr
+    );
+
+    let requests = server.requests();
+    let asked = String::from_utf8(requests[3].body.clone()).expect("the body is text");
+    assert!(asked.contains("What next?"), "run 2's prompt is in it");
+    assert!(asked.contains("And after that?"), "run 3's prompt is in it");
+    assert!(
+        !asked.contains("Clean the build.") && !asked.contains("tool_call_id"),
+        "nothing of run 1 is in it: {asked}"
+    );
+}
+
+/// A line that someone edited into a loop: run 1's file names run 2 in
+/// `resumed` after run 2 began from run 1. Resuming either run ends
+/// with exit 0, and each request holds each prompt once.
+#[test]
+fn a_line_that_loops_stops_before_a_run_is_read_again() {
+    let world = sandbox();
+    let server = start_server();
+    server.script(tool_call_stream(
+        "call_1",
+        "shell",
+        r#"{"command":"rm -rf build"}"#,
+    ));
+    server.script(text_stream("The call was denied, so I stopped."));
+    server.script(text_stream("Second answer."));
+    server.script(text_stream("Third answer."));
+    server.script(text_stream("Fourth answer."));
+
+    let args = json_run(&server, "Clean the build.");
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let first = run_binary(&refs, &[], &world.work, &world.home, b"");
+    assert_eq!(first.code, 3, "the call was denied");
+    let run_one = run_id_of(&String::from_utf8(first.stdout).expect("the events are text"));
+    let second = resumed_run(&server, &world, &run_one, "What next?");
+    assert_eq!(second.code, 0);
+    let run_two = run_id_of(&String::from_utf8(second.stdout).expect("the events are text"));
+
+    // The loop: run 1's `run.started` names run 2.
+    let run_one_file = world.home.join("sessions").join(format!("{run_one}.jsonl"));
+    let line = std::fs::read_to_string(&run_one_file).expect("run 1's session file is read");
+    let edited = line.replacen(
+        &format!("\"resumed\":null"),
+        &format!("\"resumed\":\"{run_two}\""),
+        1,
+    );
+    std::fs::write(&run_one_file, edited).expect("run 1's session file is written");
+
+    let third = resumed_run(&server, &world, &run_two, "And after that?");
+    assert_eq!(
+        third.code, 0,
+        "resuming run 2 completes: {:?}",
+        third.stderr
+    );
+    let fourth = resumed_run(&server, &world, &run_one, "And one more?");
+    assert_eq!(
+        fourth.code, 0,
+        "resuming run 1 completes: {:?}",
+        fourth.stderr
+    );
+
+    let requests = server.requests();
+    let asked_two = String::from_utf8(requests[3].body.clone()).expect("the body is text");
+    assert_eq!(
+        asked_two.matches("Clean the build.").count(),
+        1,
+        "run 1's prompt is in it once: {asked_two}"
+    );
+    assert_eq!(
+        asked_two.matches("What next?").count(),
+        1,
+        "run 2's prompt is in it once: {asked_two}"
+    );
+    let asked_one = String::from_utf8(requests[4].body.clone()).expect("the body is text");
+    assert_eq!(
+        asked_one.matches("Clean the build.").count(),
+        1,
+        "run 1's prompt is in it once: {asked_one}"
+    );
+    assert_eq!(
+        asked_one.matches("What next?").count(),
+        1,
+        "run 2's prompt is in it once: {asked_one}"
+    );
+}
+
+/// Runs one `--resume` of the named run, in JSON mode.
+fn resumed_run(
+    server: &FakeModelServer,
+    world: &harness::Sandbox,
+    run_id: &str,
+    prompt: &str,
+) -> RunOutcome {
+    let args = json_run(server, prompt);
+    let mut argv: Vec<&str> = Vec::new();
+    for argument in &args {
+        argv.push(argument);
+        if *argument == "json" {
+            argv.push("--resume");
+            argv.push(run_id);
+        }
+    }
+    run_binary(&argv, &[], &world.work, &world.home, b"")
+}
+
 /// The run's id, from the first event of a JSON-mode run.
 fn run_id_of(text: &str) -> String {
     let first = text.lines().next().expect("the run wrote events");
