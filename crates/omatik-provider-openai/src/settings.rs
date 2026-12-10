@@ -63,8 +63,9 @@ impl Settings {
     /// # Errors
     /// `ProviderError::Config` when no model is set anywhere, with how to
     /// set one, when the base url that won is not `http` or `https`, when
-    /// the base url carries a password, or when a key is set and the base
-    /// url is plain `http` to a host that is not this machine.
+    /// the base url carries a password or percent escapes that cannot be
+    /// read, or when a key is set and the base url is plain `http` to a
+    /// host that is not this machine.
     pub fn resolve(
         base_url: &SettingSources,
         model: &SettingSources,
@@ -84,13 +85,17 @@ impl Settings {
         ])
         .unwrap_or(DEFAULT_BASE_URL)
         .to_owned();
-        // A password in the base url is refused: the key belongs in the
-        // environment. Judged first, so no error of this module can print
-        // any part of such a url, whatever the scheme.
-        if carries_a_password(&base_url) {
+        // A password in the base url is refused, plainly written or
+        // behind percent escapes, and so is a user information whose
+        // escapes cannot be read: the key belongs in the environment, and
+        // what cannot be read cannot be trusted. Judged first, so no
+        // error of this module can print any part of such a url, whatever
+        // the scheme.
+        if refused_user_information(&base_url) {
             return Err(ProviderError::Config(
-                "the base url carries a password in it, which is refused: the key \
-                 belongs in OMATIK_API_KEY or OPENAI_API_KEY, not in the base url"
+                "the base url carries a password in it, or percent escapes that \
+                 cannot be read, which is refused: the key belongs in \
+                 OMATIK_API_KEY or OPENAI_API_KEY, not in the base url"
                     .to_owned(),
             ));
         }
@@ -157,17 +162,41 @@ fn non_empty(value: Option<String>) -> Option<String> {
     value.filter(|value| !value.is_empty())
 }
 
-/// Whether the base url carries a password in its authority, in the form
-/// `user:password@host`: a colon in the part before the last `@`. The
-/// client reads the user information the same way — everything before
-/// the last `@`, as `http` and ureq do — so this is the password it
-/// would send. The rest of the url is left alone: a user name alone is
-/// no password, a port after the host is not the user, and a query is
-/// not the authority.
-fn carries_a_password(url: &str) -> bool {
-    authority_of(url)
-        .rsplit_once('@')
-        .is_some_and(|(userinfo, _)| userinfo.contains(':'))
+/// Whether the base url is refused for its user information: it carries
+/// a password — a colon in the part before the last `@`, once the
+/// percent escapes are undone — or it carries a malformed escape, whose
+/// text cannot be known. The client reads the user information the same
+/// way — everything before the last `@`, as `http` and ureq do — so this
+/// is the password it would send. The rest of the url is left alone: a
+/// user name alone is no password, a port after the host is not the
+/// user, and a query is not the authority.
+fn refused_user_information(url: &str) -> bool {
+    match authority_of(url).rsplit_once('@') {
+        Some((user_information, _)) => match unescaped(user_information) {
+            Some(text) => text.contains(&b':'),
+            None => true,
+        },
+        None => false,
+    }
+}
+
+/// The percent escapes undone: `%41` is an `A`, `%3a` a colon. None when
+/// an escape is malformed: a `%` not followed by two hexadecimal digits.
+/// Each escape stands for one byte, and the text is judged for a colon,
+/// so a byte over the ASCII range is carried as its own value.
+fn unescaped(text: &str) -> Option<Vec<u8>> {
+    let mut bytes = Vec::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('%') {
+        bytes.extend_from_slice(rest[..at].as_bytes());
+        let digits = rest.get(at + 1..at + 3)?;
+        let high = (digits.as_bytes()[0] as char).to_digit(16)?;
+        let low = (digits.as_bytes()[1] as char).to_digit(16)?;
+        bytes.push((high * 16 + low) as u8);
+        rest = &rest[at + 3..];
+    }
+    bytes.extend_from_slice(rest.as_bytes());
+    Some(bytes)
 }
 
 /// The host of a base url: between `://` and the first `/`, `?` or `#`,
@@ -675,6 +704,120 @@ mod tests {
             assert!(
                 matches!(error, ProviderError::Config(_)),
                 "{base_url} read as {error:?}"
+            );
+        }
+    }
+
+    /// A password written with percent escapes — `%3A` in upper case,
+    /// `%3a` in lower — is a password too: the client sends the user
+    /// information as it is written, and its colon is there once the
+    /// escapes are undone. It is refused with a key and without, and the
+    /// message names nothing of the url.
+    #[test]
+    fn a_password_written_with_an_escaped_colon_is_refused_and_names_nothing_of_it() {
+        let resolve_with = |base_url: &str, key: Option<&str>| {
+            let key = key.map(str::to_owned);
+            Settings::resolve(
+                &SettingSources {
+                    flag: Some(base_url.to_owned()),
+                    file: None,
+                },
+                &SettingSources {
+                    flag: Some("test-model".to_owned()),
+                    file: None,
+                },
+                move |name| match (name, key.as_deref()) {
+                    ("OMATIK_API_KEY", Some(key)) => Some(key.to_owned()),
+                    _ => None,
+                },
+            )
+        };
+        for base_url in [
+            "http://user%3Asecret@plain.example/v1",
+            "http://user%3asecret@plain.example/v1",
+        ] {
+            for key in [Some("a-made-up-key-word"), None] {
+                let error = resolve_with(base_url, key)
+                    .expect_err("a password in escapes is refused, with a key and without");
+                let ProviderError::Config(message) = error else {
+                    panic!("a password in escapes read as {error:?}");
+                };
+                for part in ["user", "secret", "plain.example", "%3A", "%3a"] {
+                    assert!(
+                        !message.contains(part),
+                        "no part of the url in it: {message}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A user information whose percent escapes are malformed — here
+    /// `%2x`, a `%` followed by one hexadecimal digit and one that is
+    /// not — says something that cannot be known, so it is refused the
+    /// way a password is, with a key and without, and the message names
+    /// nothing of the url.
+    #[test]
+    fn a_malformed_escape_before_the_last_at_is_refused_and_names_nothing_of_it() {
+        let resolve_with = |base_url: &str, key: Option<&str>| {
+            let key = key.map(str::to_owned);
+            Settings::resolve(
+                &SettingSources {
+                    flag: Some(base_url.to_owned()),
+                    file: None,
+                },
+                &SettingSources {
+                    flag: Some("test-model".to_owned()),
+                    file: None,
+                },
+                move |name| match (name, key.as_deref()) {
+                    ("OMATIK_API_KEY", Some(key)) => Some(key.to_owned()),
+                    _ => None,
+                },
+            )
+        };
+        for key in [Some("a-made-up-key-word"), None] {
+            let error = resolve_with("http://user%2xsecret@plain.example/v1", key)
+                .expect_err("an escape that cannot be read is refused");
+            let ProviderError::Config(message) = error else {
+                panic!("a malformed escape read as {error:?}");
+            };
+            for part in ["secret", "plain.example", "%2x", "/v1"] {
+                assert!(
+                    !message.contains(part),
+                    "no part of the url in it: {message}"
+                );
+            }
+        }
+    }
+
+    /// An escape that is not a colon — `%40` is an `@` — is no password:
+    /// the user information unescapes to `me@box`, which holds no colon.
+    /// Over `https` nothing is refused, with a key and without, and the
+    /// host is read as it is written, after the last `@`: `host`.
+    #[test]
+    fn an_escape_that_is_not_a_colon_is_not_refused_and_the_host_is_after_the_last_at() {
+        for key in [Some("a-made-up-key-word"), None] {
+            let key = key.map(str::to_owned);
+            let resolved = Settings::resolve(
+                &SettingSources {
+                    flag: Some("https://me%40box@host/v1".to_owned()),
+                    file: None,
+                },
+                &SettingSources {
+                    flag: Some("test-model".to_owned()),
+                    file: None,
+                },
+                move |name| match (name, key.as_deref()) {
+                    ("OMATIK_API_KEY", Some(key)) => Some(key.to_owned()),
+                    _ => None,
+                },
+            )
+            .expect("no password in it, with a key and without");
+            assert_eq!(
+                host_of(&resolved.base_url),
+                Some("host"),
+                "the host is the one after the last @"
             );
         }
     }
