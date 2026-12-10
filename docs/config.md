@@ -41,10 +41,13 @@ decision = "allow"
   absolute path, so a rule for the project's own files starts with
   `**/` (`**/src/**`, `**/.env*`) or names the directory; a rule that
   starts with a plain name, like `src/**` or `.env*`, matches nothing
-  while the directory is absolute. The path is judged as it is given,
-  and on the real path behind links, and the stricter decision applies;
-  the match ignores case, so on a disk that ignores case (a Mac by
-  default) a change of case does not sidestep a `deny`.
+  while the directory is absolute. The path is judged twice, and the
+  stricter decision applies: once on the path as it is given, with `.`
+  and `..` resolved on paper, and once on the real path behind links,
+  read by following the path as the call gives it, links included — so
+  a link followed by `..` is judged by where it leads, not by where it
+  stands. The match ignores case, so on a disk that ignores case (a
+  Mac by default) a change of case does not sidestep a `deny`.
 - A rule with neither pattern matches every call of the tool.
 
 ## Patterns
@@ -52,7 +55,9 @@ decision = "allow"
 A pattern is matched against the whole text. A `command` pattern is
 case-sensitive, and a `path` pattern ignores case: the file system on
 macOS does not tell case apart, so `.ssh/**` names `.SSH/id_rsa`, which
-is the same file. A `command` pattern is matched as written.
+is the same file. On Linux, where the disk does tell case apart, the
+`path` match ignores it all the same: an allow written for `build` also
+allows `BUILD`. A `command` pattern is matched as written.
 
 | In a pattern | Means |
 |---|---|
@@ -65,14 +70,35 @@ is the same file. A `command` pattern is matched as written.
 `src/a/b.rs`; `cargo test*` matches `cargo test --lib`; `rm *` matches
 `rm /x` and `rm -rf /`.
 
-A rule with a `path` pattern judges two texts: the path as the call
-gives it, and the real path behind links, when that can be read. The
-stricter of the two decisions applies. In plain words: a link to a
-denied place is denied, and an allow written for a link does not cover
-what is behind it. A working directory reached through a link changes
-nothing; only a link the call's own path goes through can. When the
-file is not there yet — a call about to write it — the folder it would
-be in is judged the same way, with the file's name joined on.
+A rule with a `path` pattern judges two texts, and the stricter of the
+two decisions applies. The first text is the path as the call gives it,
+with `.` and `..` resolved on paper. The second text is the real path
+behind links, read by following the path as the call gives it: the disk
+follows a link before any `..` is walked, so a link followed by `..` is
+judged by where it leads, not by where the text stands. In plain words:
+a link to a denied place is denied, and an allow written for a link
+does not cover what is behind it. A working directory reached through a
+link changes nothing; only a link the call's own path goes through can.
+When the file is not there yet — a call about to write it — the deepest
+folder of the path that is there is judged the same way, with the rest
+of the path joined on: a folder made behind a link is judged where the
+link leads, not where the text stands. On macOS `/tmp` and `/var` are
+links themselves (`/tmp` points at `/private/tmp`, `/var` at
+`/private/var`), and the real path is judged too, so an allow written
+under `/tmp` does not allow: a rule goes under the real path.
+
+Names with accented letters have more than one spelling: `é` can be
+written as one character, or as `e` with the mark after it. On macOS
+(measured here): a folder made with one spelling is found by the
+other, and `canonicalize` gives back the spelling stored on the disk —
+so the real path is judged the way the name is stored. The rule,
+though, compares after `to_lowercase` only, and lowercasing keeps the
+two spellings apart, so a `deny` on such a name must be written the way
+the name is stored; the disk still finds the file under the other
+spelling. A ligature (`ﬁ`, the single character for `fi`) and a sharp s
+(`ß`) are not equated with their other spellings by the comparison
+either: lowercasing leaves them as they are, so `ﬁle/**` and `file/**`,
+`straße/**` and `strasse/**` never match the same call's text.
 
 A `command` pattern matches only a simple command: a command whose text
 holds `;`, `&`, `|`, a backtick, `$(`, `<`, `>`, or a line break never
