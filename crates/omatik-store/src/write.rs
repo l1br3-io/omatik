@@ -19,15 +19,17 @@ impl SessionStore {
     /// system (an unbuffered file has nothing to flush), so the
     /// operating system holds every line once its write answers; the
     /// file is on disk only when the run ends, which is when it is
-    /// synced. A file that ends behind a half line takes nothing
-    /// behind it.
+    /// synced, and the `sessions/` folder is synced once more, right
+    /// after the file is made, so the file's name is on disk from the
+    /// first event on. A file that ends behind a half line takes
+    /// nothing behind it.
     ///
     /// # Errors
     /// When the event cannot be written as a line, its run id is not one,
-    /// its file cannot be opened or written, or the file exists, is not
-    /// empty, and ends behind a half line, which is refused with the
-    /// half line's number. A write that fails is never ignored: the
-    /// core stops the run there.
+    /// its file cannot be opened or written, the folder cannot be synced
+    /// when the file is made, or the file exists, is not empty, and ends
+    /// behind a half line, which is refused with the half line's number.
+    /// A write that fails is never ignored: the core stops the run there.
     pub(crate) fn append(&self, event: &Event) -> Result<(), StoreError> {
         let mut line = event.to_line()?.into_bytes();
         line.push(b'\n');
@@ -42,7 +44,20 @@ impl SessionStore {
             .mode(0o600)
             .open(&path)
         {
-            Ok(file) => file,
+            Ok(file) => {
+                // The folder is synced once per run, right after the
+                // file is made, so its name is on disk from the first
+                // event on. A failure of the sync is an error like any
+                // other failure of a write.
+                let folder = self.root.join("sessions");
+                File::open(&folder)
+                    .and_then(|handle| handle.sync_all())
+                    .map_err(|source| StoreError::Io {
+                        path: folder,
+                        source,
+                    })?;
+                file
+            }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                 let entry = std::fs::symlink_metadata(&path).map_err(|source| StoreError::Io {
                     path: path.clone(),
