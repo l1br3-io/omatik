@@ -299,6 +299,37 @@ mod tests {
         );
     }
 
+    /// A front matter whose `name:` holds nothing, or only empty
+    /// quotes: an empty value is no value, and the folder's name
+    /// stands in, as when the line is not there.
+    #[test]
+    fn an_empty_name_leaves_the_folder_s_name() {
+        let dir = TestDir::new();
+        let root = dir.file("root");
+        let bare = skill(
+            &root,
+            "bare",
+            b"---\nname:\ndescription: the bare one.\n---\n\nbody\n",
+        );
+        let empty_quotes = skill(
+            &root,
+            "empty-quotes",
+            b"---\nname: \"\"\ndescription: the empty-quoted one.\n---\n\nbody\n",
+        );
+        let found = list(&[root]);
+        assert_eq!(
+            found,
+            vec![
+                format!("- bare: the bare one. ({})", bare.display()),
+                format!(
+                    "- empty-quotes: the empty-quoted one. ({})",
+                    empty_quotes.display()
+                ),
+            ],
+            "the folder's name stands in: {found:?}"
+        );
+    }
+
     /// A folded description (`>` with indented lines under it), a
     /// quoted one, and a literal block (`|`): each is listed with the
     /// description a person would read, the lines of a block joined
