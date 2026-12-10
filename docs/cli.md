@@ -46,7 +46,10 @@ store and the run starts from it; the first event of the new run names
 the older one in `resumed`, and a new prompt is still needed.
 `--continue` does the same with the latest run started in the run's
 working directory. With both flags, the run `--resume` names is the one
-that continues. A run that cannot be found is a usage error.
+that continues. A run that cannot be found is a usage error. A run
+that was resumed itself brings the runs it continues along, oldest
+first; a run of that line which the store no longer has ends it
+there.
 
 ## Text mode
 
