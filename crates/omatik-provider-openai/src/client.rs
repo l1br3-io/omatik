@@ -40,8 +40,9 @@ pub const CONNECT_LIMIT: Duration = Duration::from_secs(30);
 /// The most time without any byte of the answer.
 pub const READ_LIMIT: Duration = Duration::from_secs(120);
 
-/// What a retry waits through. The tests hand in a sleeper that only
-/// records, so no test waits.
+/// What a retry waits through. The tests hand in a sleeper of their own:
+/// most only record the waits, so no test waits, and the cancel test's
+/// sleeper holds its first slice until the test has set the cancel.
 type Sleeper = Arc<dyn Fn(Duration) + Send + Sync>;
 
 /// The waits between attempts, as the spec lists them. Under the cap of
