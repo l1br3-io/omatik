@@ -117,6 +117,15 @@ fn moment_from_word(word: &str) -> Option<Moment> {
         .map(|(moment, _)| *moment)
 }
 
+/// The word one moment is spelled with, in the file and in the JSON a
+/// hook is given.
+pub(crate) fn moment_word(moment: Moment) -> &'static str {
+    MOMENT_WORDS
+        .iter()
+        .find(|(known, _)| *known == moment)
+        .map_or("run_started", |(_, word)| word)
+}
+
 /// A hook's number, counting from 1, as the errors spell it.
 fn hook_number(position: usize) -> u32 {
     // A file with more hooks than fit in 32 bits is beyond absurd; the

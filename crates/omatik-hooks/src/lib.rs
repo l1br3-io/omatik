@@ -7,6 +7,17 @@
 //! what a block does, and that a hook is never asked about a call the
 //! policy already denied. So a hook can stop something the policy
 //! allowed, and can never allow what the policy denied.
+//!
+//! A hook runs as `/bin/sh -c <command>` in the run's working
+//! directory, gets the filtered environment the host built and one
+//! JSON object on its standard input, and says what it said with its
+//! exit code: 0 goes on, 2 blocks, and any other end is an error the
+//! action goes on from. Nothing is shown while a hook runs, and a
+//! hook's output is untrusted input: kept as text, never parsed.
+//!
+//! The futures of this crate are polled inside a tokio 1.x runtime
+//! with its time driver on (`enable_all`). Polled outside one, every
+//! hook panics: there is no reactor running.
 #![warn(missing_docs)]
 
 mod config;
@@ -17,8 +28,266 @@ mod testdir;
 
 pub mod prelude {
     //! The items a user of `omatik-hooks` almost always names.
+    //!
+    //! What a hook said comes back as the core's `HookOutcome`; a
+    //! program that embeds both crates names it from `omatik-core`.
 
+    pub use crate::Hooks;
     pub use crate::config::{Hook, HookList, HooksError};
 }
 
 pub use crate::config::{Hook, HookList, HooksError};
+
+use std::path::PathBuf;
+
+use omatik_core::adapter::{BoxFut, CallRequest, HookOutcome, Moment};
+
+/// The user's hooks: the `[[hooks]]` tables of `omatik.toml`, and what
+/// a hook is given when one runs. A run asks it by handing one in as
+/// its hooks (`omatik_core::adapter::Hooks`). With no table, nothing
+/// runs.
+pub struct Hooks {
+    /// The hooks, in the order of the file.
+    hooks: HookList,
+    /// The environment a hook is given. What the host hands over is
+    /// already filtered, and nothing is added here.
+    environment: Vec<(String, String)>,
+    /// The run's id, as its 32 hex characters.
+    run: String,
+    /// The run's working directory.
+    cwd: String,
+}
+
+impl Hooks {
+    /// Builds the hooks from the tables the file parsed, the filtered
+    /// environment a hook is given, the run's id, and the run's
+    /// working directory: the four things a hook is handed when it is
+    /// asked.
+    pub fn new(
+        hooks: HookList,
+        environment: Vec<(String, String)>,
+        run: impl Into<String>,
+        cwd: impl Into<String>,
+    ) -> Self {
+        Self {
+            hooks,
+            environment,
+            run: run.into(),
+            cwd: cwd.into(),
+        }
+    }
+}
+
+/// The one JSON object a hook of this moment is given on its standard
+/// input: the moment, the run's id, the directory, and at the two tool
+/// moments the tool and its arguments, as the call names them.
+fn given_json(moment: Moment, run: &str, cwd: &str, call: Option<&CallRequest>) -> String {
+    use serde_json::Value;
+    let mut object = serde_json::Map::new();
+    object.insert(
+        String::from("event"),
+        Value::from(config::moment_word(moment)),
+    );
+    object.insert(String::from("run"), Value::from(run));
+    object.insert(String::from("cwd"), Value::from(cwd));
+    if let Some(call) = call {
+        object.insert(String::from("tool"), Value::from(call.tool.as_str()));
+        object.insert(
+            String::from("arguments"),
+            Value::Object(call.arguments.clone()),
+        );
+    }
+    Value::Object(object).to_string()
+}
+
+impl omatik_core::adapter::Hooks for Hooks {
+    fn run(&self, moment: Moment, call: Option<&CallRequest>) -> BoxFut<'static, Vec<HookOutcome>> {
+        // The hooks of the moment, in the order of the file; a hook of
+        // another moment is not run.
+        let hooks: Vec<Hook> = self
+            .hooks
+            .hooks()
+            .iter()
+            .filter(|hook| hook.event == moment)
+            .cloned()
+            .collect();
+        let input = given_json(moment, &self.run, &self.cwd, call);
+        let cwd = PathBuf::from(&self.cwd);
+        let environment = self.environment.clone();
+        Box::pin(async move {
+            let ran = run::run_moment(moment, &hooks, &cwd, &environment, input.as_bytes()).await;
+            // What came of each hook that ran, in the order they ran.
+            hooks
+                .iter()
+                .zip(ran)
+                .map(|(hook, outcome)| HookOutcome {
+                    hook: hook.command.clone(),
+                    blocked: outcome.blocked,
+                    error: outcome.reason,
+                    duration_ms: outcome.duration_ms,
+                })
+                .collect()
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use omatik_core::adapter::{CallRequest, Hooks as CoreHooks, Moment};
+    use serde_json::Value;
+
+    use crate::Hooks;
+    use crate::config::HookList;
+    use crate::testdir::{TestDir, block_on};
+
+    /// The run's id a test hands its hooks.
+    const RUN: &str = "3f9c1b7d2e5a4c6f8a0b1c2d3e4f5a6b";
+
+    /// A `read_file` call, as the model would ask for one.
+    fn a_call() -> CallRequest {
+        let mut arguments = serde_json::Map::new();
+        arguments.insert(String::from("path"), Value::from("notes.txt"));
+        CallRequest {
+            call: String::from("call_1"),
+            tool: String::from("read_file"),
+            arguments,
+        }
+    }
+
+    /// Asked at each of the four moments, it runs the hooks of that
+    /// moment and no other, and it is used as `dyn Hooks`.
+    #[test]
+    fn asked_at_each_moment_it_runs_that_moments_hooks_and_no_others() {
+        let dir = TestDir::new();
+        let list = HookList::parse(
+            "[[hooks]]\nevent = \"run_started\"\ncommand = \"echo started >> which.txt\"\n\n\
+             [[hooks]]\nevent = \"before_tool\"\ncommand = \"echo before >> which.txt\"\n\n\
+             [[hooks]]\nevent = \"after_tool\"\ncommand = \"echo after >> which.txt\"\n\n\
+             [[hooks]]\nevent = \"run_finished\"\ncommand = \"echo finished >> which.txt\"\n",
+        )
+        .expect("the hooks parse");
+        // The trait object the core takes: the adapter compiles as
+        // `dyn Hooks`.
+        let hooks: Box<dyn CoreHooks> = Box::new(Hooks::new(
+            list,
+            Vec::new(),
+            RUN,
+            dir.path().display().to_string(),
+        ));
+
+        for (moment, word) in [
+            (Moment::RunStarted, "started"),
+            (Moment::BeforeTool, "before"),
+            (Moment::AfterTool, "after"),
+            (Moment::RunFinished, "finished"),
+        ] {
+            let outcomes = block_on(hooks.run(moment, None));
+            assert_eq!(
+                outcomes.len(),
+                1,
+                "the one hook of {word} ran, and no other"
+            );
+            let outcome = outcomes.first().expect("the one outcome");
+            assert!(
+                outcome.hook.contains(word),
+                "the hook of {word} is the one that ran: {}",
+                outcome.hook
+            );
+        }
+        // Every hook ran, once, in the order the moments were asked.
+        let which =
+            std::fs::read_to_string(dir.file("which.txt")).expect("the hooks wrote their words");
+        assert_eq!(which, "started\nbefore\nafter\nfinished\n", "{which:?}");
+    }
+
+    /// At `before_tool`, exit 2 comes back as a block with the hook's
+    /// reason, and the hooks after it are not run.
+    #[test]
+    fn a_block_at_before_tool_comes_back_with_its_reason_and_ends_the_matter() {
+        let dir = TestDir::new();
+        let list = HookList::parse(
+            "[[hooks]]\nevent = \"before_tool\"\ncommand = \"echo no way >&2; exit 2\"\n\n\
+             [[hooks]]\nevent = \"before_tool\"\ncommand = \"echo never >> which.txt\"\n",
+        )
+        .expect("the hooks parse");
+        let hooks = Hooks::new(list, Vec::new(), RUN, dir.path().display().to_string());
+        let outcomes = block_on(hooks.run(Moment::BeforeTool, Some(&a_call())));
+        assert_eq!(outcomes.len(), 1, "the hooks after the block are not run");
+        let first = outcomes.first().expect("the one outcome");
+        assert!(first.blocked, "exit 2 is a block");
+        assert_eq!(
+            first.error.as_deref(),
+            Some("no way"),
+            "the hook's reason comes back with the block"
+        );
+    }
+
+    /// An error - exit 1, a command that does not exist, a timeout -
+    /// comes back as an error and never as a block.
+    #[test]
+    fn an_error_comes_back_as_an_error_and_never_as_a_block() {
+        let dir = TestDir::new();
+        let list = HookList::parse(
+            "[[hooks]]\nevent = \"after_tool\"\ncommand = \"exit 1\"\n\n\
+             [[hooks]]\nevent = \"after_tool\"\ncommand = \"omatik-no-such-command-4f6b\"\n\n\
+             [[hooks]]\nevent = \"after_tool\"\ncommand = \"/bin/sleep 3000; echo never\"\ntimeout_s = 1\n",
+        )
+        .expect("the hooks parse");
+        let hooks = Hooks::new(list, Vec::new(), RUN, dir.path().display().to_string());
+        let outcomes = block_on(hooks.run(Moment::AfterTool, Some(&a_call())));
+        assert_eq!(outcomes.len(), 3, "every hook ran, whatever it said");
+        for outcome in &outcomes {
+            assert!(!outcome.blocked, "an error is never a block: {outcome:?}");
+            assert!(
+                outcome.error.is_some(),
+                "an error says what went wrong: {outcome:?}"
+            );
+        }
+    }
+
+    /// The JSON a hook is given, seen through the public adapter: the
+    /// moment, the run's id and the directory at every moment, and at
+    /// a tool moment the tool and its arguments; at another moment,
+    /// neither of them.
+    #[test]
+    fn a_hook_is_given_the_moment_run_cwd_and_at_a_tool_moment_the_tools_call() {
+        let dir = TestDir::new();
+        let list = HookList::parse(
+            "[[hooks]]\nevent = \"run_started\"\ncommand = \"cat > started.json\"\n\n\
+             [[hooks]]\nevent = \"before_tool\"\ncommand = \"cat > before.json\"\n",
+        )
+        .expect("the hooks parse");
+        let hooks = Hooks::new(list, Vec::new(), RUN, dir.path().display().to_string());
+
+        block_on(hooks.run(Moment::RunStarted, None));
+        let started: Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.file("started.json")).expect("the hook copied its input"),
+        )
+        .expect("the copy is one JSON object");
+        assert_eq!(started.get("event"), Some(&Value::from("run_started")));
+        assert_eq!(started.get("run"), Some(&Value::from(RUN)));
+        assert_eq!(
+            started.get("cwd"),
+            Some(&Value::from(dir.path().display().to_string()))
+        );
+        assert!(
+            started.get("tool").is_none() && started.get("arguments").is_none(),
+            "no tool moment, no tool in what the hook is given: {started}"
+        );
+
+        block_on(hooks.run(Moment::BeforeTool, Some(&a_call())));
+        let before: Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.file("before.json")).expect("the hook copied its input"),
+        )
+        .expect("the copy is one JSON object");
+        assert_eq!(before.get("event"), Some(&Value::from("before_tool")));
+        assert_eq!(before.get("run"), Some(&Value::from(RUN)));
+        assert_eq!(before.get("tool"), Some(&Value::from("read_file")));
+        assert_eq!(
+            before
+                .get("arguments")
+                .and_then(|arguments| arguments.get("path")),
+            Some(&Value::from("notes.txt"))
+        );
+    }
+}
