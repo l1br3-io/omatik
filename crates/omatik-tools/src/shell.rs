@@ -1509,10 +1509,9 @@ mod tests {
         // command's.
         assert!(
             outcome.output.contains("OMATIK_HAND_TEST=seen"),
-            "the handed variable arrives: {}",
-            outcome.output
+            "the handed variable did not arrive"
         );
-        // No command output in the message: even if the parent's
+        // No command output in either message: even if the parent's
         // `env_clear()` were dropped one day, a red run would print the
         // sentence alone and nothing of any environment.
         assert!(
