@@ -1991,8 +1991,7 @@ fn the_hook_is_given_the_runs_own_id() {
 #[test]
 fn a_hooks_key_of_the_wrong_shape_exits_two_saying_list_of_tables() {
     let world = sandbox();
-    std::fs::write(world.work.join("omatik.toml"), "hooks = 3\n")
-        .expect("the file is written");
+    std::fs::write(world.work.join("omatik.toml"), "hooks = 3\n").expect("the file is written");
     let outcome = run_binary(
         &["run", "--format", "json", "--model", "test-model", "Read."],
         &[],
