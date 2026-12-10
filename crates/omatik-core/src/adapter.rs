@@ -271,8 +271,15 @@ pub trait Ask: Send + Sync {
 /// Runs the user's scripts at the fixed moments. A hook can only block.
 pub trait Hooks: Send + Sync {
     /// Runs every hook of the moment, in the adapter's own order. The call
-    /// is handed over at the two tool moments.
-    fn run(&self, moment: Moment, call: Option<&CallRequest>) -> BoxFut<'static, Vec<HookOutcome>>;
+    /// is handed over at the two tool moments. The cancel flag is handed
+    /// over because a hook can wait long; the time limit is the adapter's
+    /// to keep.
+    fn run(
+        &self,
+        moment: Moment,
+        call: Option<&CallRequest>,
+        cancel: Cancel,
+    ) -> BoxFut<'static, Vec<HookOutcome>>;
 }
 
 /// Gives the text that goes in front of the prompt.
@@ -471,7 +478,7 @@ mod tests {
             Answer::Allow
         );
         assert!(
-            block_on(host.hooks.run(Moment::RunStarted, None)).is_empty(),
+            block_on(host.hooks.run(Moment::RunStarted, None, Cancel::new())).is_empty(),
             "no hooks are scripted"
         );
         assert_eq!(block_on(host.instructions.system_text()), None);
