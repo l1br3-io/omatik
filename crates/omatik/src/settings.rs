@@ -19,7 +19,6 @@
 
 use std::path::{Path, PathBuf};
 
-use omatik_store::StoreError;
 use serde::Deserialize;
 
 /// What went wrong while resolving the settings, or while reading
@@ -184,15 +183,11 @@ pub fn resolve(
         .or(file.max_turns)
         .unwrap_or(DEFAULT_MAX_TURNS);
     // The rule of where runs are kept lives in the store: `OMATIK_HOME`
-    // when the lookup has it, else `.omatik` under `HOME`, else no home
-    // directory. The store hands back no other error for it, and its
-    // message is this one.
-    let home = match omatik_store::paths::default_dir(env_value) {
-        Ok(home) => home,
-        Err(StoreError::NoHomeDirectory) | Err(_) => {
-            return Err(SettingsError::NoHomeDirectory);
-        }
-    };
+    // when the lookup has it, else `.omatik` under `HOME`. Whatever the
+    // store hands back, the settings say there is no home directory,
+    // with the same message.
+    let home =
+        omatik_store::paths::default_dir(env_value).map_err(|_| SettingsError::NoHomeDirectory)?;
     let (working_directory, policy_path) = paths(flags, current_directory);
     Ok(Settings {
         model,
@@ -206,7 +201,8 @@ pub fn resolve(
     })
 }
 
-/// The run's working directory, made absolute, and the policy file to/// read: what the flags and the current directory make of the two
+/// The run's working directory, made absolute, and the policy file to
+/// read: what the flags and the current directory make of the two
 /// paths. The run command calls this before it resolves, to read the
 /// policy file once, and [`resolve`] calls it again for its own
 /// settings; both read the same two paths, from the same two inputs.
