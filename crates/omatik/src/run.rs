@@ -431,7 +431,8 @@ mod tests {
         let warning = "the mcp line: \u{202e}reversed \u{1b}[31m".to_owned();
 
         let mut buffer = Vec::new();
-        write_warnings(&mut buffer, &[warning.clone()], true).expect("the line is written");
+        write_warnings(&mut buffer, std::slice::from_ref(&warning), true)
+            .expect("the line is written");
         assert_eq!(
             String::from_utf8(buffer).expect("the line is text"),
             "omatik: the mcp line: \\u202ereversed \\u001b[31m\n",
