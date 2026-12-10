@@ -1705,16 +1705,16 @@ fn an_agents_md_in_the_working_directory_is_in_the_system_prompt() {
         .get("text")
         .and_then(serde_json::Value::as_str)
         .expect("a prompt has text");
-    assert!(
-        text.starts_with(omatik_instructions::BASE_TEXT),
-        "the base text comes first: {text:?}"
-    );
-    assert!(
-        text.contains(&format!(
-            "# From: {}\nthe project's own rules",
+    // The whole system prompt: the base text and the one piece, and
+    // nothing else, so a word read from above the sandbox shows.
+    assert_eq!(
+        text,
+        format!(
+            "{}\n\n# From: {}\nthe project's own rules\n",
+            omatik_instructions::BASE_TEXT,
             agents.display()
-        )),
-        "the file's text is in it, under its header: {text:?}"
+        ),
+        "the base text and the one piece, and nothing else: {text:?}"
     );
 }
 
@@ -1752,12 +1752,16 @@ fn a_skill_is_listed_in_the_system_prompt_and_read_file_returns_its_text() {
         .get("text")
         .and_then(serde_json::Value::as_str)
         .expect("a prompt has text");
-    assert!(
-        text.contains(&format!(
-            "- greet: how to greet. ({})",
+    // The whole system prompt: the base text and the one skill line,
+    // and nothing else, so a skill read from above the sandbox shows.
+    assert_eq!(
+        text,
+        format!(
+            "{}\n\n- greet: how to greet. ({})",
+            omatik_instructions::BASE_TEXT,
             skill_file.display()
-        )),
-        "the skill is listed in the system prompt: {text:?}"
+        ),
+        "the base text and the one skill line, and nothing else: {text:?}"
     );
     let result = event_of(&run_events, "tool.result").expect("the call ran");
     let output = result
