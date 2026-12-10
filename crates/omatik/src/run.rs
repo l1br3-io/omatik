@@ -141,11 +141,35 @@ pub fn run(
         None
     };
 
-    let agent = assemble(&resolved, file_text.as_ref(), request.mode, environment)?;
+    let agent = {
+        // Each warning of the policy file is one line on standard
+        // error, before the run's first event; every usage error above
+        // printed its own reason alone. A standard error that cannot
+        // take the line is no reason to stop: the warnings are
+        // advisory, and the run goes on.
+        let warnings = file_text
+            .as_ref()
+            .map(|file| file.warnings.as_slice())
+            .unwrap_or(&[]);
+        let _ = write_warnings(&mut std::io::stderr(), warnings);
+        assemble(&resolved, file_text.as_ref(), request.mode, environment)?
+    };
     let (conversation, resumed) = resumed
         .map(|(id, conversation)| (conversation, Some(id)))
         .unwrap_or_else(|| (Vec::new(), None));
     run_agent(agent, &prompt, &working_directory, conversation, resumed)
+}
+
+/// Writes each warning of the policy file as one line on `err`,
+/// starting with `omatik: `, each with its line break.
+///
+/// # Errors
+/// When the writer cannot take a line.
+fn write_warnings<W: std::io::Write>(err: &mut W, warnings: &[String]) -> std::io::Result<()> {
+    for warning in warnings {
+        writeln!(err, "omatik: {warning}")?;
+    }
+    Ok(())
 }
 
 /// The run to start from: its id, and the conversation its events
@@ -376,7 +400,7 @@ impl Clock for WallClock {
 
 #[cfg(test)]
 mod tests {
-    use super::{RunOutput, WallClock, conversation_of, exit_code};
+    use super::{RunOutput, WallClock, conversation_of, exit_code, write_warnings};
     use omatik_core::adapter::Clock as _;
     use omatik_core::conversation::{Message, Part, Role};
     use omatik_core::event::{
@@ -542,6 +566,38 @@ mod tests {
             }
             other => panic!("the call's message is {other:?}"),
         }
+    }
+
+    /// One warning of the policy file is one line on the writer,
+    /// starting with `omatik: `, ending with a line break.
+    #[test]
+    fn a_warning_is_one_line_starting_with_omatik() {
+        let mut buffer = Vec::new();
+        write_warnings(
+            &mut buffer,
+            &[
+                "mcp servers are a part this build does not have: the mcp table is ignored"
+                    .to_owned(),
+            ],
+        )
+        .expect("the line is written");
+        assert_eq!(
+            String::from_utf8(buffer).expect("the line is text"),
+            "omatik: mcp servers are a part this build does not have: \
+             the mcp table is ignored\n"
+        );
+
+        // Two warnings, two lines, in the order they were collected.
+        let mut buffer = Vec::new();
+        write_warnings(
+            &mut buffer,
+            &["the first".to_owned(), "the second".to_owned()],
+        )
+        .expect("the lines are written");
+        assert_eq!(
+            String::from_utf8(buffer).expect("the lines are text"),
+            "omatik: the first\nomatik: the second\n"
+        );
     }
 
     /// A call that has its result reads back as it always did: nothing

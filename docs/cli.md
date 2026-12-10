@@ -77,8 +77,9 @@ is the exact answer.
 
 Standard output gets the run's events, one JSON object per line, and
 nothing else — the same bytes as the session file the store wrote for
-that run. Standard error gets output only when the exit code is 2. The
-event lines are on [Events](events.md).
+that run. Standard error gets output when the exit code is 2, and for
+one line that says a table of `omatik.toml` was ignored. The event
+lines are on [Events](events.md).
 
 ## Exit codes
 

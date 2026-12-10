@@ -161,6 +161,11 @@ fn json_mode_equals_the_session_file_and_the_golden_file() {
         b"",
     );
     assert_eq!(outcome.code, 0, "the run completed: {:?}", outcome.stderr);
+    assert!(
+        outcome.stderr.is_empty(),
+        "standard error is empty in JSON mode: {:?}",
+        outcome.stderr
+    );
     let stdout = String::from_utf8(outcome.stdout).expect("the events are text");
 
     // The session file of that run: the same bytes.
@@ -183,6 +188,79 @@ fn json_mode_equals_the_session_file_and_the_golden_file() {
     let actual = placeholders(&stdout, &run_id, &world.work);
     let golden = include_str!("golden/plain.jsonl");
     assert_eq!(actual, golden, "the run is the golden run");
+}
+
+/// A table of `omatik.toml` for a part this build does not have is
+/// ignored, with its one line on standard error: in JSON mode, with
+/// the exit code 0 and every line of standard output an event, the
+/// line is standard error's whole content; in text mode it comes
+/// before the counts.
+#[test]
+fn an_ignored_table_is_one_line_on_standard_error_in_both_modes() {
+    let world = sandbox();
+    std::fs::write(world.work.join("omatik.toml"), "[mcp]\nanswer = \"x\"\n")
+        .expect("the test's omatik.toml is written");
+    let warning =
+        "omatik: mcp servers are a part this build does not have: the mcp table is ignored\n";
+
+    let server = start_server();
+    server.script(text_stream("All done."));
+    let outcome = run_binary(
+        &[
+            "run",
+            "--format",
+            "json",
+            "--model",
+            "test-model",
+            "--base-url",
+            &server_url(&server),
+            "Say hello.",
+        ],
+        &[],
+        &world.work,
+        &world.home,
+        b"",
+    );
+
+    assert_eq!(outcome.code, 0, "the run completed: {:?}", outcome.stderr);
+    let stdout = String::from_utf8(outcome.stdout).expect("the events are text");
+    for line in stdout.lines() {
+        serde_json::from_str::<serde_json::Value>(line).expect("every line is an event");
+    }
+    let stderr = String::from_utf8(outcome.stderr).expect("the warning is text");
+    assert_eq!(
+        stderr, warning,
+        "the line is standard error's whole content"
+    );
+
+    // Text mode: the same line, before the counts.
+    let server = start_server();
+    server.script(text_stream("All done."));
+    let outcome = run_binary(
+        &[
+            "run",
+            "--model",
+            "test-model",
+            "--base-url",
+            &server_url(&server),
+            "Say hello.",
+        ],
+        &[],
+        &world.work,
+        &world.home,
+        b"",
+    );
+
+    assert_eq!(outcome.code, 0, "the run completed: {:?}", outcome.stderr);
+    let stderr = String::from_utf8(outcome.stderr).expect("the warning is text");
+    assert!(
+        stderr.starts_with(&warning),
+        "the line comes before everything else: {stderr:?}"
+    );
+    assert!(
+        stderr.ends_with("tokens: in 1304, out 150\n"),
+        "the counts are last: {stderr:?}"
+    );
 }
 
 /// The run's id, from the first event of a JSON-mode run.
@@ -400,6 +478,11 @@ fn nothing_at_the_address_exits_one_and_the_last_event_says_failed() {
     );
 
     assert_eq!(outcome.code, 1, "the run failed");
+    assert!(
+        outcome.stderr.is_empty(),
+        "standard error is empty in JSON mode: {:?}",
+        outcome.stderr
+    );
     let stdout = String::from_utf8(outcome.stdout).expect("the events are text");
     assert_eq!(the_last_status(&stdout), "failed");
     let run_events = events(&stdout);
