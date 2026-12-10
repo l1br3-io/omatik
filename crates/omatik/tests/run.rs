@@ -342,3 +342,174 @@ fn the_key_is_not_in_what_a_command_sees() {
         "the mask had nothing to hide: {output:?}"
     );
 }
+
+/// An address nothing answers at: a port that was taken and let go.
+fn an_empty_address() -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a port is taken");
+    let address = listener.local_addr().expect("the address is known");
+    drop(listener);
+    format!("http://{address}/v1")
+}
+
+/// The last event's kind and status, for the ends a run can come to.
+fn the_last_status(text: &str) -> String {
+    let last = text.lines().last().expect("the run wrote events");
+    serde_json::from_str::<serde_json::Value>(last)
+        .expect("the last line is one JSON object")
+        .get("status")
+        .and_then(serde_json::Value::as_str)
+        .expect("the last event is a run.completed")
+        .to_owned()
+}
+
+/// Case 5, nothing at the address: exit 1, and the last event says
+/// failed. The error event is in the events before the end.
+#[test]
+fn nothing_at_the_address_exits_one_and_the_last_event_says_failed() {
+    let world = sandbox();
+    let server = start_server();
+    drop(server);
+    let base_url = an_empty_address();
+    let outcome = run_binary(
+        &[
+            "run",
+            "--format",
+            "json",
+            "--model",
+            "test-model",
+            "--base-url",
+            &base_url,
+            "Say hello.",
+        ],
+        &[],
+        &world.work,
+        &world.home,
+        b"",
+    );
+
+    assert_eq!(outcome.code, 1, "the run failed");
+    let stdout = String::from_utf8(outcome.stdout).expect("the events are text");
+    assert_eq!(the_last_status(&stdout), "failed");
+    let run_events = events(&stdout);
+    let error = event_of(&run_events, "error").expect("an error is in the events");
+    assert_eq!(
+        error.get("fatal").and_then(serde_json::Value::as_bool),
+        Some(true)
+    );
+}
+
+/// Case 6, no model set: exit 2, nothing on standard output, and one
+/// line on standard error that says how to set one.
+#[test]
+fn no_model_set_exits_two_with_one_line_on_standard_error() {
+    let world = sandbox();
+    let outcome = run_binary(&["run", "Say hello."], &[], &world.work, &world.home, b"");
+
+    assert_eq!(outcome.code, 2);
+    assert!(
+        outcome.stdout.is_empty(),
+        "nothing on standard output: {:?}",
+        outcome.stdout
+    );
+    let stderr = String::from_utf8(outcome.stderr).expect("the reason is text");
+    assert_eq!(
+        stderr.lines().count(),
+        1,
+        "one line on standard error: {stderr:?}"
+    );
+    assert!(stderr.contains("--model"), "says how to set one: {stderr}");
+}
+
+/// Case 7, a broken `omatik.toml`: exit 2, nothing on standard output,
+/// and one line on standard error that names the rule.
+#[test]
+fn a_broken_omatik_toml_exits_two_and_names_the_rule() {
+    let world = sandbox();
+    std::fs::write(
+        world.work.join("omatik.toml"),
+        "[[rules]]\ntool = \"shell\"\ndecision = \"maybe\"\n",
+    )
+    .expect("the test's omatik.toml is written");
+    let server = start_server();
+    let args = json_run(&server, "Say hello.");
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let outcome = run_binary(&refs, &[], &world.work, &world.home, b"");
+
+    assert_eq!(outcome.code, 2);
+    assert!(
+        outcome.stdout.is_empty(),
+        "nothing on standard output: {:?}",
+        outcome.stdout
+    );
+    let stderr = String::from_utf8(outcome.stderr).expect("the reason is text");
+    assert_eq!(
+        stderr.lines().count(),
+        1,
+        "one line on standard error: {stderr:?}"
+    );
+    assert!(stderr.contains("rule 1"), "names the rule: {stderr}");
+}
+
+/// A `--cwd` that names no directory stops the run before anything
+/// runs: exit 2, and one line on standard error that names the
+/// directory (added 2026-12-10, question 44, on the owner's standing
+/// word).
+#[test]
+fn a_cwd_that_names_no_directory_exits_two_and_names_it() {
+    let world = sandbox();
+    let server = start_server();
+    let args = json_run(&server, "Say hello.");
+    let mut argv: Vec<&str> = args.iter().map(String::as_str).collect();
+    let missing = world.work.join("no-such-dir").display().to_string();
+    let position = argv
+        .iter()
+        .position(|argument| *argument == "--base-url")
+        .expect("the base url flag")
+        + 2;
+    argv.insert(position, "--cwd");
+    argv.insert(position + 1, &missing);
+    let outcome = run_binary(&argv, &[], &world.work, &world.home, b"");
+
+    assert_eq!(outcome.code, 2);
+    assert!(
+        outcome.stdout.is_empty(),
+        "nothing on standard output: {:?}",
+        outcome.stdout
+    );
+    let stderr = String::from_utf8(outcome.stderr).expect("the reason is text");
+    assert_eq!(
+        stderr.lines().count(),
+        1,
+        "one line on standard error: {stderr:?}"
+    );
+    assert!(stderr.contains(&missing), "names the directory: {stderr}");
+}
+
+/// Case 8, `--max-turns 1` with a model that calls a tool: exit 4, and
+/// the last event says limit. The call is denied by the default, the
+/// turn is whole all the same, and the limit ends the run.
+#[test]
+fn a_max_turns_of_one_with_a_calling_model_exits_four() {
+    let world = sandbox();
+    let server = start_server();
+    server.script(tool_call_stream(
+        "call_1",
+        "shell",
+        r#"{"command":"echo through"}"#,
+    ));
+    let args = json_run(&server, "Run the echo.");
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let mut argv: Vec<&str> = Vec::new();
+    for argument in &refs {
+        argv.push(argument);
+        if *argument == "json" {
+            argv.push("--max-turns");
+            argv.push("1");
+        }
+    }
+    let outcome = run_binary(&argv, &[], &world.work, &world.home, b"");
+
+    assert_eq!(outcome.code, 4, "the run stopped at its limit");
+    let stdout = String::from_utf8(outcome.stdout).expect("the events are text");
+    assert_eq!(the_last_status(&stdout), "limit");
+}
