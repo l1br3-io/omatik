@@ -1173,6 +1173,29 @@ mod tests {
         assert_eq!(ran.reason, None, "nothing went wrong: {:?}", ran.reason);
     }
 
+    /// The standard output of a hook is no pipe: nothing reads it, and
+    /// the hook's own check sees that. The hook says it in fixed words
+    /// to a file, and nothing it writes on standard output comes back.
+    #[test]
+    fn the_standard_output_of_a_hook_is_not_a_pipe() {
+        let dir = TestDir::new();
+        let hook = Hook {
+            event: Moment::BeforeTool,
+            command: String::from(
+                "if [ -p /dev/stdout ]; then echo PIPE >> outcheck.txt; else echo NOT_A_PIPE >> outcheck.txt; fi",
+            ),
+            timeout_s: 30,
+        };
+        let ran = block_on(run_one(&hook, dir.path(), &[], b"{}", &Cancel::new()));
+        assert!(!ran.blocked, "exit 0 goes on");
+        let said =
+            std::fs::read_to_string(dir.file("outcheck.txt")).expect("the hook reported");
+        assert_eq!(
+            said, "NOT_A_PIPE\n",
+            "the standard output is not a pipe: {said:?}"
+        );
+    }
+
     /// The measured case: the hook's shell ends at once, but something
     /// it started still holds its standard error open. At the limit
     /// the group is killed through the number taken when the hook
