@@ -250,6 +250,11 @@ fn run_agent(
         .enable_all()
         .build()
         .map_err(RunError::Runtime)?;
+    // The interrupt: the first Ctrl-C sets the cancel flag, so the run
+    // ends stopped at its next step; a second one ends the process at
+    // once. The watcher lives on the run's runtime and goes with it.
+    let cancel = Cancel::new();
+    watch_interrupt(&runtime, cancel.clone());
     let output = runtime.block_on(omatik_core::run::run(RunInput {
         adapters: agent.adapters,
         conversation,
@@ -261,9 +266,40 @@ fn run_agent(
         turn_limit: agent.turn_limit,
         secrets: agent.secrets,
         clock: Box::new(WallClock),
-        cancel: Cancel::new(),
+        cancel,
     }));
+    // The run is over: every event is saved and every sink has taken
+    // it. The runtime is shut down in the background, so the process
+    // does not wait for the blocking call an adapter parked when the
+    // cancel won - a request the model never finished answering. The
+    // socket it holds closes when the process ends.
+    runtime.shutdown_background();
     Ok(ExitCode::from(exit_code(&output)))
+}
+
+/// Watches the interrupt signal on the runtime while a run goes on:
+/// the first Ctrl-C sets the cancel flag, so the run ends stopped at
+/// its next step, and a second one ends the process at once. The
+/// watcher lives until the runtime does. When the signal cannot be
+/// watched, the run goes on without this one: nothing else is here to
+/// stop it.
+fn watch_interrupt(runtime: &tokio::runtime::Runtime, cancel: Cancel) {
+    runtime.spawn(async move {
+        let Ok(mut interrupt) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+        else {
+            return;
+        };
+        interrupt.recv().await;
+        cancel.cancel();
+        // The second Ctrl-C ends the process at once, with the exit
+        // code of an interrupted run. It has no test: nothing in this
+        // build ignores a cancel for long, so the path cannot be
+        // reached in a test. It is read at review and is on the
+        // findings list.
+        interrupt.recv().await;
+        std::process::exit(130);
+    });
 }
 
 /// The exit code for how a run ended: 0 done and nothing denied, 1

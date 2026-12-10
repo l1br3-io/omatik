@@ -17,11 +17,12 @@ serde.workspace = true
 toml = "1.2.3"
 # The events' arguments, and the JSON of a tool call's line.
 serde_json.workspace = true
-# The runtime that runs the core's futures, with all of its drivers.
+# The runtime that runs the core's futures, with all of its drivers,
+# and the watch on the interrupt signal.
 [dependencies.tokio]
 version = "1"
 default-features = false
-features = ["rt-multi-thread", "time"]
+features = ["rt-multi-thread", "time", "signal"]
 
 # The core: the sinks fill its EventSink slot, and the events drive them.
 [dependencies.omatik-core]

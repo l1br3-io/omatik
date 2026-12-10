@@ -7,7 +7,8 @@
 mod harness;
 
 use harness::{
-    FakeModelServer, RunOutcome, run_binary, sandbox, start_server, text_stream, tool_call_stream,
+    FakeModelServer, Piece, RunOutcome, ScriptedResponse, run_binary, sandbox, spawn_binary,
+    start_server, text_stream, tool_call_stream,
 };
 use std::path::Path;
 
@@ -697,4 +698,86 @@ fn the_prompt_on_standard_input_gives_the_same_answer_as_the_argument() {
             "{name}: the same answer as the same prompt as an argument"
         );
     }
+}
+
+/// Case 12, on Unix only: a first Ctrl-C ends the run at its next step.
+/// The test starts the binary against a model server that holds its
+/// answer, waits until the server has the request, sends the interrupt
+/// signal to the child, and the run ends with exit 130 and `stopped`
+/// last, its events whole in the session file.
+#[cfg(unix)]
+#[test]
+fn a_first_ctrl_c_ends_the_run_stopped_with_exit_130() {
+    use std::io::Read as _;
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    let world = sandbox();
+    let server = start_server();
+    // The model server holds its answer: nothing is written until long
+    // after the test has sent the signal, so the run is waiting on the
+    // model when it comes.
+    server.script(ScriptedResponse {
+        before: Duration::from_secs(60),
+        abort: false,
+        status: 200,
+        headers: vec![("content-type".to_owned(), "text/event-stream".to_owned())],
+        body: vec![Piece {
+            delay: Duration::ZERO,
+            bytes: b"data: {\"choices\":[{\"delta\":{\"content\":\"late\"}}]}\n\n".to_vec(),
+        }],
+    });
+    let args = json_run(&server, "Say hello.");
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let mut child = spawn_binary(&refs, &[], &world.work, &world.home, b"");
+
+    // The signal goes when the server has the request, so the handler
+    // is in place.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while server.requests().is_empty() {
+        assert!(Instant::now() < deadline, "the model never got the request");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let signal = Command::new("/bin/kill")
+        .args(["-s", "INT", &child.id().to_string()])
+        .status()
+        .expect("the signal is sent");
+    assert!(signal.success(), "the signal was sent to the child");
+
+    // The child ends on its own, bounded: the run ends at its next
+    // step.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let status = loop {
+        match child.try_wait().expect("the child's status is known") {
+            Some(status) => break status,
+            None => {
+                assert!(
+                    Instant::now() < deadline,
+                    "the child did not end after the interrupt"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    };
+    assert_eq!(status.code(), Some(130), "the run was interrupted");
+
+    let mut stdout = Vec::new();
+    child
+        .stdout
+        .take()
+        .expect("standard output is piped")
+        .read_to_end(&mut stdout)
+        .expect("the events are read");
+    let stdout = String::from_utf8(stdout).expect("the events are text");
+    assert_eq!(the_last_status(&stdout), "stopped");
+
+    // The session file is complete: the same bytes as the events.
+    let run_id = run_id_of(&stdout);
+    let session =
+        std::fs::read_to_string(world.home.join("sessions").join(format!("{run_id}.jsonl")))
+            .expect("the session file is there");
+    assert_eq!(
+        stdout, session,
+        "the events and the session are the same bytes"
+    );
 }

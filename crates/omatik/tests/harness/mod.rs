@@ -211,6 +211,39 @@ pub fn run_binary(
     }
 }
 
+/// Starts the binary and hands it back running, with the environment
+/// run_binary builds and the bytes of standard input written and
+/// closed. A test that signals the child takes this one, waits for it
+/// with its own handle, and reads its output after it has ended.
+pub fn spawn_binary(
+    args: &[&str],
+    env: &[(String, String)],
+    work: &Path,
+    home: &Path,
+    stdin: &[u8],
+) -> std::process::Child {
+    let mut command = Command::new(omatik_bin());
+    command.args(args).current_dir(work);
+    command.env_clear();
+    command.env("OMATIK_HOME", home);
+    command.env("PATH", "/bin:/usr/bin");
+    for (name, value) in env {
+        command.env(name, value);
+    }
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().expect("the binary starts");
+    child
+        .stdin
+        .take()
+        .expect("standard input is piped")
+        .write_all(stdin)
+        .expect("the prompt is written");
+    child
+}
+
 /// Starts the fake model server: 127.0.0.1, a port it took itself, and
 /// room for one request to arrive within 30 seconds.
 pub fn start_server() -> FakeModelServer {
