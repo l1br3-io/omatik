@@ -995,44 +995,19 @@ mod tests {
         assert_eq!(order, "first\nsecond\n", "the second hook ran too");
     }
 
-    /// The process id of a process whose command line carries
-    /// `needle`, or none. The list comes from `ps`, which ends at
-    /// once.
-    fn pid_with_argument(needle: &str) -> Option<i32> {
-        let listed = std::process::Command::new("/bin/ps")
-            .arg("-axo")
-            .arg("pid=,command=")
-            .output()
-            .expect("ps lists the processes");
-        let text = String::from_utf8_lossy(&listed.stdout);
-        for row in text.lines() {
-            if !row.contains(needle) {
-                continue;
-            }
-            let pid = row
-                .split_whitespace()
-                .next()
-                .and_then(|word| word.parse::<i32>().ok());
-            if pid.is_some() {
-                return pid;
-            }
-        }
-        None
-    }
-
     /// A wait that goes away without an answer - the caller dropped the
     /// future - takes the whole process group with it, not only the
-    /// shell that led it: the hook started a sleep, and after the drop
-    /// no process with the sleep's unique argument may exist.
+    /// shell that led it: the hook started a sleep and wrote its pid
+    /// to a file, and after the drop the sleep is gone. The pid comes
+    /// from the hook's own file, never from a search of the process
+    /// list: another process whose command holds the same text is no
+    /// one's to kill.
     #[test]
     fn a_dropped_wait_kills_the_whole_process_group() {
         let dir = TestDir::new();
-        // The test's process id is in the sleep's argument, so the
-        // process is ours and no other test's.
-        let marker = format!("61.{}", std::process::id());
         let hook = Hook {
             event: Moment::BeforeTool,
-            command: format!("echo go; /bin/sleep {marker}; echo never"),
+            command: String::from("/bin/sleep 3000 & echo $! > asleep.pid; wait"),
             timeout_s: 30,
         };
         // Drop the wait 300 milliseconds in: the timeout ends (and so
@@ -1048,27 +1023,36 @@ mod tests {
             dropped.is_err(),
             "the wait is dropped while the sleep still runs"
         );
-        // Within five seconds nothing with the marker may exist.
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let pid_line =
+            std::fs::read_to_string(dir.file("asleep.pid")).expect("the pid is written");
+        let pid: i32 = pid_line.trim().parse().expect("the sleep's process id");
+        // The guard ends the sleep whenever the test ends, a failing
+        // assert included.
+        let _ends_the_sleep = EndByPid(pid);
         let mut gone = false;
-        while Instant::now() < deadline {
-            if pid_with_argument(&marker).is_none() {
+        for _ in 0..50 {
+            // SAFETY: asking the system whether process `pid` exists;
+            // signal 0 changes nothing.
+            if unsafe { libc::kill(pid, 0) } != 0 {
                 gone = true;
                 break;
             }
             std::thread::sleep(Duration::from_millis(100));
         }
-        // Whatever the answer, the test ends no process of its own: if
-        // something with the marker is still there, kill it by the pid
-        // the system named.
-        if let Some(pid) = pid_with_argument(&marker) {
+        assert!(gone, "the sleep died with the dropped wait");
+    }
+
+    /// Ends the process by the pid it was given, when it drops.
+    struct EndByPid(i32);
+
+    impl Drop for EndByPid {
+        fn drop(&mut self) {
             // SAFETY: ending this test's own leftover sleep by its pid;
             // SIGKILL writes nothing.
             unsafe {
-                libc::kill(pid, libc::SIGKILL);
+                libc::kill(self.0, libc::SIGKILL);
             }
         }
-        assert!(gone, "the sleep died with the dropped wait");
     }
 
     /// A hook that writes a pipeful to standard error before it reads
