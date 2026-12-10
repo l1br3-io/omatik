@@ -75,6 +75,30 @@ pub enum PolicyError {
         /// The rule's number, counting from 1.
         index: u32,
     },
+    /// Rule `index`: `tool` is empty, and names nothing.
+    #[error("rule {index}: `tool` is empty")]
+    EmptyTool {
+        /// The rule's number, counting from 1.
+        index: u32,
+    },
+    /// Rule `index`: a `*` in the tool name stands anywhere but at the
+    /// end, so the name can never be meant.
+    #[error("rule {index}: a `*` in `{tool}` stands anywhere but at the end")]
+    MidStarTool {
+        /// The rule's number, counting from 1.
+        index: u32,
+        /// The tool name as the file wrote it.
+        tool: String,
+    },
+    /// Rule `index`: the `{key}` pattern is empty, and can match
+    /// nothing.
+    #[error("rule {index}: the `{key}` pattern is empty")]
+    EmptyPattern {
+        /// The rule's number, counting from 1.
+        index: u32,
+        /// The field whose pattern is empty.
+        key: String,
+    },
 }
 
 /// The word a rule carries: what a call that matches it gets.
@@ -148,7 +172,12 @@ impl Policy {
     /// # Errors
     /// When the text is not valid TOML, or when a rule breaks one of
     /// this module's checks; the error names the rule by its number,
-    /// counting from 1.
+    /// counting from 1. A rule is refused when it has no `tool`, an
+    /// empty `tool`, a `tool` with a `*` anywhere but at the end, an
+    /// empty `path` or `command` pattern, a pattern that is not text,
+    /// a `decision` that is missing or none of the three words, a key
+    /// it does not know, or a pattern the named tool can never use. A
+    /// rule that can match nothing is a mistake.
     pub fn parse(text: &str) -> Result<Self, PolicyError> {
         let document: Document = toml::from_str(text)?;
         let mut rules = Vec::with_capacity(document.rules.len());
@@ -224,8 +253,35 @@ fn rule_from_table(mut table: toml::Table, number: u32) -> Result<Rule, PolicyEr
             None => return Err(PolicyError::BadTool { index: number }),
         },
     };
+    // A rule that can match nothing is a mistake, not a dead rule.
+    if tool.is_empty() {
+        return Err(PolicyError::EmptyTool { index: number });
+    }
+    // A `*` names every tool whose name starts with the part before it,
+    // so a `*` anywhere but at the end can never be meant. A bare `*`
+    // stays: it names every tool.
+    let bare = tool.strip_suffix('*').unwrap_or(&tool);
+    if bare.contains('*') {
+        return Err(PolicyError::MidStarTool {
+            index: number,
+            tool,
+        });
+    }
     let path = pattern_from_table(&mut table, "path", number)?;
     let command = pattern_from_table(&mut table, "command", number)?;
+    // An empty pattern matches almost nothing: a mistake.
+    if path.as_deref().is_some_and(str::is_empty) {
+        return Err(PolicyError::EmptyPattern {
+            index: number,
+            key: String::from("path"),
+        });
+    }
+    if command.as_deref().is_some_and(str::is_empty) {
+        return Err(PolicyError::EmptyPattern {
+            index: number,
+            key: String::from("command"),
+        });
+    }
     let decision = match table.remove("decision") {
         None => return Err(PolicyError::MissingDecision { index: number }),
         Some(value) => {
@@ -352,6 +408,27 @@ decision = \"ask\"
     }
 
     #[test]
+    fn an_empty_pattern_and_a_star_off_the_end_are_refused_with_the_rule_s_number() {
+        let parse_fourth =
+            |fourth: &str| Policy::parse(&format!("{THREE_RULES}[[rules]]\n{fourth}"));
+        for fourth in [
+            // A pattern that can match nothing is a mistake.
+            "tool = \"read_file\"\npath = \"\"\ndecision = \"allow\"",
+            // A `*` anywhere but at the end of a name can never be
+            // meant.
+            "tool = \"a*b\"\ndecision = \"deny\"",
+            // An empty `tool` names nothing.
+            "tool = \"\"\ndecision = \"deny\"",
+        ] {
+            let error = parse_fourth(fourth).expect_err("a mistake the file refuses");
+            assert!(
+                error.to_string().contains("rule 4"),
+                "no `rule 4` in: {error}"
+            );
+        }
+    }
+
+    #[test]
     fn a_pattern_that_is_not_text_is_an_error_on_a_tool_that_takes_it() {
         let parse_fourth =
             |fourth: &str| Policy::parse(&format!("{THREE_RULES}[[rules]]\n{fourth}"));
@@ -417,6 +494,35 @@ decision = \"ask\"
             parse_fourth("tool = \"shell\"\npath = \"**\"\ndecision = \"allow\""),
             PolicyError::PathOnShell { index: 4 }
         ));
+    }
+
+    #[test]
+    fn the_refusals_are_each_their_own_variant() {
+        let parse_fourth =
+            |fourth: &str| Policy::parse(&format!("{THREE_RULES}[[rules]]\n{fourth}")).unwrap_err();
+        // An empty pattern, on either field.
+        assert!(matches!(
+            parse_fourth("tool = \"read_file\"\npath = \"\"\ndecision = \"allow\""),
+            PolicyError::EmptyPattern { index: 4, ref key } if key == "path"
+        ));
+        assert!(matches!(
+            parse_fourth("tool = \"shell\"\ncommand = \"\"\ndecision = \"allow\""),
+            PolicyError::EmptyPattern { index: 4, ref key } if key == "command"
+        ));
+        // A `*` anywhere but at the end of a name.
+        assert!(matches!(
+            parse_fourth("tool = \"a*b\"\ndecision = \"deny\""),
+            PolicyError::MidStarTool { index: 4, ref tool } if tool == "a*b"
+        ));
+        // An empty `tool`.
+        assert!(matches!(
+            parse_fourth("tool = \"\"\ndecision = \"deny\""),
+            PolicyError::EmptyTool { index: 4 }
+        ));
+        // A name ending in a star stays, and so does the bare star
+        // that names every tool.
+        let policy = Policy::parse("[[rules]]\ntool = \"mcp__github__*\"\ndecision = \"ask\"\n\n[[rules]]\ntool = \"*\"\ndecision = \"deny\"").expect("a good file");
+        assert_eq!(policy.rules().len(), 2);
     }
 
     #[test]
