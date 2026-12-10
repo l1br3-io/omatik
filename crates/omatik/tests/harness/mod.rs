@@ -109,8 +109,7 @@ pub fn sandbox() -> Sandbox {
     std::fs::create_dir_all(&home).expect("the home directory is made");
     // The kind of `.git` entry a worktree keeps; the walk only asks
     // whether the entry is there.
-    std::fs::write(work.join(".git"), "gitdir: elsewhere\n")
-        .expect("the .git file is written");
+    std::fs::write(work.join(".git"), "gitdir: elsewhere\n").expect("the .git file is written");
     // The kernel spells the work directory with its links resolved, and
     // that is the spelling the binary answers with in its events: the
     // tests get the canonical form, so a target directory reached
