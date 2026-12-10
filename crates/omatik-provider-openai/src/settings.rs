@@ -55,7 +55,9 @@ impl Settings {
     ///
     /// # Errors
     /// `ProviderError::Config` when no model is set anywhere, with how to
-    /// set one, or when the base url that won is not `http` or `https`.
+    /// set one, when the base url that won is not `http` or `https`, or
+    /// when a key is set and the base url is plain `http` to a host that
+    /// is not this machine.
     pub fn resolve(
         base_url: &SettingSources,
         model: &SettingSources,
@@ -80,6 +82,28 @@ impl Settings {
                 "the base url `{base_url}` is not http or https: set --base-url, \
                  OMATIK_BASE_URL (or OPENAI_BASE_URL), or base-url in omatik.toml"
             )));
+        }
+        // A key does not go over plain http to another machine: it can be
+        // read on the way. Judged once, here, before any request can be
+        // built on these settings.
+        if api_key.is_some() && base_url.starts_with("http://") {
+            let host = host_of(&base_url);
+            if host.map_or(true, |host| !is_this_machine(host)) {
+                let where_to = match host {
+                    Some(host) => format!(
+                        "the base url names the host `{host}`, which is not this machine"
+                    ),
+                    None => {
+                        "the base url does not name a host, so it is not known to be \
+                         this machine"
+                            .to_owned()
+                    }
+                };
+                return Err(ProviderError::Config(format!(
+                    "a key does not go over plain http to another machine: {where_to}; \
+                     use https, or a server on this machine (localhost, 127.x.x.x, ::1)"
+                )));
+            }
         }
 
         let Some(model) = first_non_empty(&[
@@ -118,6 +142,54 @@ fn non_empty(value: Option<String>) -> Option<String> {
     value.filter(|value| !value.is_empty())
 }
 
+/// The host of a base url: between `://` and the first `/`, `?` or `#`,
+/// without a user name or a password before it and without its port.
+/// None when the url does not name one.
+fn host_of(url: &str) -> Option<&str> {
+    let authority = authority_of(url);
+    let host_port = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host_port)| host_port);
+    if let Some(in_brackets) = host_port.strip_prefix('[') {
+        // An IPv6 address, maybe with a port after the closing bracket.
+        let host = in_brackets
+            .split_once(']')
+            .map_or(in_brackets, |(host, _)| host);
+        return (!host.is_empty()).then_some(host);
+    }
+    let host = host_port.split(':').next().unwrap_or(host_port);
+    (!host.is_empty()).then_some(host)
+}
+
+/// The authority of a url: after its scheme end, before the first `/`,
+/// `?` or `#`. A url with no scheme end is all authority, so a url in
+/// any shape is judged the same way.
+fn authority_of(url: &str) -> &str {
+    let rest = match url.split_once("://") {
+        Some((_, rest)) => rest,
+        None => url,
+    };
+    rest.split(['/', '?', '#']).next().unwrap_or(rest)
+}
+
+/// Whether a host is this machine: `localhost` in any letter case, an
+/// address in `127.x.x.x`, or `::1`.
+fn is_this_machine(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost") || host == "::1" || is_loopback_ipv4(host)
+}
+
+/// Whether a host is an IPv4 address in `127.x.x.x`, every octet a
+/// number, so a name that merely begins with `127.` is not waved through.
+fn is_loopback_ipv4(host: &str) -> bool {
+    let octets: Vec<&str> = host.split('.').collect();
+    octets.len() == 4
+        && octets[0] == "127"
+        && octets
+            .iter()
+            .skip(1)
+            .all(|octet| octet.parse::<u8>().is_ok())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -133,12 +205,14 @@ mod tests {
         File,
     }
 
-    /// The value each level of `base_url` carries.
+    /// The value each level of `base_url` carries. Over https: a test
+    /// that also sets a key is not about the key-over-plain-http rule,
+    /// and its base url should not trip it.
     const BASE_URL_VALUES: &[(Level, &str)] = &[
-        (Level::Flag, "http://flag-host:11434/v1"),
-        (Level::OmatikEnv, "http://omatik-env:11434/v1"),
-        (Level::OpenaiEnv, "http://openai-env:11434/v1"),
-        (Level::File, "http://file-host:11434/v1"),
+        (Level::Flag, "https://flag-host:11434/v1"),
+        (Level::OmatikEnv, "https://omatik-env:11434/v1"),
+        (Level::OpenaiEnv, "https://openai-env:11434/v1"),
+        (Level::File, "https://file-host:11434/v1"),
     ];
 
     /// The value each level of `model` carries.
@@ -238,7 +312,7 @@ mod tests {
             env(&[], &[], "base_url"),
         )
         .expect("both settings resolve on their own");
-        assert_eq!(resolved.base_url, "http://file-host:11434/v1");
+        assert_eq!(resolved.base_url, "https://file-host:11434/v1");
         assert_eq!(resolved.model, "flag-model");
     }
 
@@ -332,6 +406,86 @@ mod tests {
         );
     }
 
+    /// With a key set, a plain http base url to another machine is
+    /// refused: `localhost` in any letter case, `127.x.x.x` and `[::1]`
+    /// are this machine; over `https`, or with no key, nothing is
+    /// refused. A url that names no host is refused: it is not known to
+    /// be this machine.
+    #[test]
+    fn a_key_over_plain_http_is_refused_only_to_another_machine() {
+        let with_key = |name: &str| match name {
+            "OMATIK_API_KEY" => Some("a-made-up-key-word".to_owned()),
+            _ => None,
+        };
+        let resolve_with = |base_url: &str| {
+            Settings::resolve(
+                &SettingSources {
+                    flag: Some(base_url.to_owned()),
+                    file: None,
+                },
+                &SettingSources {
+                    flag: Some("test-model".to_owned()),
+                    file: None,
+                },
+                with_key,
+            )
+        };
+
+        // The hosts of this machine: not refused.
+        for base_url in [
+            "http://localhost:11434/v1",
+            "http://LOCALHOST:11434/v1",
+            "http://127.0.0.1:8080/v1",
+            "http://127.9.9.9:8080/v1",
+            "http://[::1]:11434/v1",
+        ] {
+            resolve_with(base_url).unwrap_or_else(|error| {
+                panic!("this machine is not refused: {base_url}: {error}")
+            });
+        }
+
+        // Another machine: `Config`, whatever the address looks like.
+        for base_url in [
+            "http://example.test:11434/v1",
+            "http://0.0.0.0:11434/v1",
+            "http://192.168.1.2:11434/v1",
+            "http://my-host.local:11434/v1",
+        ] {
+            let error = resolve_with(base_url)
+                .expect_err("another machine over plain http is refused");
+            assert!(
+                matches!(error, ProviderError::Config(_)),
+                "{base_url} read as {error:?}"
+            );
+        }
+
+        // A url that names no host is not known to be this machine.
+        let error =
+            resolve_with("http:///v1").expect_err("no host is not known to be this machine");
+        assert!(
+            matches!(error, ProviderError::Config(_)),
+            "http:///v1 read as {error:?}"
+        );
+
+        // Over https the key is not on the wire in the open: not refused.
+        resolve_with("https://example.test/v1")
+            .unwrap_or_else(|error| panic!("https to another machine is not refused: {error}"));
+
+        // With no key, plain http to another machine is not refused.
+        Settings::resolve(
+            &SettingSources {
+                flag: Some("http://example.test/v1".to_owned()),
+                file: None,
+            },
+            &SettingSources {
+                flag: Some("test-model".to_owned()),
+                file: None,
+            },
+            |_| None,
+        )
+        .unwrap_or_else(|error| panic!("no key, nothing is refused: {error}"));
+    }
+
     #[test]
     fn the_debug_of_the_settings_shows_the_key_as_three_stars() {
         let key = "a-made-up-key-word";
@@ -370,7 +524,7 @@ mod tests {
         // An empty flag is passed over for the file.
         let empty_flag = SettingSources {
             flag: Some(String::new()),
-            file: Some("http://file-host:11434/v1".to_owned()),
+            file: Some("https://file-host:11434/v1".to_owned()),
         };
         let resolved = Settings::resolve(
             &empty_flag,
@@ -379,7 +533,7 @@ mod tests {
         )
         .expect("the settings resolve");
         assert_eq!(
-            resolved.base_url, "http://file-host:11434/v1",
+            resolved.base_url, "https://file-host:11434/v1",
             "an empty flag is no value"
         );
 

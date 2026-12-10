@@ -814,6 +814,68 @@ mod tests {
         );
     }
 
+    /// A key set and the base url plain http on another machine: the
+    /// settings do not resolve, with `Config` naming the host, saying
+    /// that a key does not go over plain http to another machine and
+    /// what to do, and never the key. No request is made: the test needs
+    /// no server. On the old code this run went out to the network — the
+    /// name under `.example` resolves to nothing — and failed, because
+    /// the turn was made.
+    #[tokio::test]
+    async fn a_key_and_a_plain_http_base_url_on_another_machine_are_refused_before_anything_is_sent(
+    ) {
+        let settings = match Settings::resolve(
+            &crate::settings::SettingSources {
+                flag: Some("http://plain.example/v1".to_owned()),
+                file: None,
+            },
+            &crate::settings::SettingSources {
+                flag: Some("test-model".to_owned()),
+                file: None,
+            },
+            |name| match name {
+                "OMATIK_API_KEY" => Some("a-made-up-key-word".to_owned()),
+                _ => None,
+            },
+        ) {
+            Ok(settings) => settings,
+            Err(ProviderError::Config(message)) => {
+                assert!(
+                    message.contains("plain.example"),
+                    "names the host: {message}"
+                );
+                assert!(
+                    message.contains("plain http"),
+                    "says a key does not go over plain http to another machine: {message}"
+                );
+                assert!(message.contains("https"), "says to use https: {message}");
+                assert!(
+                    message.contains("this machine"),
+                    "says a server on this machine is allowed: {message}"
+                );
+                assert!(
+                    !message.contains("a-made-up-key-word"),
+                    "never carries the key: {message}"
+                );
+                // The settings never resolved, so no provider can be
+                // built on them and nothing was sent.
+                return;
+            }
+            Err(other) => {
+                panic!("a key over plain http to another machine read as {other:?}")
+            }
+        };
+        // The old code resolved these settings, and the turn below went
+        // out to the network and failed.
+        let provider = OpenAiProvider::with_time_limits(
+            settings,
+            Duration::from_secs(5),
+            Duration::from_millis(500),
+        );
+        let AdapterError { message } = a_failed_turn(&provider).await;
+        panic!("the turn was made to another machine over plain http: {message}");
+    }
+
     #[tokio::test]
     async fn a_turn_that_ends_without_the_done_mark_ends_normally() {
         let server = FakeModelServer::start(Duration::from_secs(5)).expect("the server starts");
