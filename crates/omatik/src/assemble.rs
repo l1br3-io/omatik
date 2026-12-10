@@ -7,15 +7,14 @@
 //! built-in default applies; nobody answers an ask, so an ask is a
 //! deny; the store keeps every event at the home directory; one sink
 //! carries the events to the output of the mode; the secrets are the
-//! key and the listed variables that are set; and the turn limit is
-//! the settings' number.
+//! key and the listed variables that are set; the instructions are
+//! `omatik-instructions`'s piece, over the run's working directory; and
+//! the turn limit is the settings' number.
 //!
-//! Until the `instructions` module exists, the base text is handed in
-//! by itself, over a constant. `instructions` takes this piece's place.
 //! `hooks` and `mcp` are not here yet: each adds its piece inside this
 //! function later, and touches nothing else in this crate for it.
 
-use omatik_core::adapter::{EventSink, Instructions, Policy};
+use omatik_core::adapter::{EventSink, Policy};
 use omatik_core::run::Adapters;
 use omatik_core::secrets::Secrets;
 use omatik_provider_openai::ProviderError;
@@ -55,22 +54,6 @@ pub struct Agent {
     pub turn_limit: u32,
     /// The secret values to mask everywhere the run writes.
     pub secrets: Secrets,
-}
-
-/// The base text the model is told in front of the prompt, until the
-/// `instructions` module takes this piece's place. The draft wording of
-/// that spec.
-const BASE_TEXT: &str = "You are omatik, an agent that works in a shell. You have four tools: \
-read_file, write_file, edit_file and shell. Read a file before you change it. \
-Do what was asked, then stop. Project instructions may follow; follow them.";
-
-/// The instructions piece over the base text.
-struct BaseText;
-
-impl Instructions for BaseText {
-    fn system_text(&self) -> omatik_core::prelude::BoxFut<'static, Option<String>> {
-        Box::pin(std::future::ready(Some(BASE_TEXT.to_owned())))
-    }
 }
 
 /// Puts an agent together from the resolved settings, the policy file
@@ -198,7 +181,12 @@ pub fn assemble(
             policy,
             ask: None,
             hooks: None,
-            instructions: Some(Box::new(BaseText)),
+            // The instructions piece over the run's working directory:
+            // the base text, the `AGENTS.md` files and the skills the
+            // walk finds from the repository root down to it.
+            instructions: Some(Box::new(omatik_instructions::ProjectInstructions::new(
+                settings.working_directory.clone(),
+            ))),
             context: None,
         },
         model: settings.model.clone(),
@@ -209,7 +197,7 @@ pub fn assemble(
 
 #[cfg(test)]
 mod tests {
-    use super::{AssembleError, BASE_TEXT, assemble};
+    use super::{AssembleError, assemble};
     use crate::output::Mode;
     use crate::settings::{FileSettings, FileText, Flags, Settings, SettingsError, resolve};
     use omatik_core::adapter::{CallRequest, Decision};
@@ -497,29 +485,5 @@ mod tests {
             Ok(_) => panic!("the provider refuses the base url"),
         };
         assert!(matches!(error, AssembleError::Provider(_)));
-    }
-
-    /// The base text is the draft wording of the instructions spec, and
-    /// the instructions piece hands it over.
-    #[test]
-    fn the_instructions_piece_hands_the_base_text_over() {
-        let home = TestDir::new();
-        let settings = settings_at(home.path(), &[]);
-        let agent =
-            assemble(&settings, None, Mode::Json, false, Vec::new()).expect("the agent is built");
-        let instructions = agent
-            .adapters
-            .instructions
-            .as_ref()
-            .expect("the base text is there");
-        assert_eq!(wait(instructions.system_text()), Some(BASE_TEXT.to_owned()));
-        assert!(
-            BASE_TEXT.starts_with("You are omatik"),
-            "the draft wording: {BASE_TEXT}"
-        );
-        assert!(
-            BASE_TEXT.contains("four tools"),
-            "the four tools: {BASE_TEXT}"
-        );
     }
 }

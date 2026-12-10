@@ -406,6 +406,7 @@ type HooksAsked = Vec<(Moment, Option<CallRequest>)>;
 #[derive(Debug, Clone)]
 pub struct FakeHooks {
     outcomes: HashMap<Moment, Vec<HookOutcome>>,
+    cancel_at: Option<Moment>,
     asked: Arc<Mutex<HooksAsked>>,
 }
 
@@ -414,6 +415,7 @@ impl FakeHooks {
     pub fn new() -> Self {
         Self {
             outcomes: HashMap::new(),
+            cancel_at: None,
             asked: Arc::new(Mutex::new(Vec::new())),
         }
     }
@@ -421,6 +423,13 @@ impl FakeHooks {
     /// What the hooks hand back at this moment.
     pub fn with_outcomes(mut self, moment: Moment, outcomes: Vec<HookOutcome>) -> Self {
         self.outcomes.insert(moment, outcomes);
+        self
+    }
+
+    /// Asked at this moment, the fake sets the flag it was handed, then
+    /// answers from its table as before.
+    pub fn with_cancel_at(mut self, moment: Moment) -> Self {
+        self.cancel_at = Some(moment);
         self
     }
 
@@ -438,11 +447,19 @@ impl Default for FakeHooks {
 }
 
 impl Hooks for FakeHooks {
-    fn run(&self, moment: Moment, call: Option<&CallRequest>) -> BoxFut<'static, Vec<HookOutcome>> {
+    fn run(
+        &self,
+        moment: Moment,
+        call: Option<&CallRequest>,
+        cancel: Cancel,
+    ) -> BoxFut<'static, Vec<HookOutcome>> {
         self.asked
             .lock()
             .expect("no test holds the hooks")
             .push((moment, call.cloned()));
+        if self.cancel_at == Some(moment) {
+            cancel.cancel();
+        }
         let scripted = self.outcomes.get(&moment).cloned().unwrap_or_default();
         Box::pin(std::future::ready(scripted))
     }

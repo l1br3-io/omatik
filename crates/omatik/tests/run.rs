@@ -1627,6 +1627,10 @@ fn the_tools_work_in_the_cwd_directory_and_read_its_policy() {
     let world = sandbox();
     let run_dir = world.root().join("run-here");
     std::fs::create_dir_all(&run_dir).expect("the run directory is made");
+    // The run directory is a root of its own, like every working
+    // directory the harness makes: nothing above it is read.
+    std::fs::write(run_dir.join(".git"), "gitdir: elsewhere\n")
+        .expect("the run directory's .git is written");
     std::fs::write(
         run_dir.join("omatik.toml"),
         "[[rules]]\ntool = \"shell\"\ncommand = \"pwd\"\ndecision = \"allow\"\n",
@@ -1670,5 +1674,102 @@ fn the_tools_work_in_the_cwd_directory_and_read_its_policy() {
         result.get("allowed_by").and_then(serde_json::Value::as_str),
         Some("rule"),
         "the policy file of the --cwd directory allowed it: {result}"
+    );
+}
+
+/// With an `AGENTS.md` in the working directory, its text is in the
+/// `prompt` event of role `system`, under its `# From:` header, behind
+/// the base text (in-5). The run's working directory is a root of its
+/// own, so nothing above it is read, whatever the checkout the tests
+/// sit in holds.
+#[test]
+fn an_agents_md_in_the_working_directory_is_in_the_system_prompt() {
+    let world = sandbox();
+    let agents = world.work.join("AGENTS.md");
+    std::fs::write(&agents, "the project's own rules\n").expect("the AGENTS.md is written");
+    let server = start_server();
+    server.script(text_stream("All done."));
+    let args = json_run(&server, "Say hello.");
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let outcome = run_binary(&refs, &[], &world.work, &world.home, b"");
+
+    assert_eq!(outcome.code, 0, "the run completed: {:?}", outcome.stderr);
+    let run_events = events(&String::from_utf8(outcome.stdout).expect("the events are text"));
+    let prompt = event_of(&run_events, "prompt").expect("the prompts are emitted");
+    assert_eq!(
+        prompt.get("role").and_then(serde_json::Value::as_str),
+        Some("system"),
+        "the first prompt is the system one: {prompt}"
+    );
+    let text = prompt
+        .get("text")
+        .and_then(serde_json::Value::as_str)
+        .expect("a prompt has text");
+    // The whole system prompt: the base text and the one piece, and
+    // nothing else, so a word read from above the sandbox shows.
+    assert_eq!(
+        text,
+        format!(
+            "{}\n\n# From: {}\nthe project's own rules\n",
+            omatik_instructions::BASE_TEXT,
+            agents.display()
+        ),
+        "the base text and the one piece, and nothing else: {text:?}"
+    );
+}
+
+/// With a skill in the working directory, the skill is listed in the
+/// system `prompt`, and the model reads the file itself: the fake
+/// model asks for `read_file`, and the `tool.result` holds the skill's
+/// text (in-5).
+#[test]
+fn a_skill_is_listed_in_the_system_prompt_and_read_file_returns_its_text() {
+    let world = sandbox();
+    let skill_dir = world.work.join(".agents").join("skills").join("greet");
+    std::fs::create_dir_all(&skill_dir).expect("the skill's directory is made");
+    let skill_file = skill_dir.join("SKILL.md");
+    std::fs::write(
+        &skill_file,
+        "---\nname: greet\ndescription: how to greet.\n---\n\nSay hello kindly.\n",
+    )
+    .expect("the skill's file is written");
+
+    let server = start_server();
+    server.script(tool_call_stream(
+        "call_1",
+        "read_file",
+        &format!(r#"{{"path":"{}"}}"#, skill_file.display()),
+    ));
+    server.script(text_stream("Done."));
+    let args = json_run(&server, "Use the skill.");
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let outcome = run_binary(&refs, &[], &world.work, &world.home, b"");
+
+    assert_eq!(outcome.code, 0, "the run completed: {:?}", outcome.stderr);
+    let run_events = events(&String::from_utf8(outcome.stdout).expect("the events are text"));
+    let prompt = event_of(&run_events, "prompt").expect("the prompts are emitted");
+    let text = prompt
+        .get("text")
+        .and_then(serde_json::Value::as_str)
+        .expect("a prompt has text");
+    // The whole system prompt: the base text and the one skill line,
+    // and nothing else, so a skill read from above the sandbox shows.
+    assert_eq!(
+        text,
+        format!(
+            "{}\n\n- greet: how to greet. ({})",
+            omatik_instructions::BASE_TEXT,
+            skill_file.display()
+        ),
+        "the base text and the one skill line, and nothing else: {text:?}"
+    );
+    let result = event_of(&run_events, "tool.result").expect("the call ran");
+    let output = result
+        .get("output")
+        .and_then(serde_json::Value::as_str)
+        .expect("an output");
+    assert!(
+        output.contains("Say hello kindly."),
+        "the tool result holds the skill's text: {output:?}"
     );
 }

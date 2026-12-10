@@ -3,7 +3,7 @@
 {"v":1,"run":"3f9c1b7d2e5a4c6f8a0b1c2d3e4f5a6b","seq":3,"at":1765300000000,"kind":"message.completed","text":""}
 {"v":1,"run":"3f9c1b7d2e5a4c6f8a0b1c2d3e4f5a6b","seq":4,"at":1765300000000,"kind":"tool.call","call":"call_1","tool":"shell","arguments":{"command":"cargo test"}}
 {"v":1,"run":"3f9c1b7d2e5a4c6f8a0b1c2d3e4f5a6b","seq":5,"at":1765300000000,"kind":"hook.ran","hook":"scripts/gate.sh","event":"before-tool","blocked":true,"error":"the hook refused","duration_ms":120}
-{"v":1,"run":"3f9c1b7d2e5a4c6f8a0b1c2d3e4f5a6b","seq":6,"at":1765300000000,"kind":"tool.denied","call":"call_1","tool":"shell","by":"hook","reason":"a hook blocked the call"}
+{"v":1,"run":"3f9c1b7d2e5a4c6f8a0b1c2d3e4f5a6b","seq":6,"at":1765300000000,"kind":"tool.denied","call":"call_1","tool":"shell","by":"hook","reason":"the hook refused"}
 {"v":1,"run":"3f9c1b7d2e5a4c6f8a0b1c2d3e4f5a6b","seq":7,"at":1765300000000,"kind":"usage","input":812,"output":10,"total":822,"cost_micros":null}
 {"v":1,"run":"3f9c1b7d2e5a4c6f8a0b1c2d3e4f5a6b","seq":8,"at":1765300000000,"kind":"message.delta","text":"Skipping it."}
 {"v":1,"run":"3f9c1b7d2e5a4c6f8a0b1c2d3e4f5a6b","seq":9,"at":1765300000000,"kind":"message.completed","text":"Skipping it."}
