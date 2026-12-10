@@ -14,6 +14,10 @@ use omatik_core::adapter::Moment;
 /// The time limit of a hook, in seconds, when the hook gives none.
 pub const DEFAULT_TIMEOUT_SECS: u64 = 30;
 
+/// The largest time limit a hook may ask for, in seconds: the limit
+/// of the `shell` tool (SPEC-hooks.md, question 53).
+pub const MAX_TIMEOUT_SECS: u64 = 3_600;
+
 /// What went wrong while reading the hooks.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -59,7 +63,7 @@ pub enum HooksError {
     /// Hook `index`: `timeout_s` is not a whole number of seconds, or
     /// is 0 or less.
     #[error(
-        "hook {index}: `timeout_s` is {timeout}, but it must be a whole number of seconds, 1 or more"
+        "hook {index}: `timeout_s` is {timeout}, but it must be a whole number of seconds from 1 to 3600"
     )]
     BadTimeout {
         /// The hook's number, counting from 1.
@@ -142,9 +146,10 @@ impl HookList {
     /// When the text is not valid TOML, or when a hook breaks one of
     /// this module's checks; the error names the hook by its number,
     /// counting from 1. A hook is refused when its `event` is missing
-    /// or none of the four words, its `command` is missing or not
-    /// text, it carries a key this module does not know, or its
-    /// `timeout_s` is not a whole number of seconds or is 0 or less.
+    /// or none of the four words, its `command` is missing, not text
+    /// or blank, it carries a key this module does not know, or its
+    /// `timeout_s` is not a whole number of seconds, is 0 or less, or
+    /// is over 3,600.
     pub fn parse(text: &str) -> Result<Self, HooksError> {
         let document: Document = toml::from_str(text)?;
         let mut hooks = Vec::with_capacity(document.hooks.len());
@@ -197,7 +202,10 @@ fn hook_from_table(mut table: toml::Table, number: u32) -> Result<Hook, HooksErr
     let timeout_s = match table.remove("timeout_s") {
         None => DEFAULT_TIMEOUT_SECS,
         Some(value) => match value.as_integer() {
-            Some(seconds) if seconds > 0 => {
+            Some(seconds)
+                if seconds > 0
+                    && seconds <= i64::try_from(MAX_TIMEOUT_SECS).unwrap_or(i64::MAX) =>
+            {
                 u64::try_from(seconds).map_err(|_| HooksError::BadTimeout {
                     index: number,
                     timeout: value.to_string(),
@@ -370,8 +378,7 @@ command = \"echo hi\"
     #[test]
     fn an_empty_or_blank_command_is_refused() {
         for command in ["", "   "] {
-            let text =
-                format!("[[hooks]]\nevent = \"before_tool\"\ncommand = \"{command}\"\n");
+            let text = format!("[[hooks]]\nevent = \"before_tool\"\ncommand = \"{command}\"\n");
             let error = HookList::parse(&text).expect_err("a blank command is refused");
             assert!(matches!(error, HooksError::BadCommand { .. }), "{error}");
             assert!(error.to_string().contains("hook 1"), "{error}");
@@ -387,7 +394,10 @@ command = \"echo hi\"
         let error = HookList::parse(over).expect_err("3,601 seconds is over the limit");
         assert!(matches!(error, HooksError::BadTimeout { .. }), "{error}");
         assert!(error.to_string().contains("hook 1"), "{error}");
-        assert!(error.to_string().contains("3600"), "the text names the limit: {error}");
+        assert!(
+            error.to_string().contains("3600"),
+            "the text names the limit: {error}"
+        );
         let at = "[[hooks]]\nevent = \"before_tool\"\ncommand = \"echo x\"\ntimeout_s = 3600\n";
         let list = HookList::parse(at).expect("3,600 seconds is the limit itself");
         assert_eq!(list.hooks().first().expect("the one hook").timeout_s, 3_600);
