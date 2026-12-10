@@ -5,20 +5,20 @@
 //! removed when the value drops, so no test sees another test's files.
 #![warn(clippy::indexing_slicing, clippy::arithmetic_side_effects)]
 
-use std::ffi::OsStr;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// A fresh temporary directory, removed when the value drops.
 ///
-/// It is made under the nearest ancestor of the test binary's path
-/// that is named `target`: the cargo target directory the binary was
-/// built in, wherever cargo puts it, the workspace's `target/` unless
-/// cargo's target directory is set somewhere else (`CARGO_TARGET_DIR`,
-/// or `[build] target-dir` in a cargo config file). No variable of the
-/// machine is read (`tasks/tools.md`, task tl-1; the owner's ruling of
-/// 2026-12-10).
+/// It is made in the directory that holds the test binary: the parent
+/// of what `current_exe()` gives. That directory is cargo's,
+/// made for the files of the build, whatever the target directory is
+/// called, and `cargo clean` takes it away with the rest. The test
+/// binary usually sits in the workspace's `target/`, under
+/// `debug/deps`, unless cargo's target directory is set somewhere
+/// else. No variable of the machine is read (`tasks/tools.md`, task
+/// tl-1; the owner's ruling of 2026-12-10).
 pub struct TestDir {
     path: PathBuf,
 }
@@ -28,11 +28,8 @@ impl TestDir {
     ///
     /// # Panics
     ///
-    /// When the test binary's path has no ancestor named `target`, the
-    /// test is not running from a built tree, or cargo's target
-    /// directory is set somewhere else (`CARGO_TARGET_DIR`, or
-    /// `[build] target-dir` in a cargo config file), and the helper
-    /// says so.
+    /// When the test binary's path is not known, or has no parent
+    /// directory, the helper says so.
     pub fn new() -> Self {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let path = take_free_dir(next_candidate(&COUNTER), || next_candidate(&COUNTER));
@@ -71,35 +68,25 @@ impl Drop for TestDir {
     }
 }
 
-/// The cargo target directory the test binary was built in: the
-/// nearest ancestor of its own path named `target`, wherever cargo
-/// puts it, the workspace's `target/` unless cargo's target directory
-/// is set somewhere else (`CARGO_TARGET_DIR`, or `[build] target-dir`
-/// in a cargo config file). Two test binaries of one crate running at
-/// once sit under the same `target`, and a directory name carries the
-/// process id, so their names stay apart; the atomic counter keeps
-/// the threads of one binary apart, and neither the process id nor
-/// the counter reads a variable of the machine.
-fn target_dir() -> PathBuf {
+/// The directory that holds the test binary: the parent of what
+/// `current_exe()` gives. Two test binaries of one crate
+/// running at once sit in one such directory, and a directory name
+/// carries the process id, so their names stay apart; the atomic
+/// counter keeps the threads of one binary apart, and neither the
+/// process id nor the counter reads a variable of the machine.
+fn binary_dir() -> PathBuf {
     let exe = std::env::current_exe().expect("the test binary's path is known");
-    exe.ancestors()
-        .find(|ancestor| ancestor.file_name() == Some(OsStr::new("target")))
-        .expect(
-            "the tests make their files under the cargo target directory \
-             the test binary was built in, and the test binary's path has \
-             no ancestor named target; the usual cause is cargo's target \
-             directory set somewhere else (CARGO_TARGET_DIR, or [build] \
-             target-dir in a cargo config file)",
-        )
+    exe.parent()
+        .expect("the test binary's directory is known")
         .to_path_buf()
 }
 
-/// The next candidate path for a fresh temporary directory: the shared
-/// `target` directory, a name that carries the process id and the next
-/// value of the counter.
+/// The next candidate path for a fresh temporary directory: the
+/// directory that holds the test binary, a name that carries the
+/// process id and the next value of the counter.
 fn next_candidate(counter: &AtomicU64) -> PathBuf {
     let unique = counter.fetch_add(1, Ordering::Relaxed);
-    target_dir().join(format!("omatik-tools-{}-{unique}", std::process::id()))
+    binary_dir().join(format!("omatik-tools-{}-{unique}", std::process::id()))
 }
 
 /// Makes the directory at `first`, or, when a name is taken already,
@@ -132,7 +119,7 @@ pub fn block_on<F: std::future::Future>(future: F) -> F::Output {
 
 #[cfg(test)]
 mod tests {
-    use super::{TestDir, take_free_dir, target_dir};
+    use super::{TestDir, binary_dir, take_free_dir};
     use std::sync::atomic::{AtomicU64, Ordering};
 
     /// A first candidate that exists already is passed over: the taker
@@ -140,8 +127,8 @@ mod tests {
     #[test]
     fn a_taken_first_candidate_is_passed_over_for_the_next_one() {
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        let target = target_dir();
-        let name = |n: u64| target.join(format!("omatik-tools-taken-{}-{n}", std::process::id()));
+        let beside = binary_dir();
+        let name = |n: u64| beside.join(format!("omatik-tools-taken-{}-{n}", std::process::id()));
         let first = name(NEXT.fetch_add(1, Ordering::Relaxed));
         std::fs::create_dir(&first).expect("the test's own directory is made");
         let second = name(NEXT.fetch_add(1, Ordering::Relaxed));
@@ -155,22 +142,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&second);
     }
 
-    /// A `TestDir`'s path lies under the `target` directory that holds
-    /// the test binary, whatever way the finder takes.
+    /// A `TestDir` is made in the directory that holds the test
+    /// binary, whatever cargo calls its target directory.
     #[test]
-    fn a_test_dir_lies_under_the_target_of_the_test_binary() {
+    fn a_test_dir_is_made_beside_the_test_binary() {
         let dir = TestDir::new();
         let exe = std::env::current_exe().expect("the test binary's path is known");
-        let target = exe
-            .ancestors()
-            .find(|ancestor| ancestor.file_name() == Some(std::ffi::OsStr::new("target")))
-            .expect("the test binary sits under a target directory")
-            .to_path_buf();
-        assert!(
-            dir.path().starts_with(&target),
-            "the test directory {:?} is not under the target directory {:?}",
+        let beside = exe.parent().expect("the test binary's directory is known");
+        assert_eq!(
+            dir.path().parent(),
+            Some(beside),
+            "the test directory {:?} is not made beside the test binary at {:?}",
             dir.path(),
-            target
+            beside
         );
     }
 }
