@@ -44,7 +44,9 @@ names the line, and nothing repairs the file — the half line stays the
 file's last line, and the run can still be read up to it. A listing is
 kinder about the last line: the run is listed as `incomplete` when its
 last line is text but not a readable event, and also when its bytes are
-not UTF-8.
+not UTF-8. omatik still appends to such a file, but reading the run
+back stops at that line with an error that names it, so what is written
+after it sits on disk and is never read back.
 
 A file with lines behind a half line can come from an older omatik only,
 which went on writing after a write stopped part way (a full disk, say).
