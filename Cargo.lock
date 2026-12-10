@@ -510,6 +510,7 @@ dependencies = [
  "anyhow",
  "clap",
  "omatik-core",
+ "omatik-hooks",
  "omatik-instructions",
  "omatik-policy",
  "omatik-provider-openai",

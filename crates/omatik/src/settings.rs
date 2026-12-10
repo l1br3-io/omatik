@@ -290,6 +290,14 @@ struct FileDocument {
         reason = "the key is named so it is not refused; the policy crate reads it from the text"
     )]
     rules: Option<Vec<toml::Table>>,
+    /// The `[[hooks]]` tables, the hooks crate's own. Named here only
+    /// so the key is known; the hooks crate reads its part out of the
+    /// same text.
+    #[allow(
+        dead_code,
+        reason = "the key is named so it is not refused; the hooks crate reads it from the text"
+    )]
+    hooks: Option<Vec<toml::Table>>,
     /// The `[secrets]` table, the policy crate's own. Named here only
     /// so the key is known; the policy crate reads its part out of the
     /// same text.

@@ -4,18 +4,20 @@
 //! The provider talks with the three settings; the four built-in tools
 //! work in the run's working directory; the policy carries the rules of
 //! `omatik.toml`, or nothing, when there is no file and the core's
-//! built-in default applies; nobody answers an ask, so an ask is a
-//! deny; the store keeps every event at the home directory; one sink
+//! built-in default applies; the user's hooks carry the `[[hooks]]`
+//! tables of the same file, with the same filtered environment the
+//! tools' commands get; nobody answers an ask, so an ask is a deny;
+//! the store keeps every event at the home directory; one sink
 //! carries the events to the output of the mode; the secrets are the
 //! key and the listed variables that are set; the instructions are
 //! `omatik-instructions`'s piece, over the run's working directory; and
 //! the turn limit is the settings' number.
 //!
-//! `hooks` and `mcp` are not here yet: each adds its piece inside this
-//! function later, and touches nothing else in this crate for it.
+//! `mcp` is not here yet: it adds its piece inside this function
+//! later, and touches nothing else in this crate for it.
 
 use omatik_core::adapter::{EventSink, Policy};
-use omatik_core::run::Adapters;
+use omatik_core::run::{Adapters, RunId};
 use omatik_core::secrets::Secrets;
 use omatik_provider_openai::ProviderError;
 use omatik_provider_openai::client::OpenAiProvider;
@@ -38,6 +40,9 @@ pub enum AssembleError {
     /// The rules of `omatik.toml` could not be read.
     #[error(transparent)]
     Policy(#[from] omatik_policy::file::PolicyError),
+    /// A hook of `omatik.toml` breaks one of its checks.
+    #[error(transparent)]
+    Hooks(#[from] omatik_hooks::HooksError),
     /// The store could not open at the home directory.
     #[error(transparent)]
     Store(#[from] StoreError),
@@ -58,21 +63,23 @@ pub struct Agent {
 
 /// Puts an agent together from the resolved settings, the policy file
 /// the settings read (when there is one), the output mode, whether
-/// standard error is a terminal, and the environment `main` read at
-/// the edge. Nothing is started before the provider's own settings
-/// are known to be usable.
+/// standard error is a terminal, the environment `main` read at the
+/// edge, and the run's id, which the hooks' JSON carries. Nothing is
+/// started before the provider's own settings are known to be usable.
 ///
 /// # Errors
 /// `AssembleError::Provider` when the provider's settings are not
 /// usable, `AssembleError::Policy` when the rules of `omatik.toml`
-/// could not be read, and `AssembleError::Store` when the store could
-/// not open at the home directory.
+/// could not be read, `AssembleError::Hooks` when a hook of
+/// `omatik.toml` breaks one of its checks, and `AssembleError::Store`
+/// when the store could not open at the home directory.
 pub fn assemble(
     settings: &Settings,
     policy_file: Option<&FileText>,
     mode: Mode,
     err_is_terminal: bool,
     environment: Vec<(String, String)>,
+    run: &RunId,
 ) -> Result<Agent, AssembleError> {
     // The provider's own settings, resolved once more for their checks:
     // the winners of the order are handed over as the flag level, so no
@@ -116,6 +123,14 @@ pub fn assemble(
         })
         .transpose()?;
 
+    // The user's hooks, out of the same text the policy's rules came
+    // from. With no `[[hooks]]` table there are none, and a mistake in
+    // one is an error here, before anything is opened or started.
+    let hook_list = match policy_file {
+        Some(file) => omatik_hooks::HookList::parse(&file.text)?,
+        None => omatik_hooks::HookList::default(),
+    };
+
     // The store at the home directory.
     let store = SessionStore::open(&settings.home)?;
 
@@ -150,11 +165,19 @@ pub fn assemble(
             stripped.push(name.to_owned());
         }
     }
-    let tools = Builtin::new(&settings.working_directory).with_environment(command_environment(
-        environment.clone(),
-        key_variable,
-        &stripped,
-    ));
+    let filtered_environment = command_environment(environment.clone(), key_variable, &stripped);
+    let tools =
+        Builtin::new(&settings.working_directory).with_environment(filtered_environment.clone());
+
+    // The hooks adapter, with the same filtered environment the `shell`
+    // tool gets, the run's id for its JSON, and the run's working
+    // directory.
+    let hooks = omatik_hooks::Hooks::new(
+        hook_list,
+        filtered_environment,
+        run.as_str(),
+        settings.working_directory.to_string_lossy(),
+    );
 
     // The secrets: each key variable that is set, whichever the order
     // picked, and the values of the listed variables that are set.
@@ -180,7 +203,7 @@ pub fn assemble(
             sinks,
             policy,
             ask: None,
-            hooks: None,
+            hooks: Some(Box::new(hooks)),
             // The instructions piece over the run's working directory:
             // the base text, the `AGENTS.md` files and the skills the
             // walk finds from the repository root down to it.
@@ -202,8 +225,15 @@ mod tests {
     use crate::settings::{FileSettings, FileText, Flags, Settings, SettingsError, resolve};
     use omatik_core::adapter::{CallRequest, Decision};
     use omatik_core::event::AllowedBy;
+    use omatik_core::run::RunId;
     use std::future::Future;
     use std::path::{Path, PathBuf};
+
+    /// The run's id the tests hand the agent: the hooks' JSON carries
+    /// it.
+    fn a_run_id() -> RunId {
+        RunId::from_text("3f9c1b7d2e5a4c6f8a0b1c2d3e4f5a6b").expect("the test's run id is a run id")
+    }
 
     /// Runs one future of a test that brings no runtime of its own.
     fn wait<T>(future: impl Future<Output = T>) -> T {
@@ -358,8 +388,8 @@ mod tests {
         // directory, so the test gives the one directory that is there.
         let mut settings = settings_at(home.path(), &environment);
         settings.working_directory = home.path().to_path_buf();
-        let agent =
-            assemble(&settings, None, Mode::Json, false, environment).expect("the agent is built");
+        let agent = assemble(&settings, None, Mode::Json, false, environment, &a_run_id())
+            .expect("the agent is built");
         let tools = &agent.adapters.tools;
         let cancel = omatik_core::adapter::Cancel::new();
 
@@ -412,8 +442,15 @@ mod tests {
         let home = TestDir::new();
         let settings = settings_at(home.path(), &environment);
         let file = file_text("[secrets]\nenv = [\"LONG_VAR\", \"SHORT_VAR\", \"UNSET_VAR\"]\n");
-        let agent = assemble(&settings, Some(&file), Mode::Json, false, environment)
-            .expect("the agent is built");
+        let agent = assemble(
+            &settings,
+            Some(&file),
+            Mode::Json,
+            false,
+            environment,
+            &a_run_id(),
+        )
+        .expect("the agent is built");
         assert_eq!(agent.secrets.mask("a-long-key-value"), "***", "the key");
         assert_eq!(
             agent.secrets.mask("a-long-secret-value"),
@@ -434,8 +471,8 @@ mod tests {
     fn with_no_omatik_toml_the_agent_gets_the_default_policy() {
         let home = TestDir::new();
         let settings = settings_at(home.path(), &[]);
-        let agent =
-            assemble(&settings, None, Mode::Json, false, Vec::new()).expect("the agent is built");
+        let agent = assemble(&settings, None, Mode::Json, false, Vec::new(), &a_run_id())
+            .expect("the agent is built");
         assert!(agent.adapters.policy.is_none(), "no policy adapter");
     }
 
@@ -449,8 +486,15 @@ mod tests {
         let file = file_text(
             "[[rules]]\ntool = \"shell\"\ncommand = \"cargo test*\"\ndecision = \"allow\"\n",
         );
-        let agent = assemble(&settings, Some(&file), Mode::Json, false, Vec::new())
-            .expect("the agent is built");
+        let agent = assemble(
+            &settings,
+            Some(&file),
+            Mode::Json,
+            false,
+            Vec::new(),
+            &a_run_id(),
+        )
+        .expect("the agent is built");
         let policy = agent
             .adapters
             .policy
@@ -480,10 +524,33 @@ mod tests {
         let home = TestDir::new();
         let mut settings = settings_at(home.path(), &[]);
         settings.base_url = "not a url".to_owned();
-        let error = match assemble(&settings, None, Mode::Json, false, Vec::new()) {
+        let error = match assemble(&settings, None, Mode::Json, false, Vec::new(), &a_run_id()) {
             Err(error) => error,
             Ok(_) => panic!("the provider refuses the base url"),
         };
         assert!(matches!(error, AssembleError::Provider(_)));
+    }
+
+    /// A mistake in a `[[hooks]]` table is an error before anything
+    /// runs, and names the hook.
+    #[test]
+    fn a_mistake_in_the_hooks_table_is_an_error_before_anything_runs() {
+        let home = TestDir::new();
+        let environment = Vec::new();
+        let settings = settings_at(home.path(), &environment);
+        let file = file_text("[[hooks]]\nevent = \"whenever\"\ncommand = \"echo x\"\n");
+        let error = match assemble(
+            &settings,
+            Some(&file),
+            Mode::Json,
+            false,
+            environment,
+            &a_run_id(),
+        ) {
+            Err(error) => error,
+            Ok(_) => panic!("a mistake in a hook is an error"),
+        };
+        assert!(matches!(error, AssembleError::Hooks(_)), "{error}");
+        assert!(error.to_string().contains("hook 1"), "{error}");
     }
 }

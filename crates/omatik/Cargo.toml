@@ -49,6 +49,10 @@ path = "../omatik-store"
 [dependencies.omatik-instructions]
 path = "../omatik-instructions"
 
+# The user's hooks, out of the `[[hooks]]` tables of omatik.toml.
+[dependencies.omatik-hooks]
+path = "../omatik-hooks"
+
 [dev-dependencies]
 # The fake model server the end-to-end tests start, built only with the
 # `testing` feature on. The normal build keeps the feature off.

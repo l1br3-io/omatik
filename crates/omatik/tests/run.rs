@@ -1773,3 +1773,212 @@ fn a_skill_is_listed_in_the_system_prompt_and_read_file_returns_its_text() {
         "the tool result holds the skill's text: {output:?}"
     );
 }
+
+/// A `before_tool` hook that exits 2 blocks a call the policy allowed:
+/// the call is a `read_file`, which the default allows. The exit code
+/// is 3, the events hold `hook.ran` with `blocked: true` and then
+/// `tool.denied` with `by: "hook"`, and the model's next ask holds the
+/// hook's own text as the tool result.
+#[test]
+fn a_before_tool_hook_that_blocks_an_allowed_call_denies_it() {
+    let world = sandbox();
+    std::fs::write(
+        world.work.join("omatik.toml"),
+        "[[hooks]]\nevent = \"before_tool\"\ncommand = \"echo no way >&2; exit 2\"\n",
+    )
+    .expect("the file is written");
+    std::fs::write(world.work.join("notes.txt"), "the notes").expect("the notes are written");
+    let server = start_server();
+    server.script(tool_call_stream(
+        "call_1",
+        "read_file",
+        r#"{"path":"notes.txt"}"#,
+    ));
+    server.script(text_stream("Skipping it."));
+    let args = json_run(&server, "Read the notes.");
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let outcome = run_binary(&refs, &[], &world.work, &world.home, b"");
+    assert_eq!(outcome.code, 3, "a call was denied: {:?}", outcome.stderr);
+    let all = events(&String::from_utf8(outcome.stdout).expect("the events are text"));
+    let hook_ran = event_of(&all, "hook.ran").expect("the hook.ran event");
+    assert_eq!(
+        hook_ran.get("blocked"),
+        Some(&serde_json::Value::from(true)),
+        "the hook blocked: {hook_ran}"
+    );
+    assert_eq!(
+        hook_ran.get("error"),
+        Some(&serde_json::Value::from("no way")),
+        "the hook's own text is in the event: {hook_ran}"
+    );
+    let denied = event_of(&all, "tool.denied").expect("the tool.denied event");
+    assert_eq!(
+        denied.get("by"),
+        Some(&serde_json::Value::from("hook")),
+        "a hook denied the call: {denied}"
+    );
+    assert_eq!(
+        denied.get("reason"),
+        Some(&serde_json::Value::from("no way")),
+        "the reason is the hook's own text: {denied}"
+    );
+    // The model's next ask holds the hook's own text as the tool
+    // result.
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2, "the call, then the result going back");
+    let asked = String::from_utf8(requests[1].body.clone()).expect("the body is text");
+    assert!(
+        asked.contains("no way"),
+        "the hook's text is in what the model is asked: {asked}"
+    );
+}
+
+/// A hook that exits 1 is reported in `hook.ran`, and the tool runs.
+/// The hook says, in fixed words to a file, whether each key variable
+/// is set: the run is handed both keys in its environment, and the
+/// hook says of both that it is not. No environment value is printed.
+#[test]
+fn an_exit_one_hook_is_reported_the_tool_runs_and_the_keys_are_not_handed_on() {
+    let world = sandbox();
+    std::fs::write(
+        world.work.join("omatik.toml"),
+        r#"[[hooks]]
+event = "before_tool"
+command = "if [ \"$OMATIK_API_KEY\" = \"\" ]; then echo OMATIK_UNSET >> seen.txt; else echo OMATIK_SET >> seen.txt; fi; if [ \"$OPENAI_API_KEY\" = \"\" ]; then echo OPENAI_UNSET >> seen.txt; else echo OPENAI_SET >> seen.txt; fi; exit 1"
+"#,
+    )
+    .expect("the file is written");
+    std::fs::write(world.work.join("notes.txt"), "the notes").expect("the notes are written");
+    let server = start_server();
+    server.script(tool_call_stream(
+        "call_1",
+        "read_file",
+        r#"{"path":"notes.txt"}"#,
+    ));
+    server.script(text_stream("Read it."));
+    let args = json_run(&server, "Read the notes.");
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let environment = vec![
+        (
+            "OMATIK_API_KEY".to_owned(),
+            "the-omatik-key-value".to_owned(),
+        ),
+        (
+            "OPENAI_API_KEY".to_owned(),
+            "the-openai-key-value".to_owned(),
+        ),
+    ];
+    let outcome = run_binary(&refs, &environment, &world.work, &world.home, b"");
+    assert_eq!(outcome.code, 0, "the run completed: {:?}", outcome.stderr);
+    let all = events(&String::from_utf8(outcome.stdout).expect("the events are text"));
+    let hook_ran = event_of(&all, "hook.ran").expect("the hook.ran event");
+    assert_eq!(
+        hook_ran.get("blocked"),
+        Some(&serde_json::Value::from(false)),
+        "exit 1 is never a block: {hook_ran}"
+    );
+    let error = hook_ran
+        .get("error")
+        .and_then(serde_json::Value::as_str)
+        .expect("exit 1 is an error");
+    assert!(error.contains("status 1"), "{error}");
+    assert!(
+        event_of(&all, "tool.result").is_some(),
+        "the tool ran: the result is in the events"
+    );
+    // The hook saw neither key variable, in its own fixed words. The
+    // values the run was handed are nowhere in what it wrote.
+    let seen = std::fs::read_to_string(world.work.join("seen.txt")).expect("the hook reported");
+    assert_eq!(
+        seen, "OMATIK_UNSET\nOPENAI_UNSET\n",
+        "neither key variable is handed on: {seen:?}"
+    );
+}
+
+/// A mistake in a `[[hooks]]` table is exit 2 before anything runs,
+/// and the line names the hook.
+#[test]
+fn a_mistake_in_the_hooks_table_exits_two_naming_the_hook() {
+    let world = sandbox();
+    std::fs::write(
+        world.work.join("omatik.toml"),
+        "[[hooks]]\nevent = \"whenever\"\ncommand = \"echo x\"\n",
+    )
+    .expect("the file is written");
+    let outcome = run_binary(
+        &["run", "--format", "json", "--model", "test-model", "Read."],
+        &[],
+        &world.work,
+        &world.home,
+        b"",
+    );
+    assert_eq!(outcome.code, 2, "a mistake in a hook is a usage error");
+    let stderr = String::from_utf8_lossy(&outcome.stderr);
+    assert!(stderr.contains("hook 1"), "{stderr}");
+}
+
+/// A `before_tool` hook that exits 0 lets the allowed call run.
+#[test]
+fn an_exit_zero_hook_lets_the_tool_run() {
+    let world = sandbox();
+    std::fs::write(
+        world.work.join("omatik.toml"),
+        "[[hooks]]\nevent = \"before_tool\"\ncommand = \"echo hi\"\n",
+    )
+    .expect("the file is written");
+    std::fs::write(world.work.join("notes.txt"), "the notes").expect("the notes are written");
+    let server = start_server();
+    server.script(tool_call_stream(
+        "call_1",
+        "read_file",
+        r#"{"path":"notes.txt"}"#,
+    ));
+    server.script(text_stream("Read it."));
+    let args = json_run(&server, "Read the notes.");
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let outcome = run_binary(&refs, &[], &world.work, &world.home, b"");
+    assert_eq!(outcome.code, 0, "the run completed: {:?}", outcome.stderr);
+    let all = events(&String::from_utf8(outcome.stdout).expect("the events are text"));
+    let hook_ran = event_of(&all, "hook.ran").expect("the hook.ran event");
+    assert_eq!(
+        hook_ran.get("blocked"),
+        Some(&serde_json::Value::from(false)),
+        "exit 0 goes on: {hook_ran}"
+    );
+    assert!(
+        event_of(&all, "tool.result").is_some(),
+        "the tool ran: the result is in the events"
+    );
+}
+
+/// A hook is given the run's own id: the `run` in its JSON is the id
+/// of the run's own `run.started`.
+#[test]
+fn the_hook_is_given_the_runs_own_id() {
+    let world = sandbox();
+    std::fs::write(
+        world.work.join("omatik.toml"),
+        "[[hooks]]\nevent = \"run_started\"\ncommand = \"cat > captured.json\"\n",
+    )
+    .expect("the file is written");
+    let server = start_server();
+    server.script(text_stream("All done."));
+    let args = json_run(&server, "Say hello.");
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let outcome = run_binary(&refs, &[], &world.work, &world.home, b"");
+    assert_eq!(outcome.code, 0, "the run completed: {:?}", outcome.stderr);
+    let run_id = run_id_of(&String::from_utf8(outcome.stdout).expect("the events are text"));
+    let captured = std::fs::read_to_string(world.work.join("captured.json"))
+        .expect("the hook copied its input");
+    let given: serde_json::Value = serde_json::from_str(&captured).expect("the copy is JSON");
+    assert_eq!(
+        given.get("run"),
+        Some(&serde_json::Value::from(run_id.as_str())),
+        "the run's own id: {given}"
+    );
+    assert_eq!(
+        given.get("event"),
+        Some(&serde_json::Value::from("run_started")),
+        "the moment: {given}"
+    );
+}

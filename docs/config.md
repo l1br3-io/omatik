@@ -236,3 +236,35 @@ that touches it. A variable on the list that is not set is ignored.
 [secrets]
 env = ["GITHUB_TOKEN", "NPM_TOKEN"]
 ```
+
+## Hooks
+
+A `[[hooks]]` table runs your own script at a fixed moment of a run.
+There are four moments: `run_started`, `before_tool`, `after_tool` and
+`run_finished`. Several hooks may share a moment; they run in the order
+of the file. A hook on the [hooks page](hooks.md) says what a hook is
+given and what its exit code means; what the page holds for the file is
+this table:
+
+```toml
+[[hooks]]
+event = "before_tool"
+command = "./scripts/guard.sh"   # exit 2 blocks the call
+timeout_s = 30                   # optional. 30 seconds when it is absent
+```
+
+- `event` is the moment that runs the hook: `run_started`,
+  `before_tool`, `after_tool` or `run_finished`. The hooks at
+  `run_started` run before anything else of the run, so read
+  `omatik.toml` before a run starts in a repository that is not yours.
+- `command` is what `/bin/sh -c` runs, in the run's working directory.
+- `timeout_s` is the hook's own time limit in seconds, from 1 to 3,600.
+  A hook without one gets 30.
+
+The mistakes, each refused when the file is read, with the hook's
+number counting from 1: an `event` that is none of the four words, or
+no `event` at all; a `command` that is missing, not text, or blank; a
+key the table does not know; and a `timeout_s` that is not a whole
+number of seconds from 1 to 3,600. A `hooks` key that is not a list of
+tables is named by its own key. With no `[[hooks]]` table at all, no
+hook runs.
