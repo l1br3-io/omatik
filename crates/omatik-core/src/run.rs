@@ -511,8 +511,11 @@ impl Run {
         }
         match decision {
             Decision::Allow { allowed_by } => {
-                let outcome = self.checked_run(&request, allowed_by).await?;
-                Ok(Some((request, outcome)))
+                match self.checked_run(&request, allowed_by).await? {
+                    // A cancel cut the hooks: nothing of this call follows.
+                    Some(outcome) => Ok(Some((request, outcome))),
+                    None => Ok(None),
+                }
             }
             Decision::Ask { rule } => {
                 // An ask emits `permission.asked`, hands the question to
@@ -544,8 +547,12 @@ impl Run {
                         .await?;
                         match answer {
                             Answer::Allow => {
-                                let outcome = self.checked_run(&request, AllowedBy::Ask).await?;
-                                Ok(Some((request, outcome)))
+                                match self.checked_run(&request, AllowedBy::Ask).await? {
+                                    // A cancel cut the hooks: nothing of
+                                    // this call follows.
+                                    Some(outcome) => Ok(Some((request, outcome))),
+                                    None => Ok(None),
+                                }
                             }
                             Answer::Deny => {
                                 let outcome = self
@@ -589,7 +596,7 @@ impl Run {
         let Some(hooks) = &self.adapters.hooks else {
             return Ok(Vec::new());
         };
-        let outcomes = hooks.run(moment, call).await;
+        let outcomes = hooks.run(moment, call, self.cancel.clone()).await;
         let event = moment.event_text();
         for outcome in &outcomes {
             self.emit(Kind::HookRan(HookRan {
@@ -631,25 +638,30 @@ impl Run {
     }
 
     /// The call passed the permission check: the hooks are asked at
-    /// before_tool, and a block ends the matter before the tool runs,
-    /// the hook's own reason becoming what the model gets, an empty or
-    /// blank one counting as none. Hooks are never asked about a call
-    /// the policy denied.
+    /// before_tool, the run's cancel flag among them, and a block ends
+    /// the matter before the tool runs, the hook's own reason becoming
+    /// what the model gets, an empty or blank one counting as none. A
+    /// cancel seen when the hooks come back ends the call before
+    /// anything of the tool follows, and the caller is handed none.
+    /// Hooks are never asked about a call the policy denied.
     async fn checked_run(
         &mut self,
         request: &CallRequest,
         allowed_by: AllowedBy,
-    ) -> Result<ToolOutcome, AdapterError> {
+    ) -> Result<Option<ToolOutcome>, AdapterError> {
         let outcomes = self.hooks(Moment::BeforeTool, Some(request)).await?;
+        if self.cancel.is_cancelled() {
+            return Ok(None);
+        }
         if let Some(blocked) = outcomes.iter().find(|outcome| outcome.blocked) {
             let reason = blocked
                 .error
                 .clone()
                 .filter(|text| !text.trim().is_empty())
                 .unwrap_or_else(|| "a hook blocked the call".to_owned());
-            return self.deny(request, DeniedBy::Hook, reason).await;
+            return Ok(Some(self.deny(request, DeniedBy::Hook, reason).await?));
         }
-        self.run_allowed(request, allowed_by).await
+        Ok(Some(self.run_allowed(request, allowed_by).await?))
     }
 
     /// The call was not run: `tool.denied`, and the model gets a result

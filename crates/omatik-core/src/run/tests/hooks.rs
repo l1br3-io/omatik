@@ -7,7 +7,7 @@ use super::{
 };
 use crate::adapter::{AdapterError, Decision, HookOutcome, Moment, Policy, TurnItem};
 use crate::conversation::Part;
-use crate::event::{AllowedBy, DeniedBy, Kind};
+use crate::event::{AllowedBy, DeniedBy, Kind, RunStatus};
 use crate::fakes::{
     FakeAsk, FakeHooks, FakePolicy, FakeStore, FakeTools, ScriptedProvider, ScriptedTurn, block_on,
 };
@@ -548,4 +548,110 @@ fn an_ask_that_allows_runs_the_hooks_at_the_two_tool_moments() {
             );
         }
     }
+}
+
+/// A hook that sets the cancel flag at `run_started` ends the run before
+/// the model is asked anything.
+#[test]
+fn a_hook_that_cancels_at_run_started_asks_the_model_nothing() {
+    let store = FakeStore::new();
+    let hooks = FakeHooks::new().with_cancel_at(Moment::RunStarted);
+    let provider = ScriptedProvider::new(vec![plain_turn()]);
+    let provider_handle = provider.clone();
+    let mut request = request_with(
+        Vec::new(),
+        &store,
+        Vec::new(),
+        None,
+        FakeTools::new(vec![]),
+        None,
+        None,
+    );
+    request.adapters.provider = Box::new(provider);
+    request.adapters.hooks = Some(Box::new(hooks));
+    let output = block_on(run(request));
+
+    assert_eq!(output.status, RunStatus::Stopped);
+    assert!(
+        provider_handle.asked_with().is_empty(),
+        "the model is asked nothing"
+    );
+}
+
+/// A hook that sets the cancel flag at `before_tool` and does not block
+/// stops the call before the tool runs: no `tool.result`, and the run
+/// ends stopped.
+#[test]
+fn a_cancel_at_before_tool_stops_the_call_before_the_tool_runs() {
+    let store = FakeStore::new();
+    let tools = FakeTools::new(vec![shell_spec()]);
+    let hooks = FakeHooks::new().with_cancel_at(Moment::BeforeTool);
+    let policy = FakePolicy::new().with_rule(
+        "shell",
+        Decision::Allow {
+            allowed_by: AllowedBy::Rule,
+        },
+    );
+    let request = hook_setup(
+        &store,
+        hooks,
+        tools.clone(),
+        Some(Box::new(policy)),
+        "Done.",
+    );
+    let output = block_on(run(request));
+
+    assert_eq!(output.status, RunStatus::Stopped);
+    assert!(tools.ran().is_empty(), "the tool never runs");
+    let saw_result = store
+        .events()
+        .iter()
+        .any(|event| matches!(event.kind(), Kind::ToolResult(_)));
+    assert!(!saw_result, "no tool.result follows a cut call");
+}
+
+/// The same cancel with a block: the flag is looked at first, so there
+/// is no `tool.denied` either, and nothing of the tool follows.
+#[test]
+fn a_cancel_at_before_tool_beats_a_block() {
+    let store = FakeStore::new();
+    let tools = FakeTools::new(vec![shell_spec()]);
+    let hooks = FakeHooks::new()
+        .with_cancel_at(Moment::BeforeTool)
+        .with_outcomes(
+            Moment::BeforeTool,
+            vec![HookOutcome {
+                hook: "scripts/gate.sh".to_owned(),
+                blocked: true,
+                error: Some("the hook refused".to_owned()),
+                duration_ms: 120,
+            }],
+        );
+    let policy = FakePolicy::new().with_rule(
+        "shell",
+        Decision::Allow {
+            allowed_by: AllowedBy::Rule,
+        },
+    );
+    let request = hook_setup(
+        &store,
+        hooks,
+        tools.clone(),
+        Some(Box::new(policy)),
+        "Done.",
+    );
+    let output = block_on(run(request));
+
+    assert_eq!(output.status, RunStatus::Stopped);
+    assert!(tools.ran().is_empty(), "the tool never runs");
+    let saw_denied = store
+        .events()
+        .iter()
+        .any(|event| matches!(event.kind(), Kind::ToolDenied(_)));
+    let saw_result = store
+        .events()
+        .iter()
+        .any(|event| matches!(event.kind(), Kind::ToolResult(_)));
+    assert!(!saw_denied, "the flag is looked at before any block");
+    assert!(!saw_result, "no tool.result follows a cut call");
 }
