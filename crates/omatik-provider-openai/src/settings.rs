@@ -151,12 +151,15 @@ fn non_empty(value: Option<String>) -> Option<String> {
 }
 
 /// Whether the base url carries a password in its authority, in the form
-/// `user:password@host`: a colon in the part before the first `@`. The
-/// rest of the url is left alone: a user name alone is no password, a
-/// port after the host is not the user, and a query is not the authority.
+/// `user:password@host`: a colon in the part before the last `@`. The
+/// client reads the user information the same way — everything before
+/// the last `@`, as `http` and ureq do — so this is the password it
+/// would send. The rest of the url is left alone: a user name alone is
+/// no password, a port after the host is not the user, and a query is
+/// not the authority.
 fn carries_a_password(url: &str) -> bool {
     authority_of(url)
-        .split_once('@')
+        .rsplit_once('@')
         .is_some_and(|(userinfo, _)| userinfo.contains(':'))
 }
 
@@ -561,6 +564,110 @@ mod tests {
             assert!(
                 !message.contains(part),
                 "no part of the url in it: {message}"
+            );
+        }
+    }
+
+    /// A user name that is an email address, with a password after it: the
+    /// authority holds two `@`, and the client reads the user information
+    /// as everything before the last one, so the part after the colon of
+    /// the email is a password. It is refused, and no part of the url
+    /// comes out in the error.
+    #[test]
+    fn an_email_as_user_name_with_a_password_is_refused_and_names_nothing_of_it() {
+        let error = Settings::resolve(
+            &SettingSources {
+                flag: Some("http://me@example.com:secret@proxy.example/v1".to_owned()),
+                file: None,
+            },
+            &SettingSources {
+                flag: Some("test-model".to_owned()),
+                file: None,
+            },
+            |_| None,
+        )
+        .expect_err("a password behind the last @ is refused");
+        let ProviderError::Config(message) = error else {
+            panic!("a password in the base url read as {error:?}");
+        };
+        for part in ["me", "example.com", "secret", "proxy.example"] {
+            assert!(
+                !message.contains(part),
+                "no part of the url in it: {message}"
+            );
+        }
+    }
+
+    /// A user name that is an email address, with no password after it:
+    /// the authority holds two `@` and the part before the last one holds
+    /// no colon, so there is no password and it is not refused. The host
+    /// is read after the last `@` too, so with a key set over plain
+    /// `http` the rule names that host, `proxy.example`, and not the
+    /// domain of the email.
+    #[test]
+    fn an_email_as_user_name_without_a_password_resolves_and_its_host_is_after_the_last_at() {
+        let resolve_with = |base_url: &str, key: Option<&str>| {
+            let key = key.map(str::to_owned);
+            Settings::resolve(
+                &SettingSources {
+                    flag: Some(base_url.to_owned()),
+                    file: None,
+                },
+                &SettingSources {
+                    flag: Some("test-model".to_owned()),
+                    file: None,
+                },
+                move |name| match (name, key.as_deref()) {
+                    ("OMATIK_API_KEY", Some(key)) => Some(key.to_owned()),
+                    _ => None,
+                },
+            )
+        };
+
+        resolve_with("http://me@example.com@proxy.example/v1", None)
+            .unwrap_or_else(|error| panic!("a user name with no password is not refused: {error}"));
+
+        let error = resolve_with(
+            "http://me@example.com@proxy.example/v1",
+            Some("a-made-up-key-word"),
+        )
+        .expect_err("with a key, plain http to that host is refused");
+        let ProviderError::Config(message) = error else {
+            panic!("the key over plain http read as {error:?}");
+        };
+        assert!(
+            message.contains("proxy.example"),
+            "names the host after the last @: {message}"
+        );
+    }
+
+    /// Any url whose authority holds two `@` with a colon before the last
+    /// one carries a password: the client reads the user information as
+    /// everything before the last `@`, whatever the shape of the url.
+    #[test]
+    fn two_at_signs_and_a_colon_before_the_last_one_is_refused_in_any_shape() {
+        for base_url in [
+            "https://me@example.com:secret@proxy.example/v1",
+            "http://me@example.com:secret@proxy.example",
+            "http://me@example.com:secret@proxy.example/v1?api-version=2024",
+            "http://me@example.com:secret@proxy.example/v1#anchor",
+            "madeup:b@first.test@second.test/v1",
+        ] {
+            let error = Settings::resolve(
+                &SettingSources {
+                    flag: Some(base_url.to_owned()),
+                    file: None,
+                },
+                &SettingSources {
+                    flag: Some("test-model".to_owned()),
+                    file: None,
+                },
+                |_| None,
+            )
+            .expect_err("a password behind the last @ is refused");
+            assert!(
+                matches!(error, ProviderError::Config(_)),
+                "{base_url} read as {error:?}"
             );
         }
     }
