@@ -997,10 +997,16 @@ output_price = "0.60"
                 match std::fs::create_dir(&path) {
                     Ok(()) => return Self { path },
                     Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                    Err(error) => panic!("a fresh temporary directory is created: {error}"),
+                    Err(error) => panic!(
+                        "a fresh temporary directory is created at {}: {error}",
+                        path.display()
+                    ),
                 }
             }
-            panic!("1,000 names for a fresh temporary directory were taken already");
+            panic!(
+                "1,000 names for a fresh temporary directory in {} were taken already",
+                beside.display()
+            );
         }
 
         /// The directory itself.
