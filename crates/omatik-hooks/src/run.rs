@@ -14,7 +14,7 @@ use std::process::Stdio;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use omatik_core::adapter::Moment;
+use omatik_core::adapter::{Cancel, Moment};
 
 use crate::config::Hook;
 
@@ -39,12 +39,15 @@ pub(crate) struct RanHook {
 /// The exit code means what the spec's table says: 0 goes on, 2 blocks
 /// with the standard error as the reason, and any other end - another
 /// code, a hook that could not start, a wait that failed - is an
-/// error, and the action goes on.
+/// error, and the action goes on. The cancel flag ends a hook that is
+/// running, the same as the time limit does, and a hook ended by
+/// either one is an error, never a block.
 pub(crate) async fn run_one(
     hook: &Hook,
     cwd: &Path,
     environment: &[(String, String)],
     input: &[u8],
+    cancel: &Cancel,
 ) -> RanHook {
     let started = std::time::Instant::now();
     let mut shell = tokio::process::Command::new("/bin/sh");
@@ -97,8 +100,17 @@ pub(crate) async fn run_one(
             child.wait(),
         )
     };
-    let (blocked, reason) = match tokio::time::timeout(limit, body).await {
-        Ok((stdout_bytes, stderr_bytes, status)) => {
+    // The flag has no signal of its own, so this loop wakes to look at
+    // it: it is the one loop here, and 50 ms is far inside any wait a
+    // person would notice.
+    let watch = async {
+        while !cancel.is_cancelled() {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    };
+    let (blocked, reason) = tokio::select! {
+        outcome = body => {
+            let (stdout_bytes, stderr_bytes, status) = outcome;
             // The hook ended inside its limit, and is reaped: a later
             // drop of the guard must not signal a group whose number
             // another process may hold by then.
@@ -108,7 +120,27 @@ pub(crate) async fn run_one(
             let _ = stdout_bytes;
             what_the_exit_code_means(&stderr_bytes, &status)
         }
-        Err(_over_the_limit) => {
+        _ = watch => {
+            // The run was cancelled: the group is killed, and what came
+            // of the hook is an error, never a block.
+            kill_group(&mut child);
+            let ended = reaped_after_kill(&mut child).await;
+            if ended {
+                guard.pid = None;
+            }
+            let reason = if ended {
+                String::from("the run was cancelled and the hook was killed")
+            } else {
+                String::from(
+                    "the run was cancelled and the hook was told to stop; \
+                     it may still be running",
+                )
+            };
+            (false, Some(reason))
+        }
+        _ = tokio::time::sleep(limit) => {
+            // The hook hit its limit: the group is killed, and what
+            // came of the hook is an error, never a block.
             kill_group(&mut child);
             let ended = reaped_after_kill(&mut child).await;
             if ended {
@@ -126,7 +158,6 @@ pub(crate) async fn run_one(
                     hook.timeout_s
                 )
             };
-            // A timeout is an error, never a block.
             (false, Some(reason))
         }
     };
@@ -182,20 +213,28 @@ fn what_the_exit_code_means(
 /// Runs the hooks of one moment, one after another, in the order of
 /// the file. At `before_tool` the first block ends the matter: the
 /// hooks after it are not run. At a moment that cannot stop anything,
-/// every hook of the moment runs.
+/// every hook of the moment runs. No hook is started under a set
+/// cancel flag, and a run that is cancelled while a hook runs ends the
+/// moment there.
 pub(crate) async fn run_moment(
     moment: Moment,
     hooks: &[Hook],
     cwd: &Path,
     environment: &[(String, String)],
     input: &[u8],
+    cancel: &Cancel,
 ) -> Vec<RanHook> {
     let mut ran = Vec::with_capacity(hooks.len());
     for hook in hooks {
-        let outcome = run_one(hook, cwd, environment, input).await;
+        // No hook is started under a set flag.
+        if cancel.is_cancelled() {
+            break;
+        }
+        let outcome = run_one(hook, cwd, environment, input, cancel).await;
         let ends_the_matter = outcome.blocked && moment == Moment::BeforeTool;
         ran.push(outcome);
-        if ends_the_matter {
+        // A cancelled run ends the moment: no hook after it runs.
+        if ends_the_matter || cancel.is_cancelled() {
             break;
         }
     }
@@ -288,7 +327,7 @@ mod tests {
     use std::path::Path;
     use std::time::{Duration, Instant};
 
-    use omatik_core::adapter::Moment;
+    use omatik_core::adapter::{Cancel, Moment};
 
     use super::{run_moment, run_one};
     use crate::config::Hook;
@@ -321,6 +360,7 @@ mod tests {
             dir.path(),
             &[],
             input.to_string().as_bytes(),
+            &Cancel::new(),
         ));
         assert!(!ran.blocked, "the hook went on: {:?}", ran.reason);
         assert_eq!(ran.reason, None, "nothing went wrong: {:?}", ran.reason);
@@ -367,7 +407,7 @@ mod tests {
             command: String::from("echo hello"),
             timeout_s: 30,
         };
-        let ran = block_on(run_one(&hook, dir.path(), &[], b"{}"));
+        let ran = block_on(run_one(&hook, dir.path(), &[], b"{}", &Cancel::new()));
         assert!(!ran.blocked, "exit 0 is go on");
         assert_eq!(ran.reason, None, "the output is ignored: {:?}", ran.reason);
     }
@@ -381,7 +421,7 @@ mod tests {
             command: String::from("echo no way >&2; exit 2"),
             timeout_s: 30,
         };
-        let ran = block_on(run_one(&hook, dir.path(), &[], b"{}"));
+        let ran = block_on(run_one(&hook, dir.path(), &[], b"{}", &Cancel::new()));
         assert!(ran.blocked, "exit 2 is a block");
         assert_eq!(
             ran.reason.as_deref(),
@@ -400,7 +440,7 @@ mod tests {
             command: String::from("exit 1"),
             timeout_s: 30,
         };
-        let ran = block_on(run_one(&hook, dir.path(), &[], b"{}"));
+        let ran = block_on(run_one(&hook, dir.path(), &[], b"{}", &Cancel::new()));
         assert!(!ran.blocked, "an error is never a block");
         let reason = ran
             .reason
@@ -420,7 +460,7 @@ mod tests {
             command: String::from("omatik-no-such-command-4f6b"),
             timeout_s: 30,
         };
-        let ran = block_on(run_one(&hook, dir.path(), &[], b"{}"));
+        let ran = block_on(run_one(&hook, dir.path(), &[], b"{}", &Cancel::new()));
         assert!(!ran.blocked, "a command that cannot run is never a block");
         let reason = ran.reason.expect("a command that cannot run is an error");
         assert!(
@@ -441,7 +481,7 @@ mod tests {
             command: String::from("echo hello"),
             timeout_s: 30,
         };
-        let ran = block_on(run_one(&hook, &file, &[], b"{}"));
+        let ran = block_on(run_one(&hook, &file, &[], b"{}", &Cancel::new()));
         assert!(!ran.blocked, "a hook that cannot start is never a block");
         let reason = ran.reason.expect("a hook that cannot start is an error");
         assert!(
@@ -481,7 +521,13 @@ mod tests {
             String::from("OMATIK_HAND_TEST"),
             String::from("the value the test invented"),
         )];
-        let ran = block_on(run_one(&hook, dir.path(), &environment, b"{}"));
+        let ran = block_on(run_one(
+            &hook,
+            dir.path(),
+            &environment,
+            b"{}",
+            &Cancel::new(),
+        ));
         assert!(!ran.blocked, "the hook went on: {:?}", ran.reason);
         assert_eq!(ran.reason, None, "nothing went wrong: {:?}", ran.reason);
         let report = std::fs::read_to_string(dir.file("report.txt")).expect("the hook reported");
@@ -514,7 +560,7 @@ mod tests {
             command: String::from("/bin/sleep 3000 & echo $! > asleep.pid; wait"),
             timeout_s: 1,
         };
-        let ran = block_on(run_one(&hook, dir.path(), &[], b"{}"));
+        let ran = block_on(run_one(&hook, dir.path(), &[], b"{}", &Cancel::new()));
         assert!(
             started.elapsed() < Duration::from_secs(10),
             "the hook ended with its limit, not after the sleep: {:?}",
@@ -568,6 +614,7 @@ mod tests {
             dir.path(),
             &[],
             b"{}",
+            &Cancel::new(),
         ));
         assert_eq!(ran.len(), 2, "both hooks ran");
         let order = std::fs::read_to_string(dir.file("order.txt")).expect("the order is written");
@@ -597,6 +644,7 @@ mod tests {
             dir.path(),
             &[],
             b"{}",
+            &Cancel::new(),
         ));
         assert_eq!(ran.len(), 1, "the hooks after the block are not run");
         let first = ran.first().expect("the one hook that ran");
@@ -628,6 +676,7 @@ mod tests {
             dir.path(),
             &[],
             b"{}",
+            &Cancel::new(),
         ));
         assert_eq!(ran.len(), 2, "both hooks ran");
         assert!(ran.first().expect("the first hook").blocked);
@@ -680,7 +729,7 @@ mod tests {
         let dropped = block_on(async {
             tokio::time::timeout(
                 Duration::from_millis(300),
-                run_one(&hook, dir.path(), &[], b"{}"),
+                run_one(&hook, dir.path(), &[], b"{}", &Cancel::new()),
             )
             .await
         });

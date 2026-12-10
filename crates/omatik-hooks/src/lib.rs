@@ -101,7 +101,12 @@ fn given_json(moment: Moment, run: &str, cwd: &str, call: Option<&CallRequest>) 
 }
 
 impl omatik_core::adapter::Hooks for Hooks {
-    fn run(&self, moment: Moment, call: Option<&CallRequest>) -> BoxFut<'static, Vec<HookOutcome>> {
+    fn run(
+        &self,
+        moment: Moment,
+        call: Option<&CallRequest>,
+        cancel: omatik_core::adapter::Cancel,
+    ) -> BoxFut<'static, Vec<HookOutcome>> {
         // The hooks of the moment, in the order of the file; a hook of
         // another moment is not run.
         let hooks: Vec<Hook> = self
@@ -115,7 +120,15 @@ impl omatik_core::adapter::Hooks for Hooks {
         let cwd = PathBuf::from(&self.cwd);
         let environment = self.environment.clone();
         Box::pin(async move {
-            let ran = run::run_moment(moment, &hooks, &cwd, &environment, input.as_bytes()).await;
+            let ran = run::run_moment(
+                moment,
+                &hooks,
+                &cwd,
+                &environment,
+                input.as_bytes(),
+                &cancel,
+            )
+            .await;
             // What came of each hook that ran, in the order they ran.
             hooks
                 .iter()
@@ -133,7 +146,7 @@ impl omatik_core::adapter::Hooks for Hooks {
 
 #[cfg(test)]
 mod tests {
-    use omatik_core::adapter::{CallRequest, Hooks as CoreHooks, Moment};
+    use omatik_core::adapter::{CallRequest, Cancel, Hooks as CoreHooks, Moment};
     use serde_json::Value;
 
     use crate::Hooks;
@@ -181,7 +194,7 @@ mod tests {
             (Moment::AfterTool, "after"),
             (Moment::RunFinished, "finished"),
         ] {
-            let outcomes = block_on(hooks.run(moment, None));
+            let outcomes = block_on(hooks.run(moment, None, Cancel::new()));
             assert_eq!(
                 outcomes.len(),
                 1,
@@ -211,7 +224,7 @@ mod tests {
         )
         .expect("the hooks parse");
         let hooks = Hooks::new(list, Vec::new(), RUN, dir.path().display().to_string());
-        let outcomes = block_on(hooks.run(Moment::BeforeTool, Some(&a_call())));
+        let outcomes = block_on(hooks.run(Moment::BeforeTool, Some(&a_call()), Cancel::new()));
         assert_eq!(outcomes.len(), 1, "the hooks after the block are not run");
         let first = outcomes.first().expect("the one outcome");
         assert!(first.blocked, "exit 2 is a block");
@@ -234,7 +247,7 @@ mod tests {
         )
         .expect("the hooks parse");
         let hooks = Hooks::new(list, Vec::new(), RUN, dir.path().display().to_string());
-        let outcomes = block_on(hooks.run(Moment::AfterTool, Some(&a_call())));
+        let outcomes = block_on(hooks.run(Moment::AfterTool, Some(&a_call()), Cancel::new()));
         assert_eq!(outcomes.len(), 3, "every hook ran, whatever it said");
         for outcome in &outcomes {
             assert!(!outcome.blocked, "an error is never a block: {outcome:?}");
@@ -259,7 +272,7 @@ mod tests {
         .expect("the hooks parse");
         let hooks = Hooks::new(list, Vec::new(), RUN, dir.path().display().to_string());
 
-        block_on(hooks.run(Moment::RunStarted, None));
+        block_on(hooks.run(Moment::RunStarted, None, Cancel::new()));
         let started: Value = serde_json::from_str(
             &std::fs::read_to_string(dir.file("started.json")).expect("the hook copied its input"),
         )
@@ -275,7 +288,7 @@ mod tests {
             "no tool moment, no tool in what the hook is given: {started}"
         );
 
-        block_on(hooks.run(Moment::BeforeTool, Some(&a_call())));
+        block_on(hooks.run(Moment::BeforeTool, Some(&a_call()), Cancel::new()));
         let before: Value = serde_json::from_str(
             &std::fs::read_to_string(dir.file("before.json")).expect("the hook copied its input"),
         )
@@ -288,6 +301,61 @@ mod tests {
                 .get("arguments")
                 .and_then(|arguments| arguments.get("path")),
             Some(&Value::from("notes.txt"))
+        );
+    }
+
+    /// A set flag ends the hook that is running - an error, never a
+    /// block, and what it started is gone - and no hook after it at
+    /// that moment runs.
+    #[test]
+    fn a_cancel_ends_the_hook_that_runs_and_the_moment() {
+        let dir = TestDir::new();
+        let list = HookList::parse(
+            "[[hooks]]\nevent = \"before_tool\"\ncommand = \"/bin/sleep 3000 & echo $! > asleep.pid; wait\"\n\n\
+             [[hooks]]\nevent = \"before_tool\"\ncommand = \"echo second >> which.txt\"\n",
+        )
+        .expect("the hooks parse");
+        let hooks = Hooks::new(list, Vec::new(), RUN, dir.path().display().to_string());
+        let cancel = Cancel::new();
+        let setter = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            setter.cancel();
+        });
+        let outcomes = block_on(hooks.run(Moment::BeforeTool, Some(&a_call()), cancel));
+        assert_eq!(
+            outcomes.len(),
+            1,
+            "the hook after the cancelled one did not run"
+        );
+        let first = outcomes.first().expect("the one outcome");
+        assert!(
+            !first.blocked,
+            "a hook a cancel ended is an error, never a block: {first:?}"
+        );
+        let error = first
+            .error
+            .as_deref()
+            .expect("a hook a cancel ended is an error");
+        assert!(error.contains("cancel"), "{error}");
+        // What the hook started is gone: the pid the hook wrote comes
+        // off the list of the living within a few seconds.
+        let pid_line = std::fs::read_to_string(dir.file("asleep.pid")).expect("the pid is written");
+        let pid: i32 = pid_line.trim().parse().expect("the sleep's process id");
+        let mut gone = false;
+        for _ in 0..50 {
+            // SAFETY: asking the system whether process `pid` exists;
+            // signal 0 changes nothing.
+            if unsafe { libc::kill(pid, 0) } != 0 {
+                gone = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert!(gone, "the sleep is gone");
+        assert!(
+            !dir.file("which.txt").exists(),
+            "the second hook wrote nothing"
         );
     }
 }
