@@ -872,8 +872,12 @@ mod tests {
             timeout_s: 1,
         };
         let ran = block_on(run_one(&hook, dir.path(), &[], b"{}", &Cancel::new()));
+        // The bound pins the kill itself: with the group killed at the
+        // limit the hook ends just past its one second, and without
+        // the kill the bounded wait for a shell that never ends burns
+        // its two seconds before the bound is passed.
         assert!(
-            started.elapsed() < Duration::from_secs(10),
+            started.elapsed() < Duration::from_secs(3),
             "the hook ended with its limit, not after the sleep: {:?}",
             started.elapsed()
         );
