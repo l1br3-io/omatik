@@ -1027,8 +1027,7 @@ mod tests {
             dropped.is_err(),
             "the wait is dropped while the sleep still runs"
         );
-        let pid_line =
-            std::fs::read_to_string(dir.file("asleep.pid")).expect("the pid is written");
+        let pid_line = std::fs::read_to_string(dir.file("asleep.pid")).expect("the pid is written");
         let pid: i32 = pid_line.trim().parse().expect("the sleep's process id");
         // The guard ends the sleep whenever the test ends, a failing
         // assert included.
