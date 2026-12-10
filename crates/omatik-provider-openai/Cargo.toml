@@ -22,7 +22,12 @@ features = ["rustls", "json"]
 [dependencies.tokio]
 version = "1"
 default-features = false
-features = ["rt", "time"]
+# `macros` is for the `tokio::select!` of the cancel watch: the lib uses
+# it in every build, so the feature belongs here and not only in the
+# dev-dependencies, where the workspace's feature unification hid the
+# lack of it (found when the `cli` lane built this crate as a plain
+# dependency, 2026-12-10).
+features = ["rt", "time", "macros"]
 
 [dev-dependencies]
 # The crate itself, with the `testing` feature on, so the tests of the
