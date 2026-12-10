@@ -10,6 +10,10 @@
 #![warn(missing_docs)]
 
 mod config;
+mod run;
+
+#[cfg(test)]
+mod testdir;
 
 pub mod prelude {
     //! The items a user of `omatik-hooks` almost always names.

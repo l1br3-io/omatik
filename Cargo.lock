@@ -537,7 +537,9 @@ version = "0.1.0"
 dependencies = [
  "omatik-core",
  "serde",
+ "serde_json",
  "thiserror",
+ "tokio",
  "toml",
 ]
 
