@@ -26,7 +26,7 @@ use omatik_tools::Builtin;
 use omatik_tools::prelude::command_environment;
 
 use crate::output::Mode;
-use crate::settings::{FileText, Settings};
+use crate::settings::{FileText, KEY_VARIABLES, Settings};
 
 /// What went wrong while putting an agent together. The messages of the
 /// pieces carry their own words.
@@ -72,12 +72,6 @@ impl Instructions for BaseText {
         Box::pin(std::future::ready(Some(BASE_TEXT.to_owned())))
     }
 }
-
-/// The two variables the key comes from, the ones `settings::resolve`
-/// reads it from. Whichever the order picked, a command is stripped of
-/// both, and each value that is set goes into the mask: two keys are a
-/// common setup, and the one that lost must leak no other way.
-const KEY_VARIABLES: [&str; 2] = ["OMATIK_API_KEY", "OPENAI_API_KEY"];
 
 /// Puts an agent together from the resolved settings, the policy file
 /// the settings read (when there is one), the output mode, and the

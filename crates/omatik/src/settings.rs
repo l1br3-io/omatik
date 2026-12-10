@@ -132,6 +132,12 @@ pub struct Settings {
     pub policy_path: PolicyPath,
 }
 
+/// The two variables the key comes from, in the order of the settings:
+/// `resolve` reads the key from them, and `assemble` strips both from a
+/// command's environment and masks each value that is set, whichever
+/// the order picked. One fact, one place.
+pub(crate) const KEY_VARIABLES: [&str; 2] = ["OMATIK_API_KEY", "OPENAI_API_KEY"];
+
 /// The default base url, when nothing is set anywhere: a local Ollama.
 const DEFAULT_BASE_URL: &str = "http://localhost:11434/v1";
 
@@ -171,10 +177,11 @@ pub fn resolve(
     ])
     .unwrap_or(DEFAULT_BASE_URL)
     .to_owned();
-    let (api_key, api_key_variable) = match env_value("OMATIK_API_KEY") {
-        Some(value) => (Some(value), Some("OMATIK_API_KEY")),
-        None => match env_value("OPENAI_API_KEY") {
-            Some(value) => (Some(value), Some("OPENAI_API_KEY")),
+    let [first_key, second_key] = KEY_VARIABLES;
+    let (api_key, api_key_variable) = match env_value(first_key) {
+        Some(value) => (Some(value), Some(first_key)),
+        None => match env_value(second_key) {
+            Some(value) => (Some(value), Some(second_key)),
             None => (None, None),
         },
     };
