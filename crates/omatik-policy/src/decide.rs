@@ -10,7 +10,7 @@
 #![warn(clippy::indexing_slicing, clippy::arithmetic_side_effects)]
 
 use crate::file::{Decision as Word, Policy, Rule as PolicyRule, rule_number};
-use crate::pattern::matches;
+use crate::pattern::{Kind, matches};
 use crate::simple::is_simple;
 use omatik_core::adapter::{BoxFut, CallRequest, Decision};
 use omatik_core::event::{AllowedBy, Rule};
@@ -77,7 +77,7 @@ fn command_argument_matches(pattern: &str, request: &CallRequest) -> bool {
     if !is_simple(command) {
         return false;
     }
-    matches(pattern, command.trim())
+    matches(pattern, command.trim(), Kind::Command)
 }
 
 /// Whether the rule's `path` pattern names the call's path: the path is
@@ -91,7 +91,7 @@ fn path_argument_matches(pattern: &str, working_directory: &str, request: &CallR
     else {
         return false;
     };
-    matches(pattern, &resolve_path(path, working_directory))
+    matches(pattern, &resolve_path(path, working_directory), Kind::Path)
 }
 
 /// The call's path, joined onto the working directory, with `.` and
@@ -353,6 +353,24 @@ mod tests {
                 rule: Rule::Default
             }
         );
+    }
+
+    #[test]
+    fn a_star_in_a_command_pattern_crosses_a_slash() {
+        // A command text is not a list of folders: a deny written
+        // `rm *` stops `rm /x` and `rm -rf /` too.
+        let policy =
+            Policy::parse("[[rules]]\ntool = \"shell\"\ncommand = \"rm *\"\ndecision = \"deny\"")
+                .expect("a good file");
+        for command in ["rm /x", "rm -rf /"] {
+            assert_eq!(
+                policy.decide(&call("shell", &[("command", command)]), false),
+                Decision::Deny {
+                    reason: String::from("denied by rule 1")
+                },
+                "`{command}` is denied by the rule"
+            );
+        }
     }
 
     #[test]
