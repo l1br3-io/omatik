@@ -12,7 +12,8 @@ use std::time::SystemTime;
 use omatik_core::adapter::{Cancel, Clock};
 use omatik_core::conversation::{Message, Part};
 use omatik_core::event::{
-    Event, Kind, MessageCompleted, Prompt, Role as PromptRole, RunStatus, ToolCall, ToolResult,
+    Event, Kind, MessageCompleted, Prompt, Role as PromptRole, RunStatus, ToolCall, ToolDenied,
+    ToolResult,
 };
 use omatik_core::run::{RunId, RunInput, RunOutput};
 use omatik_store::{SessionStore, StoreError};
@@ -164,11 +165,19 @@ fn resume_from(store: &SessionStore, id: &str) -> Result<(RunId, Vec<Message>), 
 
 /// The conversation a stored run ended with, read back from its
 /// events: the user's prompt, then each turn's assistant text and tool
-/// calls, and what came of the calls. The system text is not part of a
-/// stored conversation; the events' text is as it was stored, masked.
+/// calls, and what came of the calls. A denial carries the reason the
+/// model was given in the run, as the call's result; a call that
+/// neither ran to a result nor was denied carries a result that says
+/// the run ended, so the history never holds a call without its
+/// answer. The system text is not part of a stored conversation; the
+/// events' text is as it was stored, masked.
 fn conversation_of(events: &[Event]) -> Vec<Message> {
     let mut conversation = Vec::new();
     let mut assistant_parts: Vec<Part> = Vec::new();
+    // The calls, in the order they were asked for, and the ones that
+    // already carry an answer in the conversation.
+    let mut calls: Vec<String> = Vec::new();
+    let mut answered: std::collections::HashSet<String> = std::collections::HashSet::new();
     let assistant_is_whole = |conversation: &mut Vec<Message>, parts: &mut Vec<Part>| {
         if !parts.is_empty() {
             conversation.push(Message {
@@ -198,6 +207,7 @@ fn conversation_of(events: &[Event]) -> Vec<Message> {
                 tool,
                 arguments,
             }) => {
+                calls.push(call.clone());
                 assistant_parts.push(Part::ToolCall {
                     call: call.clone(),
                     tool: tool.clone(),
@@ -213,12 +223,28 @@ fn conversation_of(events: &[Event]) -> Vec<Message> {
                 // The turn's assistant message is whole before its
                 // results arrive.
                 assistant_is_whole(&mut conversation, &mut assistant_parts);
+                answered.insert(call.clone());
                 conversation.push(Message {
                     role: omatik_core::conversation::Role::Tool,
                     parts: vec![Part::ToolResult {
                         call: call.clone(),
                         output: output.clone(),
                         error: error.clone(),
+                    }],
+                });
+            }
+            Kind::ToolDenied(ToolDenied { call, reason, .. }) => {
+                // A denied call has no `tool.result`: the run gave the
+                // model the reason as the call's result, so the
+                // conversation read back carries it the same way.
+                assistant_is_whole(&mut conversation, &mut assistant_parts);
+                answered.insert(call.clone());
+                conversation.push(Message {
+                    role: omatik_core::conversation::Role::Tool,
+                    parts: vec![Part::ToolResult {
+                        call: call.clone(),
+                        output: reason.clone(),
+                        error: None,
                     }],
                 });
             }
@@ -230,6 +256,26 @@ fn conversation_of(events: &[Event]) -> Vec<Message> {
         }
     }
     assistant_is_whole(&mut conversation, &mut assistant_parts);
+    for call in &calls {
+        if answered.contains(call) {
+            continue;
+        }
+        answered.insert(call.clone());
+        // A call the run stopped or failed on has no result in the
+        // events, and a real endpoint can refuse a history that holds
+        // a call without its answer. The call may have run in part, so
+        // the message tells the model to look before it tries again.
+        conversation.push(Message {
+            role: omatik_core::conversation::Role::Tool,
+            parts: vec![Part::ToolResult {
+                call: call.clone(),
+                output: "the run ended before this call had a result: it may have run in part, \
+                     so look at what it did before you try it again"
+                    .to_owned(),
+                error: None,
+            }],
+        });
+    }
     conversation
 }
 
@@ -330,9 +376,13 @@ impl Clock for WallClock {
 
 #[cfg(test)]
 mod tests {
-    use super::{RunOutput, WallClock, exit_code};
+    use super::{RunOutput, WallClock, conversation_of, exit_code};
     use omatik_core::adapter::Clock as _;
-    use omatik_core::event::RunStatus;
+    use omatik_core::conversation::{Message, Part, Role};
+    use omatik_core::event::{
+        DeniedBy, Event, Kind, MessageCompleted, Prompt, Role as PromptRole, RunStatus, ToolCall,
+        ToolDenied, ToolResult,
+    };
     use omatik_core::run::Totals;
 
     /// A run output with a status and nothing denied.
@@ -365,5 +415,166 @@ mod tests {
     #[test]
     fn the_wall_clock_reads_milliseconds_since_the_epoch() {
         assert!(WallClock.now_ms() > 1_000_000_000_000);
+    }
+
+    /// One event of a stored run, at a fixed moment.
+    fn an_event(seq: u64, kind: Kind) -> Event {
+        Event::new(
+            "3f9c1b7d2e5a4c6f8a0b1c2d3e4f5a6b",
+            seq,
+            1_765_300_000_000,
+            kind,
+        )
+    }
+
+    /// The opening of a stored run: the user's prompt, the model's
+    /// completed text, and the call it asked for.
+    fn a_prompt_a_text_and_a_call() -> Vec<Event> {
+        vec![
+            an_event(
+                1,
+                Kind::Prompt(Prompt {
+                    role: PromptRole::User,
+                    text: "Clean the build.".to_owned(),
+                }),
+            ),
+            an_event(
+                2,
+                Kind::MessageCompleted(MessageCompleted {
+                    text: "I will remove it.".to_owned(),
+                }),
+            ),
+            an_event(
+                3,
+                Kind::ToolCall(ToolCall {
+                    call: "call_1".to_owned(),
+                    tool: "shell".to_owned(),
+                    arguments: [("command".to_owned(), serde_json::json!("rm -rf build"))]
+                        .into_iter()
+                        .collect(),
+                }),
+            ),
+        ]
+    }
+
+    /// A denied call reads back with the reason the model was given in
+    /// the run: the assistant's call, then a tool message whose output
+    /// is the reason, with no error.
+    #[test]
+    fn a_denied_call_reads_back_with_its_reason() {
+        let mut events = a_prompt_a_text_and_a_call();
+        events.push(an_event(
+            4,
+            Kind::ToolDenied(ToolDenied {
+                call: "call_1".to_owned(),
+                tool: "shell".to_owned(),
+                by: DeniedBy::Ask,
+                reason: "nobody is there to answer".to_owned(),
+            }),
+        ));
+        let conversation = conversation_of(&events);
+
+        assert_eq!(
+            conversation,
+            vec![
+                Message {
+                    role: Role::User,
+                    parts: vec![Part::Text {
+                        text: "Clean the build.".to_owned(),
+                    }],
+                },
+                Message {
+                    role: Role::Assistant,
+                    parts: vec![
+                        Part::Text {
+                            text: "I will remove it.".to_owned(),
+                        },
+                        Part::ToolCall {
+                            call: "call_1".to_owned(),
+                            tool: "shell".to_owned(),
+                            arguments: [("command".to_owned(), serde_json::json!("rm -rf build"))]
+                                .into_iter()
+                                .collect(),
+                        },
+                    ],
+                },
+                Message {
+                    role: Role::Tool,
+                    parts: vec![Part::ToolResult {
+                        call: "call_1".to_owned(),
+                        output: "nobody is there to answer".to_owned(),
+                        error: None,
+                    }],
+                },
+            ],
+            "the denial is the result the model was given"
+        );
+    }
+
+    /// A call whose run ended before anything came of it reads back
+    /// with a tool message that says the run ended and the call may
+    /// have run in part, so the model looks before it tries the call
+    /// again. No error is named.
+    #[test]
+    fn a_call_with_nothing_after_it_reads_back_with_the_run_ended_result() {
+        let events = a_prompt_a_text_and_a_call();
+        let conversation = conversation_of(&events);
+
+        let last = conversation.last().expect("the call's message");
+        let Message { role, parts } = last;
+        assert_eq!(*role, Role::Tool);
+        match parts.first() {
+            Some(Part::ToolResult {
+                call,
+                output,
+                error,
+            }) => {
+                assert_eq!(call, "call_1");
+                assert_eq!(error, &None, "no error is named");
+                assert!(
+                    output.contains("ended") && output.contains("may have run in part"),
+                    "says the run ended and the call may have run: {output:?}"
+                );
+                assert!(
+                    output.contains("look"),
+                    "tells the model to look first: {output:?}"
+                );
+            }
+            other => panic!("the call's message is {other:?}"),
+        }
+    }
+
+    /// A call that has its result reads back as it always did: nothing
+    /// is added for it.
+    #[test]
+    fn a_call_with_its_result_reads_back_as_it_always_did() {
+        let mut events = a_prompt_a_text_and_a_call();
+        events.push(an_event(
+            4,
+            Kind::ToolResult(ToolResult {
+                call: "call_1".to_owned(),
+                tool: "shell".to_owned(),
+                output: "removed".to_owned(),
+                error: None,
+                duration_ms: 12,
+                truncated: false,
+                allowed_by: omatik_core::event::AllowedBy::Rule,
+            }),
+        ));
+        let conversation = conversation_of(&events);
+
+        assert_eq!(conversation.len(), 3, "no message is added for the call");
+        let last = conversation.last().expect("the result's message");
+        let Message { role, parts } = last;
+        assert_eq!(*role, Role::Tool);
+        assert_eq!(
+            parts.first(),
+            Some(&Part::ToolResult {
+                call: "call_1".to_owned(),
+                output: "removed".to_owned(),
+                error: None,
+            }),
+            "the result as it was"
+        );
     }
 }

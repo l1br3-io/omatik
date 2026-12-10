@@ -526,6 +526,55 @@ fn a_max_turns_of_one_with_a_calling_model_exits_four() {
     assert_eq!(the_last_status(&stdout), "limit");
 }
 
+/// A resumed run sends the model a result for a call the older run had
+/// denied: the second request holds a `tool` message for the call, so
+/// the history never carries a call without its answer.
+#[test]
+fn a_resumed_run_sends_a_result_for_a_call_the_older_run_had_denied() {
+    let world = sandbox();
+    let server = start_server();
+    server.script(tool_call_stream(
+        "call_1",
+        "shell",
+        r#"{"command":"rm -rf build"}"#,
+    ));
+    // The first run takes two turns: the call, then its answer after
+    // the denial. The second run's request is the third.
+    server.script(text_stream("The call was denied, so I stopped."));
+    server.script(text_stream("Continuing."));
+    let args = json_run(&server, "Clean the build.");
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let first = run_binary(&refs, &[], &world.work, &world.home, b"");
+    assert_eq!(first.code, 3, "the call was denied");
+    let run_id = run_id_of(&String::from_utf8(first.stdout).expect("the events are text"));
+
+    let args = json_run(&server, "What next?");
+    let mut argv: Vec<&str> = Vec::new();
+    for argument in &args {
+        argv.push(argument);
+        if *argument == "json" {
+            argv.push("--resume");
+            argv.push(&run_id);
+        }
+    }
+    let second = run_binary(&argv, &[], &world.work, &world.home, b"");
+    assert_eq!(
+        second.code, 0,
+        "the second run completed: {:?}",
+        second.stderr
+    );
+
+    // The second run's request, as the fake server recorded it, holds a
+    // tool message for the call the older run denied.
+    let requests = server.requests();
+    assert_eq!(requests.len(), 3, "two turns, then the resumed run");
+    let asked = String::from_utf8(requests[2].body.clone()).expect("the body is text");
+    assert!(
+        asked.contains("\"role\":\"tool\"") && asked.contains("\"tool_call_id\":\"call_1\""),
+        "the resumed run's request holds a tool message for the denied call: {asked}"
+    );
+}
+
 /// Case 9, resume: a second run with `--resume <run id>` starts from
 /// the first run's conversation, its first event names the old run in
 /// `resumed`, and what the model is asked carries the older
