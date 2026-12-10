@@ -96,13 +96,21 @@ impl Sandbox {
     }
 }
 
-/// Makes a fresh working directory and a fresh home directory.
+/// Makes a fresh working directory and a fresh home directory. The
+/// working directory carries a `.git` file: the run is a repository
+/// root of its own, whatever lies above it, so the instructions piece
+/// reads nothing from outside the test's world (the instructions
+/// chunk, in-5).
 pub fn sandbox() -> Sandbox {
     let dir = TestDir::new();
     let mut work = dir.path().join("work");
     let home = dir.path().join("home");
     std::fs::create_dir_all(&work).expect("the work directory is made");
     std::fs::create_dir_all(&home).expect("the home directory is made");
+    // The kind of `.git` entry a worktree keeps; the walk only asks
+    // whether the entry is there.
+    std::fs::write(work.join(".git"), "gitdir: elsewhere\n")
+        .expect("the .git file is written");
     // The kernel spells the work directory with its links resolved, and
     // that is the spelling the binary answers with in its events: the
     // tests get the canonical form, so a target directory reached
