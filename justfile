@@ -5,8 +5,9 @@ set quiet
 default:
     @just --list
 
-# Run every script under scripts/ that has a --selftest mode. Silent when
-# all pass; a failing script's output is printed with the failure.
+# Run every script under scripts/ that has a --selftest mode, as the
+# first step of `just check`. Silent when all pass; a failing script's
+# output is printed with the failure.
 selftest:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -47,7 +48,7 @@ clippy:
 test path='':
     @scripts/test.sh "{{path}}"
 
-# Every local link in README.md and docs/*.md resolves?
+# Every local link in README.md and every page under docs/ resolves?
 docs-check:
     @scripts/check_docs_links.sh
 
@@ -56,8 +57,9 @@ docs-check:
 binary-size shape='default':
     @scripts/check_binary_size.sh {{shape}}
 
-# The full gate: fmt-check, clippy, test, size-check, docs-check, in
-# that order, stopping at the first that fails. Silent when all pass.
+# The full gate: the scripts' self-tests, then fmt-check, clippy, test,
+# size-check, docs-check, in that order, stopping at the first that
+# fails. Silent when all pass.
 check:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -69,6 +71,7 @@ check:
             exit "$st"
         fi
     }
+    quietly just selftest
     quietly just fmt-check
     quietly just clippy
     quietly just test

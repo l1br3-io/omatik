@@ -127,12 +127,14 @@ impl SessionStore {
     /// None when the file holds no complete line: a zero-byte file, or
     /// one whose only bytes are a half line, is not a run — a reader
     /// drops an incomplete last line and says nothing, and an empty file
-    /// reads as no events, so the listing skips it.
+    /// reads as no events, so the listing skips it. A last complete line
+    /// that is not UTF-8 is not an error here: no final event is known
+    /// for the run, and it is listed as incomplete.
     ///
     /// # Errors
     /// When the file cannot be read, its first complete line is not UTF-8
-    /// or is not a `run.started`, its last complete line is not UTF-8, or
-    /// a complete line of it is longer than the cap a reader takes.
+    /// or is not a `run.started`, or a complete line of it is longer than
+    /// the cap a reader takes.
     fn summary_of(&self, run: &str) -> Result<Option<RunSummary>, StoreError> {
         let path = session_path(&self.root, run)?;
         let mut file = File::open(&path).map_err(|source| StoreError::Io {
@@ -160,14 +162,20 @@ impl SessionStore {
                 reason: "the first line is not a run.started".to_owned(),
             });
         };
-        let status = match Event::read(&last) {
-            Ok(event) => match event.kind() {
-                Kind::RunCompleted(completed) => SummaryStatus::Ended(completed.status),
-                _ => SummaryStatus::Incomplete,
+        let status = match last {
+            LastLine::Text(line) => match Event::read(&line) {
+                Ok(event) => match event.kind() {
+                    Kind::RunCompleted(completed) => SummaryStatus::Ended(completed.status),
+                    _ => SummaryStatus::Incomplete,
+                },
+                // The last complete line cannot be read as an event: no
+                // final event is known for the run.
+                Err(_) => SummaryStatus::Incomplete,
             },
-            // The last complete line cannot be read: no final event is
-            // known for the run.
-            Err(_) => SummaryStatus::Incomplete,
+            // The last complete line is not UTF-8: no final event is
+            // known for the run either, and one damaged file does not
+            // hide the others from the listing.
+            LastLine::NotUtf8 => SummaryStatus::Incomplete,
         };
         Ok(Some(RunSummary {
             id: run.to_owned(),
@@ -177,6 +185,15 @@ impl SessionStore {
             status,
         }))
     }
+}
+
+/// The file's last complete line, as a listing sees it: the text it
+/// holds, or the news that its bytes are not UTF-8. A run whose last
+/// line is not UTF-8 is listed as incomplete, not hidden; the other
+/// troubles of a last line stay errors.
+enum LastLine {
+    Text(String),
+    NotUtf8,
 }
 
 /// The file's first complete line. None when the file holds no complete
@@ -353,14 +370,15 @@ impl<'reader, R: Read> LineReader<'reader, R> {
 /// the last newline are half a line and are dropped. None when the file
 /// holds no complete line. Reading goes backwards from the end a window
 /// at a time, so a long run's body is never read; a last complete line
-/// longer than [`LINE_CAP`] is refused, and a last complete line that
-/// is not UTF-8 is refused too. Counting the refused line's number runs
-/// a full pass over the file, for either error.
+/// longer than [`LINE_CAP`] is refused, and one that is not UTF-8 comes
+/// back as [`LastLine::NotUtf8`], so a listing can show the run instead
+/// of failing. Counting the too-long line's number runs a full pass
+/// over the file.
 fn last_complete_line(
     file: &mut File,
     path: &Path,
     run: &str,
-) -> Result<Option<String>, StoreError> {
+) -> Result<Option<LastLine>, StoreError> {
     let len = usize::try_from(
         file.metadata()
             .map_err(|source| StoreError::Io {
@@ -453,17 +471,12 @@ fn last_complete_line(
             source,
         })?;
     let line = match String::from_utf8(bytes) {
-        Ok(line) => line,
+        Ok(line) => LastLine::Text(line),
         Err(_) => {
-            // The last complete line cannot be read as text: count its
-            // number with a full pass, only for this error. The count's
-            // own failure is an error, not a line 0.
-            let number = count_lines(file, path)?;
-            return Err(StoreError::BadLine {
-                run: run.to_owned(),
-                line: number,
-                reason: "the line is not UTF-8".to_owned(),
-            });
+            // The last complete line is not UTF-8: the listing shows
+            // the run instead of failing, so this is not an error and
+            // carries no line number.
+            LastLine::NotUtf8
         }
     };
     Ok(Some(line))
@@ -471,8 +484,9 @@ fn last_complete_line(
 
 /// The file's complete lines, counted: one per newline, in pieces of
 /// [`PIECE`] that hold nothing of any line. The bytes after the final
-/// newline are half a line and are not counted.
-fn count_lines(file: &mut File, path: &Path) -> Result<u64, StoreError> {
+/// newline are half a line and are not counted. The writer counts with
+/// it too, to name a half line it refuses an append behind.
+pub(crate) fn count_lines(file: &mut File, path: &Path) -> Result<u64, StoreError> {
     file.seek(SeekFrom::Start(0))
         .map_err(|source| StoreError::Io {
             path: path.to_owned(),
@@ -977,10 +991,60 @@ mod tests {
     }
 
     #[test]
-    fn a_last_complete_line_that_is_not_utf8_makes_the_listing_fail_naming_its_line() {
+    fn a_last_complete_line_that_is_not_utf8_lists_the_run_as_incomplete() {
         let dir = TestDir::new();
         let store = SessionStore::open(dir.path()).unwrap();
-        let run = "1".repeat(32);
+        let run_whole = "1".repeat(32);
+        let run_damaged = "2".repeat(32);
+        store
+            .append(&started(&run_whole, 100, "/home/me/app"))
+            .unwrap();
+        store.append(&completed(&run_whole, 2, 110)).unwrap();
+        store
+            .append(&started(&run_damaged, 200, "/home/me/app"))
+            .unwrap();
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(session_file(&dir, &run_damaged))
+            .unwrap();
+        // The damaged run's last complete line is not UTF-8.
+        file.write_all(&[0xff, 0xfe]).unwrap();
+        file.write_all(b"\n").unwrap();
+        // One damaged file does not hide the other runs: both are
+        // listed, the damaged one as incomplete.
+        let runs = store.list().unwrap();
+        assert_eq!(runs.len(), 2);
+        let whole = runs.iter().find(|run| run.id == run_whole).unwrap();
+        assert_eq!(
+            whole.status,
+            crate::read::SummaryStatus::Ended(RunStatus::Completed)
+        );
+        let damaged = runs.iter().find(|run| run.id == run_damaged).unwrap();
+        assert_eq!(damaged.status, crate::read::SummaryStatus::Incomplete);
+        // `latest` is built on `list`: the damaged run started last, so
+        // it is named as the latest, and reading it fails with its line.
+        let latest = store.latest("/home/me/app").unwrap().unwrap();
+        assert_eq!(latest.id, run_damaged);
+        let error = store.read(&run_damaged).unwrap_err();
+        assert!(
+            matches!(error, StoreError::BadLine { line: 2, .. }),
+            "the read gave {error}"
+        );
+        assert!(
+            error.to_string().contains("not UTF-8"),
+            "the read gave {error}"
+        );
+    }
+
+    /// Reading a run whose last complete line is not UTF-8 fails and
+    /// names the line. The listing's kindness with a last line does not
+    /// touch the read.
+    #[test]
+    fn reading_a_run_whose_last_complete_line_is_not_utf8_names_the_line() {
+        let dir = TestDir::new();
+        let store = SessionStore::open(dir.path()).unwrap();
+        let run = "4".repeat(32);
         let mut file = fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -994,14 +1058,16 @@ mod tests {
         )
         .unwrap();
         file.write_all(b"\n").unwrap();
-        // The last complete line is not UTF-8. Pinned: today this fails
-        // the whole listing; whether it should is the owner's decision.
         file.write_all(&[0xff, 0xfe]).unwrap();
         file.write_all(b"\n").unwrap();
-        let error = store.list().unwrap_err();
+        let error = store.read(&run).unwrap_err();
         assert!(
             matches!(error, StoreError::BadLine { line: 2, .. }),
-            "the listing gave {error}"
+            "the read gave {error}"
+        );
+        assert!(
+            error.to_string().contains("not UTF-8"),
+            "the read gave {error}"
         );
     }
 

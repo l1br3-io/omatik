@@ -1,9 +1,15 @@
 //! The pattern matcher: `*`, `**` and `?` against the whole text.
 //!
-//! A pattern is matched against the whole text, and it is
-//! case-sensitive. `*` is any characters except `/`. `**` is any
-//! characters, `/` included. `?` is one character. Anything else is
-//! itself, and `[` has no special meaning.
+//! A pattern is matched against the whole text. Which kind of pattern
+//! it is decides what a single `*` means: in a `command` pattern `*` is
+//! any character, `/` included, because a command text is not a list of
+//! folders; in a `path` pattern it is any characters except `/`. `**` is
+//! any characters, `/` included, in both. `?` is one character. Anything
+//! else is itself, and `[` has no special meaning.
+//!
+//! A `path` pattern also ignores letter case: the file system on macOS
+//! does not tell case apart, so `.SSH/id_rsa` is the file `.ssh/**`
+//! names. A `command` pattern is matched as written.
 //!
 //! The match walks the pattern one token at a time and keeps the
 //! prefix lengths of the text the pattern read so far matches. There
@@ -13,11 +19,36 @@
 //! the synchronous `decide`, where nothing can cancel it.
 #![warn(clippy::indexing_slicing, clippy::arithmetic_side_effects)]
 
+/// Which kind of pattern is matched. It decides what a single `*`
+/// means.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// A pattern on a call's `command`. A command text is not a list of
+    /// folders, so a `*` matches any character, `/` included.
+    Command,
+    /// A pattern on a call's `path`. A path is a list of folders, so a
+    /// `*` matches any characters except `/`.
+    Path,
+}
+
 /// Whether the whole `text` matches the whole `pattern`.
-pub fn matches(pattern: &str, text: &str) -> bool {
-    let pattern: Vec<char> = pattern.chars().collect();
-    let text: Vec<char> = text.chars().collect();
-    matches_from(&pattern, &text)
+pub fn matches(pattern: &str, text: &str, kind: Kind) -> bool {
+    match kind {
+        // A `path` pattern ignores case: on macOS the file system does
+        // not tell case apart, so a rule that denies `.ssh/**` would
+        // otherwise miss `.SSH/id_rsa`, which is the same file.
+        Kind::Path => matches_from(
+            &pattern.to_lowercase().chars().collect::<Vec<_>>(),
+            &text.to_lowercase().chars().collect::<Vec<_>>(),
+            kind,
+        ),
+        // A `command` pattern is matched as written.
+        Kind::Command => matches_from(
+            &pattern.chars().collect::<Vec<_>>(),
+            &text.chars().collect::<Vec<_>>(),
+            kind,
+        ),
+    }
 }
 
 /// Whether the whole `text` matches the whole `pattern`, one token at
@@ -25,13 +56,14 @@ pub fn matches(pattern: &str, text: &str) -> bool {
 ///
 /// `matched` holds, in order, every prefix length of the text the
 /// pattern read so far matches. A literal or `?` moves each one a step
-/// on; a `*` widens it up to the next `/`; a `**` widens it to the end
+/// on; a `*` widens it up to the next `/` in a `path` pattern and to
+/// the end of the text in a `command` one; a `**` widens it to the end
 /// of the text. Every token costs at most one pass over those lengths,
 /// so the whole match is bounded by the product of the two lengths,
 /// and the call stack never grows with either.
-fn matches_from(pattern: &[char], text: &[char]) -> bool {
+fn matches_from(pattern: &[char], text: &[char], kind: Kind) -> bool {
     let length = text.len();
-    let limit = limit_before_slash(text);
+    let limit = limit_before_slash(text, kind);
     let mut matched: Vec<usize> = vec![0];
     let mut chars = pattern.iter().copied().peekable();
     while let Some(c) = chars.next() {
@@ -92,8 +124,12 @@ fn star_reach(matched: &[usize], limit: &[usize]) -> Vec<usize> {
 
 /// For every prefix length, the largest length whose stretch from it
 /// holds no `/`: the first `/` at or after the position, or the end of
-/// the text.
-fn limit_before_slash(text: &[char]) -> Vec<usize> {
+/// the text. In a `command` text a `/` is an ordinary character, so
+/// every stretch there is bounded by the end itself.
+fn limit_before_slash(text: &[char], kind: Kind) -> Vec<usize> {
+    if kind == Kind::Command {
+        return vec![text.len(); text.len().saturating_add(1)];
+    }
     let length = text.len();
     let mut limit: Vec<usize> = Vec::with_capacity(length.saturating_add(1));
     limit.push(length);
@@ -110,49 +146,55 @@ fn limit_before_slash(text: &[char]) -> Vec<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::matches;
+    use super::{Kind, matches};
 
     #[test]
     fn the_examples_of_the_spec_and_one_row_per_rule() {
-        let cases: &[(&str, &str, bool)] = &[
+        let cases: &[(&str, &str, Kind, bool)] = &[
             // The three examples of the spec.
-            ("src/**", "src/a/b.rs", true),
-            ("src/*", "src/a.rs", true),
-            ("src/*", "src/a/b.rs", false),
-            ("cargo test*", "cargo test --lib", true),
-            // `*`: any characters, but never a `/`.
-            ("*", "read_file", true),
-            ("*", "a/b", false),
-            ("*.rs", "main.rs", true),
-            ("*.rs", "src/main.rs", false),
+            ("src/**", "src/a/b.rs", Kind::Path, true),
+            ("src/*", "src/a.rs", Kind::Path, true),
+            ("src/*", "src/a/b.rs", Kind::Path, false),
+            ("cargo test*", "cargo test --lib", Kind::Command, true),
+            // `*` in a path pattern: any characters, but never a `/`.
+            ("*", "read_file", Kind::Path, true),
+            ("*", "a/b", Kind::Path, false),
+            ("*.rs", "main.rs", Kind::Path, true),
+            ("*.rs", "src/main.rs", Kind::Path, false),
             // A `*` eats up to the next `/`, the character before it
             // included: three segments need three pieces, two do not.
-            ("*/*/*.rs", "a/b/c.rs", true),
-            ("*/*/*.rs", "a/b.rs", false),
+            ("*/*/*.rs", "a/b/c.rs", Kind::Path, true),
+            ("*/*/*.rs", "a/b.rs", Kind::Path, false),
+            ("a/*", "a/x/y", Kind::Path, false),
+            // `*` in a command pattern: any character, `/` included.
+            // A command text is not a list of folders, so a deny
+            // written `rm *` stops `rm /x` and `rm -rf /` too.
+            ("rm *", "rm /x", Kind::Command, true),
+            ("rm *", "rm -rf /", Kind::Command, true),
             // `**`: any characters, `/` included; none is also a match.
-            ("**", "a/b/c", true),
-            ("**", "", true),
-            ("src/**", "src/x", true),
+            ("**", "a/b/c", Kind::Path, true),
+            ("**", "", Kind::Path, true),
+            ("src/**", "src/x", Kind::Path, true),
             // A `**` widens from every length matched so far, not only
             // from the longest one: a rule shaped like the page's
             // `**/src/**` names a path several folders deep.
-            ("*aa**a", "aaa", true),
-            ("**/x", "q/x", true),
-            ("**/src/**", "/work/proj/src/a/b.rs", true),
+            ("*aa**a", "aaa", Kind::Path, true),
+            ("**/x", "q/x", Kind::Path, true),
+            ("**/src/**", "/work/proj/src/a/b.rs", Kind::Path, true),
             // `?`: one character, whatever it is.
-            ("read_f?le", "read_file", true),
-            ("read_f?le", "read_ffile", false),
-            ("read_f?le", "read_fle", false),
-            ("read_f?le", "read_f/le", true),
+            ("read_f?le", "read_file", Kind::Path, true),
+            ("read_f?le", "read_ffile", Kind::Path, false),
+            ("read_f?le", "read_fle", Kind::Path, false),
+            ("read_f?le", "read_f/le", Kind::Path, true),
             // Anything else is itself; `[` has no special meaning.
-            ("[abc]", "[abc]", true),
-            ("[abc]", "a", false),
-            ("a.b", "a.b", true),
-            ("a.b", "axb", false),
+            ("[abc]", "[abc]", Kind::Path, true),
+            ("[abc]", "a", Kind::Path, false),
+            ("a.b", "a.b", Kind::Path, true),
+            ("a.b", "axb", Kind::Path, false),
         ];
-        for &(pattern, text, want) in cases {
+        for &(pattern, text, kind, want) in cases {
             assert_eq!(
-                matches(pattern, text),
+                matches(pattern, text, kind),
                 want,
                 "pattern `{pattern}` against `{text}`"
             );
@@ -161,15 +203,15 @@ mod tests {
 
     #[test]
     fn the_empty_side_of_a_match() {
-        let cases: &[(&str, &str, bool)] = &[
-            ("", "", true),
-            ("", "x", false),
-            ("*", "", true),
-            ("?", "", false),
+        let cases: &[(&str, &str, Kind, bool)] = &[
+            ("", "", Kind::Path, true),
+            ("", "x", Kind::Path, false),
+            ("*", "", Kind::Path, true),
+            ("?", "", Kind::Path, false),
         ];
-        for &(pattern, text, want) in cases {
+        for &(pattern, text, kind, want) in cases {
             assert_eq!(
-                matches(pattern, text),
+                matches(pattern, text, kind),
                 want,
                 "pattern `{pattern}` against `{text}`"
             );
@@ -179,30 +221,34 @@ mod tests {
     #[test]
     fn a_pattern_must_match_the_whole_text() {
         // Not the tail of the text.
-        assert!(!matches("test", "cargo test"));
+        assert!(!matches("test", "cargo test", Kind::Command));
         // Not the head of the text either.
-        assert!(!matches("cargo test", "cargo test --lib"));
+        assert!(!matches("cargo test", "cargo test --lib", Kind::Command));
     }
 
     #[test]
-    fn the_match_is_case_sensitive() {
-        assert!(!matches("Cargo", "cargo"));
-        assert!(!matches("CARGO TEST*", "cargo test --lib"));
+    fn a_path_pattern_ignores_case_and_a_command_pattern_does_not() {
+        // On macOS the file system does not tell case apart: `SRC/a.rs`
+        // is the file `src/**` names.
+        assert!(matches("src/**", "SRC/a.rs", Kind::Path));
+        // A command pattern is matched as written.
+        assert!(!matches("cargo test*", "cargo TEST --lib", Kind::Command));
+        assert!(!matches("Cargo", "cargo", Kind::Command));
     }
 
     #[test]
     fn a_literal_bracket_matches_a_bracket_and_nothing_else() {
-        assert!(matches("[", "["));
-        assert!(matches("a[b", "a[b"));
-        assert!(!matches("[", "b"));
-        assert!(!matches("[", "]"));
+        assert!(matches("[", "[", Kind::Path));
+        assert!(matches("a[b", "a[b", Kind::Path));
+        assert!(!matches("[", "b", Kind::Path));
+        assert!(!matches("[", "]", Kind::Path));
     }
 
     #[test]
     fn one_character_means_one_character_not_one_byte() {
-        assert!(matches("?", "é"));
-        assert!(matches("é?", "éé"));
-        assert!(!matches("é?", "éeé"));
+        assert!(matches("?", "é", Kind::Path));
+        assert!(matches("é?", "éé", Kind::Path));
+        assert!(!matches("é?", "éeé", Kind::Path));
     }
 
     #[test]
@@ -212,10 +258,10 @@ mod tests {
         // answer must come at once, because the match runs inside the
         // synchronous `decide`, where nothing can cancel it.
         let text: String = "a".repeat(2_000) + "b";
-        assert!(!matches("*a*a*a", &text));
+        assert!(!matches("*a*a*a", &text, Kind::Path));
         // The same length, ending in the letter the pattern asks for.
         let text: String = "a".repeat(2_001);
-        assert!(matches("*a*a*a", &text));
+        assert!(matches("*a*a*a", &text, Kind::Path));
     }
 
     #[test]
@@ -228,7 +274,7 @@ mod tests {
         // must come at once, because the match runs inside the
         // synchronous `decide`, where nothing can cancel it.
         let text = format!("{}b", "a".repeat(39));
-        assert!(!matches("*a*a*a*a*a*a*a*a*a", &text));
+        assert!(!matches("*a*a*a*a*a*a*a*a*a", &text, Kind::Path));
     }
 
     #[test]
@@ -237,8 +283,8 @@ mod tests {
         // the old matcher these two lines took minutes, and the text
         // comes from the model.
         let pattern: String = "a".repeat(100_000);
-        assert!(matches(&pattern, &"a".repeat(100_000)));
-        assert!(!matches(&pattern, &("a".repeat(99_999) + "b")));
+        assert!(matches(&pattern, &"a".repeat(100_000), Kind::Path));
+        assert!(!matches(&pattern, &("a".repeat(99_999) + "b"), Kind::Path));
     }
 
     #[test]
@@ -250,6 +296,6 @@ mod tests {
         // must come at once, because the match runs inside the
         // synchronous `decide`, where nothing can cancel it.
         let text = format!("{}z", "a".repeat(128 * 1024));
-        assert!(!matches("**a**b", &text));
+        assert!(!matches("**a**b", &text, Kind::Path));
     }
 }

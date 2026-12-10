@@ -67,15 +67,16 @@ decision = "allow"
 
 - `tool` is the tool's exact name, or a name ending in `*`, which names
   every tool whose name starts that way. `*` alone names every tool. A
-  `*` in the middle of a name is an ordinary character: `a*b` names the
-  tool `a*b`. A rule for a tool that is not there right now (an MCP
-  server that is not started, say) is accepted.
+  `*` anywhere but at the end of a name is refused when the file is
+  read, and so is an empty name. A rule for a tool that is not there
+  right now (an MCP server that is not started, say) is accepted.
 - `decision` is `allow`, `ask` or `deny`.
 - `command` narrows a rule for `shell`: the pattern is matched against
   the command text, with the spaces around it removed. In a `command`
-  pattern, `*` stops at a `/`: `rm *` names `rm -rf build`, and does
-  not name `rm -rf /` or `rm -rf ./build`. Where a slash can appear,
-  write `**`.
+  pattern, `*` matches any character, `/` included — a command text is
+  not a list of folders — so `rm *` names `rm -rf build`, `rm /x` and
+  `rm -rf /`. In a `path` pattern, `*` stops at a `/`; where a slash
+  can appear there, write `**`.
 - `path` narrows a rule for a tool that takes a path. The pattern is
   matched against the call's path joined onto the run's working
   directory, with `.` and `..` resolved, as text. The `omatik` command
@@ -85,25 +86,76 @@ decision = "allow"
   absolute path, so a rule for the project's own files starts with
   `**/` (`**/src/**`, `**/.env*`) or names the directory; a rule that
   starts with a plain name, like `src/**` or `.env*`, matches nothing
-  while the directory is absolute. A symbolic link is not followed —
-  the link's own path is judged — and the match is case-sensitive, so
-  on a disk that ignores case (a Mac by default) a `deny` is
-  sidestepped by a change of case.
+  while the directory is absolute. The path is judged twice, and the
+  stricter decision applies: once on the path as it is given, with `.`
+  and `..` resolved on paper, and once on the real path behind links,
+  read by following the path as the call gives it, links included — so
+  a link followed by `..` is judged by where it leads, not by where it
+  stands. The match ignores case, so on a disk that ignores case (a
+  Mac by default) a change of case does not sidestep a `deny`.
 - A rule with neither pattern matches every call of the tool.
 
 ## Patterns
 
-A pattern is matched against the whole text, and it is case-sensitive.
+A pattern is matched against the whole text. A `command` pattern is
+case-sensitive, and a `path` pattern ignores case: the file system on
+macOS does not tell case apart, so `.ssh/**` names `.SSH/id_rsa`, which
+is the same file. On Linux, where the disk does tell case apart, the
+`path` match ignores it all the same: an allow written for `build` also
+allows `BUILD`. A `command` pattern is matched as written.
 
 | In a pattern | Means |
 |---|---|
-| `*` | Any characters, except `/` |
+| `*` | In a `command` pattern: any character, `/` included — a command text is not a list of folders. In a `path` pattern: any characters, except `/` |
 | `**` | Any characters, including `/` |
 | `?` | One character, `/` included |
 | Anything else | Itself. `[` has no special meaning |
 
 `src/**` matches `src/a/b.rs`; `src/*` matches `src/a.rs` and not
-`src/a/b.rs`; `cargo test*` matches `cargo test --lib`.
+`src/a/b.rs`; `cargo test*` matches `cargo test --lib`; `rm *` matches
+`rm /x` and `rm -rf /`.
+
+A rule with a `path` pattern judges two texts, and the stricter of the
+two decisions applies. The first text is the path as the call gives it,
+with `.` and `..` resolved on paper. The second text is the real path
+behind links, read by following the path as the call gives it: the disk
+follows a link before any `..` is walked, so a link followed by `..` is
+judged by where it leads, not by where the text stands. In plain words:
+a call is allowed only when both texts are allowed, and it is denied
+when either text meets a `deny`. So an allow that goes through a link
+is written for both spellings, the link's own name and the place behind
+it. The same holds for a working directory that is reached through a
+link: give it as its real path, or allow both spellings. On macOS
+`/tmp` and `/var` are links themselves (`/tmp` points at
+`/private/tmp`, `/var` at `/private/var`), so a project given as under
+`/tmp` has `/private/tmp` as its real path. When the file is not there
+yet — a call about to write it — the deepest folder of the path that is
+there is judged the same way, with the rest of the path joined on: a
+folder made behind a link is judged where the link leads, not where the
+text stands. A link whose target is not there yet is judged by where it
+points, so a write that would create the file there is denied there.
+A path text longer than 4,096 bytes cannot be opened at all — Linux
+stops at 4,096 bytes and macOS at 1,024 — so it is judged once, on the
+text as given. The judgment and the open are two steps: omatik judges a
+path, and the tool opens the file after, so a link changed in between
+is not seen.
+
+Names with accented letters have more than one spelling: `é` can be
+written as one character, or as `e` with the mark after it. On macOS
+(measured here): a folder made with one spelling is found by the
+other, and `canonicalize` gives back the spelling stored on the disk —
+so the real path is judged the way the name is stored. The rule,
+though, compares after `to_lowercase` only, and lowercasing keeps the
+two spellings apart, so a `deny` on such a name holds for the one
+spelling it is written in. A folder that is there is judged by the
+spelling stored on the disk, and a folder that is not there yet takes
+the spelling of the call. Such a `deny` is not to be relied on: deny a
+folder above the name, or write the rule in every spelling of it. The
+disk still finds the file under the other spelling. A ligature (`ﬁ`,
+the single character for `fi`) and a sharp s
+(`ß`) are not equated with their other spellings by the comparison
+either: lowercasing leaves them as they are, so `ﬁle/**` and `file/**`,
+`straße/**` and `strasse/**` never match the same call's text.
 
 A `command` pattern matches only a simple command: a command whose text
 holds `;`, `&`, `|`, a backtick, `$(`, `<`, `>`, or a line break never
@@ -161,11 +213,9 @@ the three words; a rule with no `decision`; a key a rule or the
 `[secrets]` table does not know; a rule with no `tool`; a `command`
 pattern on `read_file`, `write_file` or `edit_file`; and a `path` pattern
 on `shell` — each of those could never match, so each is a mistake. An
-empty pattern is accepted, and it matches almost nothing: an empty
-`command` pattern matches a call whose command is empty once the spaces
-around it are removed, an empty `tool` names only a tool whose name is
-empty, and an empty `path` pattern matches only a path that resolves to
-nothing, which an absolute working directory never produces. A
+empty pattern matches almost nothing, a `tool` name with a `*` in the
+middle can never be meant, and an empty `tool` names nothing: each of
+the three is a mistake too, and is refused with the rule's number. A
 line that is not valid TOML, and a key the `[secrets]` table does not
 know, are named by their line and column, not by a rule's number.
 
