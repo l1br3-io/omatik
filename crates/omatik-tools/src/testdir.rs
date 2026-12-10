@@ -12,9 +12,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 /// A fresh temporary directory, removed when the value drops.
 ///
-/// It is made under the workspace's `target` directory, found from the
-/// test binary's own path, so no test reads a variable of the machine
-/// (`tasks/tools.md`, task tl-1; the owner's ruling of 2026-12-10).
+/// It is made under the nearest ancestor of the test binary's path
+/// that is named `target`: the cargo target directory the binary was
+/// built in, wherever cargo puts it, the workspace's `target/` unless
+/// cargo's target directory is set somewhere else (`CARGO_TARGET_DIR`,
+/// or `[build] target-dir` in a cargo config file). No variable of the
+/// machine is read (`tasks/tools.md`, task tl-1; the owner's ruling of
+/// 2026-12-10).
 pub struct TestDir {
     path: PathBuf,
 }
@@ -25,7 +29,10 @@ impl TestDir {
     /// # Panics
     ///
     /// When the test binary's path has no ancestor named `target`, the
-    /// test is not running from a built tree, and the helper says so.
+    /// test is not running from a built tree, or cargo's target
+    /// directory is set somewhere else (`CARGO_TARGET_DIR`, or
+    /// `[build] target-dir` in a cargo config file), and the helper
+    /// says so.
     pub fn new() -> Self {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let path = take_free_dir(next_candidate(&COUNTER), || next_candidate(&COUNTER));
@@ -64,19 +71,25 @@ impl Drop for TestDir {
     }
 }
 
-/// The `target` directory that holds the test binary: the nearest
-/// ancestor of its own path named `target`. Two test binaries of one
-/// crate running at once sit under the same `target`, and a directory
-/// name carries the process id, so their names stay apart; the atomic
-/// counter keeps the threads of one binary apart, and neither the
-/// process id nor the counter reads a variable of the machine.
+/// The cargo target directory the test binary was built in: the
+/// nearest ancestor of its own path named `target`, wherever cargo
+/// puts it, the workspace's `target/` unless cargo's target directory
+/// is set somewhere else (`CARGO_TARGET_DIR`, or `[build] target-dir`
+/// in a cargo config file). Two test binaries of one crate running at
+/// once sit under the same `target`, and a directory name carries the
+/// process id, so their names stay apart; the atomic counter keeps
+/// the threads of one binary apart, and neither the process id nor
+/// the counter reads a variable of the machine.
 fn target_dir() -> PathBuf {
     let exe = std::env::current_exe().expect("the test binary's path is known");
     exe.ancestors()
         .find(|ancestor| ancestor.file_name() == Some(OsStr::new("target")))
         .expect(
-            "the tests make their files under the workspace's target directory, \
-             and the test binary's path has no ancestor named target",
+            "the tests make their files under the cargo target directory \
+             the test binary was built in, and the test binary's path has \
+             no ancestor named target; the usual cause is cargo's target \
+             directory set somewhere else (CARGO_TARGET_DIR, or [build] \
+             target-dir in a cargo config file)",
         )
         .to_path_buf()
 }
@@ -148,13 +161,13 @@ mod tests {
     /// the test binary, whatever way the finder takes.
     #[test]
     fn a_test_dir_lies_under_the_target_of_the_test_binary() {
+        let dir = TestDir::new();
         let exe = std::env::current_exe().expect("the test binary's path is known");
         let target = exe
             .ancestors()
             .find(|ancestor| ancestor.file_name() == Some(std::ffi::OsStr::new("target")))
             .expect("the test binary sits under a target directory")
             .to_path_buf();
-        let dir = TestDir::new();
         assert!(
             dir.path().starts_with(&target),
             "the test directory {:?} is not under the target directory {:?}",
