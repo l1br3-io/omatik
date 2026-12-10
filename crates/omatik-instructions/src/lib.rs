@@ -37,7 +37,9 @@ Do what was asked, then stop. Project instructions may follow; follow them.";
 /// The instructions piece of one working directory: it looks from the
 /// root of the repository the directory is in down to the directory
 /// itself, and hands the base text, the `AGENTS.md` files and the
-/// skills list over as the system text.
+/// skills list over as the system text. The piece never answers with
+/// no text: with nothing found, and when the blocking read could not
+/// be had, the base text alone.
 #[derive(Debug)]
 pub struct ProjectInstructions {
     working_directory: PathBuf,
@@ -57,10 +59,15 @@ impl Instructions for ProjectInstructions {
         // runs on waits on this future, and a slow disk must not hold
         // it up (SPEC-instructions.md, task in-4).
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || compose(&working_directory))
-                .await
-                .ok()
-                .flatten()
+            // The join cannot fail: `compose` does not panic, and
+            // nothing cancels the task. No test can reach the failure,
+            // and this line is the written limit: if it ever came, the
+            // base text alone goes out, never no text at all.
+            Some(
+                tokio::task::spawn_blocking(move || compose(&working_directory))
+                    .await
+                    .unwrap_or_else(|_| BASE_TEXT.to_owned()),
+            )
         })
     }
 }
@@ -68,12 +75,12 @@ impl Instructions for ProjectInstructions {
 /// The system text of one working directory: the base text, then one
 /// piece per `AGENTS.md`, then one line per skill. With no files
 /// found, the base text alone.
-fn compose(working_directory: &Path) -> Option<String> {
+fn compose(working_directory: &Path) -> String {
     let directories = find::directories(working_directory);
     let files = agents_md::read(&directories);
     let skills = skills::list(&directories);
     if files.is_empty() && skills.is_empty() {
-        return Some(BASE_TEXT.to_owned());
+        return BASE_TEXT.to_owned();
     }
     let mut text = String::from(BASE_TEXT);
     for piece in &files {
@@ -84,7 +91,7 @@ fn compose(working_directory: &Path) -> Option<String> {
         text.push_str("\n\n");
         text.push_str(line);
     }
-    Some(text)
+    text
 }
 
 pub mod prelude {
