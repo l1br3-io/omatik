@@ -223,7 +223,20 @@ pub async fn run(input: RunInput) -> RunOutput {
         tools: Vec::new(),
     };
     if let Err(error) = run.execute().await {
-        run.fail_with(error).await;
+        if run.cancel.is_cancelled() {
+            // The cancel landed while an adapter was answering, and the
+            // adapter answered with the cancellation: the run ends
+            // stopped, the way every cancelled run does, and the
+            // adapter's error is not spoken. A provider answers a
+            // cancel with an empty error, so a run the model was
+            // answering would otherwise end failed, against the spec's
+            // word that a cancelled run ends with status `stopped`.
+            let _ = run
+                .end(RunStatus::Stopped, Some("the run was cancelled".to_owned()))
+                .await;
+        } else {
+            run.fail_with(error).await;
+        }
     }
     RunOutput {
         status: run.status,

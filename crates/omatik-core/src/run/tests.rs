@@ -6,7 +6,9 @@ use crate::adapter::{
     Policy, ToolOutcome, ToolSpec, TurnItem,
 };
 use crate::conversation::{Message, Part, Role as MessageRole};
-use crate::event::{AllowedBy, DeniedBy, Event, Kind, Role as PromptRole, Rule, RunStatus};
+use crate::event::{
+    AllowedBy, DeniedBy, ErrorEvent, Event, Kind, Role as PromptRole, Rule, RunStatus,
+};
 use crate::fakes::{
     FakeAsk, FakeClock, FakeHooks, FakeInstructions, FakePolicy, FakeStore, FakeTools, Journal,
     RecordingSink, ScriptedProvider, ScriptedTurn, block_on,
@@ -932,6 +934,52 @@ fn case_12_cancelled_before_the_first_turn() {
 
     assert_events_match(&store, include_str!("golden/stopped.jsonl"));
     assert_eq!(output.status, RunStatus::Stopped);
+}
+
+/// A cancel that lands while an adapter is answering, which answers
+/// with an error: the run ends stopped, the way every cancelled run
+/// does, and the adapter's error is not spoken. A provider answers a
+/// cancel with an empty error, so the run the model was answering would
+/// otherwise end failed.
+#[test]
+fn a_cancel_that_lands_in_an_adapter_s_error_ends_stopped() {
+    let store = FakeStore::new();
+    let mut request = plain_request(
+        ScriptedTurn::Fails(AdapterError::new(String::new())),
+        &store,
+        Vec::new(),
+        None,
+    );
+    let cancel = Cancel::new();
+    request.cancel = cancel.clone();
+    let finished = std::thread::spawn(move || block_on(run(request)));
+    // The run is waiting in the provider: the flag is set from anywhere.
+    cancel.cancel();
+    let output = finished.join().expect("the run finished");
+
+    assert_eq!(output.status, RunStatus::Stopped);
+    assert_eq!(output.failure, None, "no error is spoken");
+    let events = store.events();
+    let last = events.last().expect("the run wrote events");
+    match last.kind() {
+        Kind::RunCompleted(completed) => {
+            assert_eq!(completed.status, RunStatus::Stopped);
+            assert_eq!(
+                completed.reason.as_deref(),
+                Some("the run was cancelled"),
+                "the reason says what happened: {completed:?}"
+            );
+        }
+        other => panic!("the last event is {other:?}"),
+    }
+    assert!(
+        events.iter().all(|event| event.kind()
+            != &Kind::Error(ErrorEvent {
+                message: String::new(),
+                fatal: true,
+            })),
+        "no empty error event is in the run"
+    );
 }
 
 /// A cancel that comes after `tool.call` leaves nothing from that tool in
