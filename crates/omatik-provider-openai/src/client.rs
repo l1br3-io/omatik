@@ -45,13 +45,9 @@ pub const READ_LIMIT: Duration = Duration::from_secs(120);
 /// sleeper holds its first slice until the test has set the cancel.
 type Sleeper = Arc<dyn Fn(Duration) + Send + Sync>;
 
-/// The waits between attempts, as the spec lists them. Under the cap of
-/// three attempts only the first two are ever used.
-const RETRY_WAITS: [Duration; 3] = [
-    Duration::from_secs(1),
-    Duration::from_secs(2),
-    Duration::from_secs(4),
-];
+/// The waits between attempts, as the spec lists them: 1 second before
+/// the second attempt and 2 seconds before the third.
+const RETRY_WAITS: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(2)];
 
 /// The most requests one turn makes.
 const MAX_ATTEMPTS: usize = 3;
@@ -1245,6 +1241,19 @@ mod tests {
             waits.first().copied(),
             Some(Duration::from_millis(50)),
             "the first wait began with one slice"
+        );
+    }
+
+    /// The array of waits holds exactly the waits a turn can use: two,
+    /// 1 second before the second attempt and 2 seconds before the third
+    /// (the owner's answer to question 40 dropped the third wait no turn
+    /// could ever reach).
+    #[test]
+    fn the_retry_waits_are_two_one_second_then_two_seconds() {
+        assert_eq!(
+            RETRY_WAITS.as_slice(),
+            &[Duration::from_secs(1), Duration::from_secs(2)][..],
+            "the waits are two: {RETRY_WAITS:?}"
         );
     }
 
