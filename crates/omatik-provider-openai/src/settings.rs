@@ -24,16 +24,23 @@ pub struct SettingSources {
 }
 
 /// The settings one provider talks with.
+///
+/// The fields are private to the crate: `resolve` is the only way to
+/// make a `Settings`, so every one has passed the checks — a base url
+/// that is `http` or `https`, no password in it, and a key that goes
+/// nowhere but over `https` or to this machine. A `Settings` built by
+/// hand would go around all of that, and its `Debug` would print the
+/// base url, on which a connect error builds the address it prints.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Settings {
     /// Where the endpoint is, as the requests are built on it.
-    pub base_url: String,
+    pub(crate) base_url: String,
     /// The model to ask for. There is no default: without one there is no
     /// run.
-    pub model: String,
+    pub(crate) model: String,
     /// The key, from the environment only. When there is none, no
     /// `Authorization` header is sent: a local server needs none.
-    pub api_key: Option<String>,
+    pub(crate) api_key: Option<String>,
 }
 
 impl std::fmt::Debug for Settings {
