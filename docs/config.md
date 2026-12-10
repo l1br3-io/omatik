@@ -89,8 +89,11 @@ there is judged the same way, with the rest of the path joined on: a
 folder made behind a link is judged where the link leads, not where the
 text stands. A link whose target is not there yet is judged by where it
 points, so a write that would create the file there is denied there.
-The judgment and the open are two steps: omatik judges a path, and the
-tool opens the file after, so a link changed in between is not seen.
+A path text longer than 4,096 bytes cannot be opened at all — Linux
+stops at 4,096 bytes and macOS at 1,024 — so it is judged once, on the
+text as given. The judgment and the open are two steps: omatik judges a
+path, and the tool opens the file after, so a link changed in between
+is not seen.
 
 Names with accented letters have more than one spelling: `é` can be
 written as one character, or as `e` with the mark after it. On macOS

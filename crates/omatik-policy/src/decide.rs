@@ -132,8 +132,11 @@ fn judged_path_texts(request: &CallRequest, working_directory: &str) -> Vec<Opti
 /// The base is nothing for an absolute path, and the real path of the
 /// working directory for a relative one: a working directory reached
 /// through a link is judged by where the link leads, so the rules for
-/// it are written under the real path, or under both spellings. The
-/// longest start of the joined text that
+/// it are written under the real path, or under both spellings. A
+/// text longer than 4,096 bytes cannot be opened — Linux stops at
+/// 4,096 bytes and macOS at 1,024 — so the answer is `None` for one
+/// at once, before any start. The longest start of the joined text
+/// that
 /// the disk can read is found — `canonicalize` of the whole text,
 /// then of the text without its last part, and so on, one lookup per
 /// part, with no cap that gives up — and the real path is that start's
@@ -172,6 +175,13 @@ fn real_path_text(path: &str, working_directory: &str) -> Option<String> {
     };
     // A text that holds a NUL is not valid as a path.
     if joined.contains('\0') {
+        return None;
+    }
+    // A text longer than 4,096 bytes cannot be opened: Linux stops at
+    // 4,096 bytes and macOS at 1,024. Nothing can land through one, so
+    // a lookup of it is only time spent, and the call is judged once,
+    // on the text as given.
+    if joined.len() > 4_096 {
         return None;
     }
     // The longest start of the joined text the disk can read: the
@@ -1218,6 +1228,57 @@ mod tests {
                 allowed_by: AllowedBy::Rule
             },
             "the deny written in one spelling does not match the call's other spelling"
+        );
+    }
+
+    #[test]
+    fn a_nul_in_a_path_ends_the_lookup_and_judges_once() {
+        // A text that holds a NUL is not valid as a path: the lookup
+        // ends at once, and the call is judged once, on the text as
+        // given.
+        assert_eq!(real_path_text("/wd/with\0nul", "/"), None);
+        let policy = Policy::parse(
+            "[[rules]]\ntool = \"write_file\"\npath = \"**/wd/**\"\ndecision = \"allow\"",
+        )
+        .expect("a good file")
+        .with_working_directory("/wd");
+        let request = call("write_file", &[("path", "a\0b")]);
+        assert_eq!(
+            judged_path_texts(&request, "/wd"),
+            vec![Some(String::from("/wd/a\0b"))],
+            "one text only: the text as given"
+        );
+        assert_eq!(
+            policy.decide(&request, false),
+            Decision::Allow {
+                allowed_by: AllowedBy::Rule
+            }
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_text_too_long_to_open_is_not_looked_up() {
+        // A text longer than 4,096 bytes cannot be opened: Linux
+        // stops at 4,096 bytes and macOS at 1,024, so nothing can land
+        // through one, and the lookup ends before it starts. The same
+        // link with a short rest still gives the real path.
+        let dir = TestDir::new();
+        let wd = dir.file("wd5");
+        std::fs::create_dir(&wd).expect("the working directory is made");
+        let out = dir.file("out5");
+        std::fs::create_dir(&out).expect("the folder beside it is made");
+        std::os::unix::fs::symlink(&out, wd.join("l")).expect("the link is made");
+        let base = wd.to_str().expect("a text path");
+        let long = format!("l/{}", "a".repeat(5_000));
+        assert_eq!(real_path_text(&long, base), None);
+        let real_out = std::fs::canonicalize(&out).expect("the folder is real");
+        assert_eq!(
+            real_path_text("l/victim", base),
+            Some(format!(
+                "{}/victim",
+                real_out.to_str().expect("a text path")
+            ))
         );
     }
 
