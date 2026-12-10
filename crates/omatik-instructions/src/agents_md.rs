@@ -117,7 +117,7 @@ fn text_of(bytes: &[u8]) -> Option<(&str, bool)> {
 
 #[cfg(test)]
 mod tests {
-    use super::{CAP, CUT_NOTE, NOT_UTF8_NOTE, read, take};
+    use super::{CAP, CUT_NOTE, NOT_UTF8_NOTE, UNREADABLE_NOTE, read, take};
     use crate::find;
     use crate::testdir::TestDir;
     use std::io::Read;
@@ -324,5 +324,45 @@ mod tests {
     #[test]
     fn the_cap_is_64_kib() {
         assert_eq!(CAP, 65_536);
+    }
+
+    /// A file that cannot be read is skipped with a line: the header
+    /// and the note. The mode is restored when the test ends, success
+    /// or failure; when the test can read the file anyway (the process
+    /// runs as root), it says so and passes: that is not a failure.
+    #[test]
+    fn a_file_that_cannot_be_read_is_skipped_with_a_line() {
+        use std::os::unix::fs::PermissionsExt;
+
+        /// Restores the mode when the test ends.
+        struct ModeBack(std::path::PathBuf);
+
+        impl Drop for ModeBack {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o644));
+            }
+        }
+
+        let dir = TestDir::new();
+        let agents = dir.file("AGENTS.md");
+        std::fs::write(&agents, "the text\n").expect("the file is written");
+        let mut permissions = std::fs::metadata(&agents)
+            .expect("the file is there")
+            .permissions();
+        permissions.set_mode(0);
+        std::fs::set_permissions(&agents, permissions).expect("the mode is set");
+        let _mode_back = ModeBack(agents.clone());
+        if std::fs::File::open(&agents).is_ok() {
+            // The test can read the file anyway: the process runs as
+            // root, and a mode of 0 keeps nothing from it.
+            println!("the file is readable anyway; the process runs as root");
+            return;
+        }
+        let found = read(&beside(&agents));
+        assert_eq!(
+            found,
+            vec![format!("# From: {}\n{UNREADABLE_NOTE}", agents.display())],
+            "the note in the place of the text: {found:?}"
+        );
     }
 }

@@ -281,6 +281,24 @@ mod tests {
         );
     }
 
+    /// A front matter that holds a line that is not UTF-8: the skill
+    /// is listed under its folder's name with no description.
+    #[test]
+    fn a_front_matter_line_that_is_not_utf8_leaves_no_description() {
+        let dir = TestDir::new();
+        let root = dir.file("root");
+        let mut file = b"---\nname: broken\n".to_vec();
+        file.extend_from_slice(&[0xFF]);
+        file.extend_from_slice(b"\ndescription: after the bad line\n---\n\nbody\n");
+        let path = skill(&root, "broken", &file);
+        let found = list(&[root]);
+        assert_eq!(
+            found,
+            vec![format!("- broken ({})", path.display())],
+            "the folder's name, no description: {found:?}"
+        );
+    }
+
     /// A folded description (`>` with indented lines under it), a
     /// quoted one, and a literal block (`|`): each is listed with the
     /// description a person would read, the lines of a block joined
