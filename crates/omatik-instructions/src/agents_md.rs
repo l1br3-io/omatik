@@ -34,7 +34,9 @@ const OUTSIDE_NOTE: &str = "A link to a file outside the range; the file is skip
 /// place of its text says so; a file that cannot be read is skipped
 /// the same way, and so is a link at the last step of the path whose
 /// target is gone; a file whose link leads outside the range is not
-/// read, and a line in the place of its text says so.
+/// read, and a line in the place of its text says so. A directory in
+/// the file's name whose contents cannot be looked into gives no
+/// piece at all: it is no file, and nothing is said about it.
 pub fn read(directories: &[PathBuf]) -> Vec<String> {
     let mut files: Vec<String> = Vec::new();
     for directory in directories {

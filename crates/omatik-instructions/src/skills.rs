@@ -25,7 +25,9 @@ use crate::find;
 /// skill is listed with the name of its directory and no description,
 /// and so is a file that cannot be read, and a link at the last step
 /// of the path whose target is gone. A skill whose link leads outside
-/// the range is not listed, the same as a skill above the root.
+/// the range is not listed, the same as a skill above the root. A
+/// `.agents/skills` folder whose entries cannot be listed adds
+/// nothing, like a directory with no such folder.
 pub fn list(directories: &[PathBuf]) -> Vec<String> {
     let mut skills: Vec<String> = Vec::new();
     for directory in directories {
