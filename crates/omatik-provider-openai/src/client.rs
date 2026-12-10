@@ -856,18 +856,12 @@ mod tests {
                     "names the host: {message}"
                 );
                 assert!(
-                    message.contains("plain http"),
-                    "says a key does not go over plain http to another machine: {message}"
-                );
-                assert!(message.contains("https"), "says to use https: {message}");
-                assert!(
-                    message.contains("this machine"),
-                    "says a server on this machine is allowed: {message}"
-                );
-                assert!(
                     !message.contains("a-made-up-key-word"),
                     "never carries the key: {message}"
                 );
+                // The words of the refusal — the rule, what to do, the
+                // hosts of this machine — are held in the settings tests,
+                // where the refusal stands.
                 // The settings never resolved, so no provider can be
                 // built on them and nothing was sent.
                 return;

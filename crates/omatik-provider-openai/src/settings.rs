@@ -501,6 +501,9 @@ mod tests {
         }
 
         // Another machine: `Config`, whatever the address looks like.
+        // The words of the refusal are held here, where the refusal
+        // stands: it names the rule, says what to do, names the hosts of
+        // this machine, and never carries the key.
         for base_url in [
             "http://example.test:11434/v1",
             "http://0.0.0.0:11434/v1",
@@ -512,6 +515,30 @@ mod tests {
             assert!(
                 matches!(error, ProviderError::Config(_)),
                 "{base_url} read as {error:?}"
+            );
+            let ProviderError::Config(message) = &error else {
+                unreachable!("the error is a Config, matched above")
+            };
+            assert!(
+                message.contains("plain http"),
+                "says a key does not go over plain http: {message}"
+            );
+            assert!(
+                message.contains("another machine"),
+                "names another machine: {message}"
+            );
+            assert!(message.contains("https"), "says to use https: {message}");
+            assert!(
+                message.contains("this machine"),
+                "says a server on this machine is allowed: {message}"
+            );
+            assert!(
+                message.contains("(localhost, 127.x.x.x, ::1)"),
+                "names the hosts of this machine: {message}"
+            );
+            assert!(
+                !message.contains("a-made-up-key-word"),
+                "never carries the key: {message}"
             );
         }
 
