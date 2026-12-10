@@ -45,10 +45,17 @@ fn range(ancestors: &[PathBuf]) -> Vec<PathBuf> {
         walked.push(directory.clone());
         // Any `.git` entry stops the walk, whatever it is and whether
         // its target is there: `symlink_metadata` asks about the entry
-        // itself, so a link whose target is gone is one too.
-        if directory.join(".git").symlink_metadata().is_ok() {
-            walked.reverse();
-            return walked;
+        // itself, so a link whose target is gone is one too. Only "not
+        // found" lets the walk go up; any other error ends it at this
+        // directory, because the boundary is there to keep what is
+        // above out, and where a directory cannot be looked into,
+        // "what is above" cannot be told apart.
+        match directory.join(".git").symlink_metadata() {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            _ => {
+                walked.reverse();
+                return walked;
+            }
         }
     }
     // No `.git` in the list: the working directory alone.
@@ -197,5 +204,45 @@ mod tests {
             vec![mid, leaf],
             "the broken link is the root: {found:?}"
         );
+    }
+
+    /// A directory that cannot be asked about ends the walk: `mid` at
+    /// mode 0, with a `.git` above it, and the range is the working
+    /// directory alone, since its own `.git` cannot be asked about
+    /// through `mid`. The boundary is there to keep what is above out,
+    /// and where a directory cannot be looked into, "what is above"
+    /// cannot be told apart. The mode is restored when the test ends,
+    /// so the tree can be removed; when the process can look through
+    /// the mode anyway (it runs as root), the test says so and passes.
+    #[test]
+    fn a_directory_that_cannot_be_asked_about_ends_the_walk() {
+        use std::os::unix::fs::PermissionsExt;
+
+        /// Restores the mode when the test ends.
+        struct ModeBack(std::path::PathBuf);
+
+        impl Drop for ModeBack {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+
+        let dir = TestDir::new();
+        let (top, mid, leaf) = levels(&dir, "locked");
+        std::fs::create_dir(top.join(".git")).expect("the upper .git is made");
+        let mut permissions = std::fs::metadata(&mid)
+            .expect("the directory is there")
+            .permissions();
+        permissions.set_mode(0o0);
+        std::fs::set_permissions(&mid, permissions).expect("the mode is set");
+        let _mode_back = ModeBack(mid.clone());
+        if std::fs::metadata(&leaf).is_ok() {
+            // The process looks through the mode anyway: it runs as
+            // root, and a mode of 0 keeps nothing from it.
+            println!("the directory is readable anyway; the process runs as root");
+            return;
+        }
+        let found = directories(&leaf);
+        assert_eq!(found, vec![leaf], "the walk ends at `leaf`: {found:?}");
     }
 }
