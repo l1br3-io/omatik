@@ -3,6 +3,13 @@
 //! default applies (P12): a read-only tool is allowed, every other tool
 //! asks.
 //!
+//! A rule with a `path` pattern is judged twice: once on the path as
+//! the call gives it, and once on the real path behind links, when that
+//! can be read. The stricter of the two decisions applies, the default
+//! counting as the decision it makes: so a link to a denied place is
+//! denied, and an allow written for the link does not cover what is
+//! behind it.
+//!
 //! The answer carries the number of the rule that decided, or the word
 //! `default`. When no rule matched, the core's built-in default makes
 //! the same call, so the trait hands it none and lets the core spell
@@ -16,13 +23,56 @@ use omatik_core::adapter::{BoxFut, CallRequest, Decision};
 use omatik_core::event::{AllowedBy, Rule};
 
 impl Policy {
-    /// What this policy says about the call. The default applies here:
-    /// the answer is a `Decision` either way, carrying a rule's number
-    /// or the word `default`.
+    /// What this policy says about the call. A `path` pattern is judged
+    /// on the path as given and on the real path behind links, and the
+    /// stricter decision applies. The default applies here: the answer
+    /// is a `Decision` either way, carrying a rule's number or the word
+    /// `default`.
     pub fn decide(&self, request: &CallRequest, read_only: bool) -> Decision {
+        let texts = judged_path_texts(request, self.working_directory());
+        self.decide_over_texts(request, read_only, &texts)
+    }
+
+    /// The decision over the texts the call's path may be judged on,
+    /// one judgment each: `None` is a judgment with no path in it, and
+    /// a rule narrowed by `path` cannot match one. The strictest of the
+    /// judgments applies, the default counting as the decision it makes
+    /// (P12); when two judgments are equally strict, the earlier text's
+    /// answer stands.
+    fn decide_over_texts(
+        &self,
+        request: &CallRequest,
+        read_only: bool,
+        path_texts: &[Option<String>],
+    ) -> Decision {
+        let mut decided: Option<Decision> = None;
+        for text in path_texts {
+            let one = self.decide_one_text(request, read_only, text.as_deref());
+            if decided
+                .as_ref()
+                .is_none_or(|current| is_stricter(&one, current))
+            {
+                decided = Some(one);
+            }
+        }
+        // A call is judged at least once: the texts are never empty,
+        // and a call without a `path` argument is judged without one.
+        decided.unwrap_or_else(|| self.decide_one_text(request, read_only, None))
+    }
+
+    /// The decision one text alone would get: the strictest of the
+    /// rules that match the call with this text in the `path` slot, or
+    /// the default (P12) when none does. A text that is none is a
+    /// judgment with no path in it.
+    fn decide_one_text(
+        &self,
+        request: &CallRequest,
+        read_only: bool,
+        path_text: Option<&str>,
+    ) -> Decision {
         let mut matched: Option<(u32, Word)> = None;
         for (position, rule) in self.rules().iter().enumerate() {
-            if !rule_matches(rule, request, self.working_directory()) {
+            if !rule_matches(rule, request, path_text) {
                 continue;
             }
             if matched.is_none_or(|(_, word)| rule.decision > word) {
@@ -36,9 +86,86 @@ impl Policy {
     }
 }
 
+/// Whether `candidate` is stricter than `current`: `deny` beats `ask`,
+/// and `ask` beats `allow`. Equally strict decisions leave the current
+/// one standing, so the earlier text's answer wins a tie.
+fn is_stricter(candidate: &Decision, current: &Decision) -> bool {
+    match (candidate, current) {
+        (Decision::Deny { .. }, Decision::Deny { .. }) => false,
+        (Decision::Deny { .. }, _) => true,
+        (Decision::Ask { .. }, Decision::Allow { .. }) => true,
+        _ => false,
+    }
+}
+
+/// The texts the call's path is judged on, one judgment each: `None`
+/// when the judgment has no path in it. A call without a `path`
+/// argument is judged once, without one. With a path, the second text
+/// is the real path behind links, when it can be read and differs from
+/// the first.
+fn judged_path_texts(request: &CallRequest, working_directory: &str) -> Vec<Option<String>> {
+    let Some(path) = request
+        .arguments
+        .get("path")
+        .and_then(|value| value.as_str())
+    else {
+        return vec![None];
+    };
+    let given = resolve_path(path, working_directory);
+    let mut texts = vec![Some(given.clone())];
+    if let Some(real) = real_path_text(path, working_directory)
+        && real != given
+    {
+        texts.push(Some(real));
+    }
+    texts
+}
+
+/// The real path behind links of the call's path, when it can be read:
+/// `canonicalize` of the path, and, when the file is not there yet, the
+/// real path of the folder it would be in with the file's name joined
+/// on. None when neither can be read. A path that is not valid text is
+/// not a second judgment either.
+///
+/// A relative path is joined onto the real path of the working
+/// directory, so that a working directory reached through a link
+/// changes nothing; only a link the call's own path goes through can.
+/// The lookup is a few calls of the system on a local file system, and
+/// `decide` is synchronous: the cost, once per call with a path, is
+/// accepted.
+fn real_path_text(path: &str, working_directory: &str) -> Option<String> {
+    // An absolute path joins onto nothing. A relative one is joined
+    // onto the working directory as it really is; when that cannot be
+    // read, onto the directory as given.
+    let base = if path.starts_with('/') {
+        String::new()
+    } else {
+        std::fs::canonicalize(working_directory)
+            .ok()
+            .and_then(|real| real.to_str().map(str::to_owned))
+            .unwrap_or_else(|| String::from(working_directory))
+    };
+    let candidate = resolve_path(path, &base);
+    if let Some(real) = canonicalized(&candidate) {
+        return Some(real);
+    }
+    // The file is not there yet: the folder it would be in may be.
+    let (folder, name) = candidate.rsplit_once('/')?;
+    let real_folder = canonicalized(folder)?;
+    Some(format!("{real_folder}/{name}"))
+}
+
+/// The text of a path as it really is, or none when it cannot be read.
+fn canonicalized(text: &str) -> Option<String> {
+    std::fs::canonicalize(text)
+        .ok()?
+        .to_str()
+        .map(str::to_owned)
+}
+
 /// Whether the rule names the call: its tool, and any pattern it
 /// narrows by.
-fn rule_matches(rule: &PolicyRule, request: &CallRequest, working_directory: &str) -> bool {
+fn rule_matches(rule: &PolicyRule, request: &CallRequest, path_text: Option<&str>) -> bool {
     // The rule's tool names the call's tool, exactly or by its start.
     let named = match rule.tool.strip_suffix('*') {
         Some(start) => request.tool.starts_with(start),
@@ -54,10 +181,15 @@ fn rule_matches(rule: &PolicyRule, request: &CallRequest, working_directory: &st
     {
         return false;
     }
-    if let Some(pattern) = &rule.path
-        && !path_argument_matches(pattern, working_directory, request)
-    {
-        return false;
+    if let Some(pattern) = &rule.path {
+        let Some(text) = path_text else {
+            // The judgment has no path in it: a rule narrowed by
+            // `path` cannot match.
+            return false;
+        };
+        if !matches(pattern, text, Kind::Path) {
+            return false;
+        }
     }
     true
 }
@@ -80,23 +212,9 @@ fn command_argument_matches(pattern: &str, request: &CallRequest) -> bool {
     matches(pattern, command.trim(), Kind::Command)
 }
 
-/// Whether the rule's `path` pattern names the call's path: the path is
-/// judged joined onto the run's working directory, with `.` and `..`
-/// resolved.
-fn path_argument_matches(pattern: &str, working_directory: &str, request: &CallRequest) -> bool {
-    let Some(path) = request
-        .arguments
-        .get("path")
-        .and_then(|value| value.as_str())
-    else {
-        return false;
-    };
-    matches(pattern, &resolve_path(path, working_directory), Kind::Path)
-}
-
 /// The call's path, joined onto the working directory, with `.` and
-/// `..` resolved. The work is on the text: this crate never reads the
-/// disk.
+/// `..` resolved. The join and the dots are work on the text; the real
+/// path behind links is `real_path_text`'s to read.
 fn resolve_path(path: &str, working_directory: &str) -> String {
     // The join is absolute when either side is; the result keeps the
     // slash, so that a pattern written with one matches it.
@@ -389,6 +507,56 @@ mod tests {
         );
     }
 
+    /// The two texts one call's path is judged on: as the call gives
+    /// it, and the real path behind the link. Handed in, so no file
+    /// system is needed.
+    fn two_texts() -> [Option<String>; 2] {
+        [
+            Some(String::from("/wd/link/x")),
+            Some(String::from("/wd/denied/x")),
+        ]
+    }
+
+    #[test]
+    fn a_path_rule_judges_the_real_path_behind_links_too() {
+        let policy = Policy::parse(
+            "[[rules]]\ntool = \"write_file\"\npath = \"**/denied/**\"\ndecision = \"deny\"",
+        )
+        .expect("a good file");
+        // The link is in no deny rule, the file behind it is: the
+        // stricter of the two judgments applies.
+        assert_eq!(
+            policy.decide_over_texts(
+                &call("write_file", &[("path", "/wd/link/x")]),
+                false,
+                &two_texts()
+            ),
+            Decision::Deny {
+                reason: String::from("denied by rule 1")
+            }
+        );
+    }
+
+    #[test]
+    fn an_allow_written_for_a_link_does_not_cover_what_is_behind_it() {
+        let policy = Policy::parse(
+            "[[rules]]\ntool = \"write_file\"\npath = \"**/link/**\"\ndecision = \"allow\"",
+        )
+        .expect("a good file");
+        // The real path is in no allow rule: the default asks, and
+        // `ask` beats `allow`.
+        assert_eq!(
+            policy.decide_over_texts(
+                &call("write_file", &[("path", "/wd/link/x")]),
+                false,
+                &two_texts()
+            ),
+            Decision::Ask {
+                rule: Rule::Default
+            }
+        );
+    }
+
     #[test]
     fn a_command_pattern_looks_at_the_command_with_its_spaces_removed() {
         let policy = Policy::parse(
@@ -661,6 +829,73 @@ mod tests {
         );
         assert_eq!(
             ready(CorePolicy::decide(&policy, &call("read_file", &[]), true)),
+            None
+        );
+    }
+
+    /// A link that is removed when the test ends, a panic included.
+    #[cfg(unix)]
+    struct LinkGuard {
+        path: std::path::PathBuf,
+    }
+
+    #[cfg(unix)]
+    impl Drop for LinkGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn the_real_path_of_a_link_is_the_file_behind_it() {
+        // The link is made beside the test binary, in the directory
+        // cargo built it in, pointing at the binary itself: nothing
+        // else shows a link being followed.
+        let binary = std::env::current_exe().expect("the test binary's path");
+        let link = binary.with_file_name(format!("omatik-policy-real-{}", std::process::id()));
+        std::os::unix::fs::symlink(&binary, &link).expect("a link beside the test binary");
+        let _guard = LinkGuard { path: link.clone() };
+        let real = std::fs::canonicalize(&binary).expect("the binary is real");
+        assert_eq!(
+            real_path_text(link.to_str().expect("a text path"), "/"),
+            Some(real.to_str().expect("a text path").to_owned())
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_missing_file_in_an_existing_folder_judges_the_folder_s_real_path() {
+        // Nothing is made: the file is not there yet, and the folder
+        // it would be in is the binary's own directory.
+        let binary = std::env::current_exe().expect("the test binary's path");
+        let folder = binary.parent().expect("the directory cargo built it in");
+        let name = format!("omatik-policy-missing-{}", std::process::id());
+        let missing = folder.join(&name);
+        let real_folder = std::fs::canonicalize(folder).expect("the folder is real");
+        assert_eq!(
+            real_path_text(missing.to_str().expect("a text path"), "/"),
+            Some(format!(
+                "{}/{}",
+                real_folder.to_str().expect("a text path"),
+                name
+            ))
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_path_in_a_folder_that_does_not_exist_gives_none() {
+        // Nothing is made, and nothing can be read: the folder the
+        // file would be in is not there.
+        let binary = std::env::current_exe().expect("the test binary's path");
+        let folder = binary.parent().expect("the directory cargo built it in");
+        let missing = folder.join(format!(
+            "omatik-policy-missing-folder-{}/inside",
+            std::process::id()
+        ));
+        assert_eq!(
+            real_path_text(missing.to_str().expect("a text path"), "/"),
             None
         );
     }
