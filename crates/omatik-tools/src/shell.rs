@@ -175,9 +175,9 @@ async fn execute(
     // SAFETY: `read_fd` is the pipe's read end, open and owned by no
     // one else; the `File` is its only owner from now on.
     let pipe_read = unsafe { std::fs::File::from_raw_fd(read_fd) };
-    // SAFETY: `libc::dup` gives a new descriptor for the pipe's write
+    // SAFETY: `dup_cloexec` gives a new descriptor for the pipe's write
     // end, or a negative number and no new descriptor to own.
-    let second_write = unsafe { libc::dup(write_fd) };
+    let second_write = dup_cloexec(write_fd);
     if second_write < 0 {
         let cause = format!("a second write end: {}", std::io::Error::last_os_error());
         // SAFETY: `write_fd` is the pipe's write end, open and owned by
@@ -460,6 +460,19 @@ impl Drop for GroupOnDrop {
             let _ = unsafe { libc::kill(pid.wrapping_neg(), libc::SIGKILL) };
         }
     }
+}
+
+/// A new descriptor for one end of the pipe, carrying close-on-exec
+/// from the moment it is made: from this call to the end of the spawn,
+/// another thread of the program that embeds this crate can start a
+/// child, and a child that inherited the end would keep the pipe open
+/// behind the call's back. POSIX `F_DUPFD_CLOEXEC`; macOS and Linux
+/// both have it.
+fn dup_cloexec(fd: libc::c_int) -> libc::c_int {
+    // SAFETY: F_DUPFD_CLOEXEC on the pipe's own descriptor, owned by no
+    // one else yet: it gives a new descriptor with the flag already
+    // set, or a negative number and no new descriptor to own.
+    unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) }
 }
 
 /// Turns the non-blocking flag of a descriptor on or off.
@@ -1186,6 +1199,38 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         panic!("the call did not answer within five seconds");
+    }
+
+    /// The second write end of the pipe carries close-on-exec from the
+    /// moment it is made: a `dup` gives a new descriptor without the
+    /// flag, and a child started by another thread in the window
+    /// between the dup and the end of the spawn would inherit the pipe
+    /// and keep it open behind the call's back.
+    #[test]
+    fn the_second_write_end_carries_close_on_exec_from_birth() {
+        let mut fds: [libc::c_int; 2] = [0; 2];
+        // SAFETY: makes a pipe for the test; both ends are closed below.
+        assert_eq!(
+            unsafe { libc::pipe(fds.as_mut_ptr()) },
+            0,
+            "the pipe is made"
+        );
+        let marked = super::dup_cloexec(fds[1]);
+        assert!(marked >= 0, "the new descriptor is given");
+        // SAFETY: F_GETFD reads the flags of one descriptor number the
+        // test owns; it changes nothing.
+        let flags = unsafe { libc::fcntl(marked, libc::F_GETFD) };
+        assert!(
+            flags >= 0 && (flags & libc::FD_CLOEXEC) != 0,
+            "the new descriptor carries close-on-exec: flags {flags}"
+        );
+        // SAFETY: closing the test's own pipe ends; nothing dangling is
+        // left.
+        unsafe {
+            libc::close(marked);
+            libc::close(fds[0]);
+            libc::close(fds[1]);
+        }
     }
 
     /// After the kill is sent, the wait for the leader has an end:
