@@ -1835,8 +1835,10 @@ fn a_before_tool_hook_that_blocks_an_allowed_call_denies_it() {
 
 /// A hook that exits 1 is reported in `hook.ran`, and the tool runs.
 /// The hook says, in fixed words to a file, whether each key variable
-/// is set: the run is handed both keys in its environment, and the
-/// hook says of both that it is not. No environment value is printed.
+/// is set - by `${name+x}`, so a variable set to an empty value is
+/// still set - and the run is handed both keys in its environment, and
+/// the hook says of both that it is not. No environment value is
+/// printed.
 #[test]
 fn an_exit_one_hook_is_reported_the_tool_runs_and_the_keys_are_not_handed_on() {
     let world = sandbox();
@@ -1844,7 +1846,7 @@ fn an_exit_one_hook_is_reported_the_tool_runs_and_the_keys_are_not_handed_on() {
         world.work.join("omatik.toml"),
         r#"[[hooks]]
 event = "before_tool"
-command = "if [ \"$OMATIK_API_KEY\" = \"\" ]; then echo OMATIK_UNSET >> seen.txt; else echo OMATIK_SET >> seen.txt; fi; if [ \"$OPENAI_API_KEY\" = \"\" ]; then echo OPENAI_UNSET >> seen.txt; else echo OPENAI_SET >> seen.txt; fi; exit 1"
+command = "if [ -z \"${OMATIK_API_KEY+x}\" ]; then echo OMATIK_UNSET >> seen.txt; else echo OMATIK_SET >> seen.txt; fi; if [ -z \"${OPENAI_API_KEY+x}\" ]; then echo OPENAI_UNSET >> seen.txt; else echo OPENAI_SET >> seen.txt; fi; exit 1"
 "#,
     )
     .expect("the file is written");
