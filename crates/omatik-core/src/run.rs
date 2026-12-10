@@ -638,9 +638,10 @@ impl Run {
     }
 
     /// The call passed the permission check: the hooks are asked at
-    /// before_tool, the run's cancel flag among them, and a block ends
-    /// the matter before the tool runs, the hook's own reason becoming
-    /// what the model gets, an empty or blank one counting as none. A
+    /// before_tool and are handed the run's cancel flag with the call,
+    /// and a block ends the matter before the tool runs, the hook's own
+    /// reason becoming what the model gets, an empty or blank one
+    /// counting as none. A
     /// cancel seen when the hooks come back ends the call before
     /// anything of the tool follows, and the caller is handed none.
     /// Hooks are never asked about a call the policy denied.
