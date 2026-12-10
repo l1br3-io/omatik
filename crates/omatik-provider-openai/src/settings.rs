@@ -465,6 +465,27 @@ mod tests {
             matches!(error, ProviderError::Config(_)),
             "ftp over the file read as {error:?}"
         );
+
+        // A scheme written in upper case is refused by the scheme check,
+        // with a key set too: it never reaches the plain-http rule,
+        // which looks for lower-case `http://`.
+        let upper = SettingSources {
+            flag: Some("HTTP://127.0.0.1:11434/v1".to_owned()),
+            file: None,
+        };
+        let error = Settings::resolve(
+            &upper,
+            &sources(MODEL_VALUES, &[Level::Flag]),
+            env_of(&[("OMATIK_API_KEY", "a-made-up-key-word")]),
+        )
+        .expect_err("an upper-case scheme is refused");
+        let ProviderError::Config(message) = error else {
+            panic!("an upper-case scheme read as {error:?}");
+        };
+        assert!(
+            message.contains("is not http or https"),
+            "the scheme check refuses it: {message}"
+        );
     }
 
     /// With a key set, a plain http base url to another machine is
