@@ -485,8 +485,9 @@ impl Session {
         // One run id per prompt, the way `run` makes one per run, so
         // the hooks' JSON and the events name the same run. The first
         // prompt uses the agent put together before the banner; every
-        // later prompt assembles again, so the hooks of `omatik.toml`
-        // are read again and run at every prompt.
+        // later prompt puts an agent together again from the text that
+        // was read once, hooks included, so the hooks of `omatik.toml`
+        // run at every prompt.
         let (agent, run_id) = match self.ready.take() {
             Some(ready) => ready,
             None => {
@@ -746,6 +747,16 @@ pub fn serve(
         leave,
     });
     let reads = Arc::new(tokio::sync::Mutex::new(reads_receiver));
+
+    // Each warning of the policy file is one line on standard error,
+    // before the banner, the way `run` writes them; a stream that
+    // cannot take the line is no reason to stop: the warnings are
+    // advisory, and the session goes on.
+    let warnings = file_text
+        .as_ref()
+        .map(|file| file.warnings.as_slice())
+        .unwrap_or(&[]);
+    let _ = crate::run::write_warnings(&mut std::io::stderr(), warnings, request.err_is_terminal);
 
     // The first agent, before the banner: settings that cannot make an
     // agent are a usage error, and no banner is written (question 56).

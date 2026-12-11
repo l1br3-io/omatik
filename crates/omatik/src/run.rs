@@ -191,11 +191,13 @@ pub fn run(
 }
 
 /// Writes each warning of the policy file as one line on `err`,
-/// starting with `omatik: `, each with its line break.
+/// starting with `omatik: `, each with its line break. The chat
+/// session writes its own file's warnings with it, once, before the
+/// banner.
 ///
 /// # Errors
 /// When the writer cannot take a line.
-fn write_warnings<W: std::io::Write>(
+pub(crate) fn write_warnings<W: std::io::Write>(
     err: &mut W,
     warnings: &[String],
     err_is_terminal: bool,

@@ -1375,3 +1375,30 @@ fn with_colors_on_every_escape_sequence_is_one_of_the_session_s_own() {
         "the failure line is red: {transcript:?}"
     );
 }
+
+/// The warnings of the policy file are written once, on standard
+/// error, before the banner, the way `run` writes them.
+#[test]
+fn the_warnings_of_the_policy_file_are_written_once_on_standard_error() {
+    let world = sandbox();
+    std::fs::write(world.work.join("omatik.toml"), "[mcp]\n").expect("the policy file is written");
+    let outcome = harness::run_binary(
+        &["chat", "--model", "test-model"],
+        &[],
+        &world.work,
+        &world.home,
+        b"/quit\n",
+    );
+    assert_eq!(outcome.code, 0, "the session ends");
+    let stderr = String::from_utf8_lossy(&outcome.stderr);
+    assert_eq!(
+        stderr.matches("the mcp table is ignored").count(),
+        1,
+        "the warning is written once: {stderr}"
+    );
+    let stdout = String::from_utf8_lossy(&outcome.stdout);
+    assert!(
+        stdout.starts_with("omatik chat. Type /help for the commands."),
+        "the banner opens the session on the lines: {stdout:?}"
+    );
+}
