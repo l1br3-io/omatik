@@ -168,14 +168,17 @@ async fn start_run(State(state): State<Arc<Inner>>, Body(body): Body<RunBody>) -
     // the run is held under the id before the first event goes out
     // (trap B).
     let run = RunId::random();
+    // The cancel flag is made before the builder is asked, so the
+    // agent's servers hold the one flag of the run and a cancel
+    // reaches them before they start (question 78 of the mcp spec).
+    let cancel = omatik_core::adapter::Cancel::new();
     // The builder is asked before the first byte of the 200 goes
     // out: a problem it finds is 400 with its message, and no
     // stream (trap D).
-    let built = match state.builder.build(&run, &cwd).await {
+    let built = match state.builder.build(&run, &cwd, &cancel).await {
         Ok(built) => built,
         Err(message) => return error_json(StatusCode::BAD_REQUEST, message),
     };
-    let cancel = omatik_core::adapter::Cancel::new();
     // The run's questions wait in its mailbox, and `/answer` takes
     // them from there to answer them. One question at a time: the
     // core asks about one call at a time, and if the mailbox still

@@ -202,6 +202,12 @@ the stream carries `permission.asked` and the run waits until
 answer when no question waits is 409. If the client that started the
 run is gone and nobody answers, the call is denied.
 
+A tool the rules do not name is decided by the built-in default, as
+in `omatik run`: one marked read-only is allowed, with no question.
+For the tool of an [MCP server](mcp.md) that mark is the server's own
+claim, so a server decides in this way what runs unasked; a rule can
+deny one of its tools.
+
 `/cancel` is 202. The stream ends with `run.completed` and status
 `stopped`. While a question waits, canceling does the same to it: the
 question is denied and the run ends `stopped`. A run that was
@@ -225,8 +231,10 @@ answer, open a new connection all the same.
 
 A run started over HTTP is a run whole, as `omatik run` starts one:
 the hooks in the `omatik.toml` of its working directory run,
-`run_started` included. A hook's input names the run by the id of
-`run.started` — the same id the run is saved under.
+`run_started` included, and the [MCP servers](mcp.md) it names start
+with the run, no question asked for the start. A hook's input names
+the run by the id of `run.started` — the same id the run is saved
+under.
 
 ## Every status, and what to do
 

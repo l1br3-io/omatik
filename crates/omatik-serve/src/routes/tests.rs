@@ -53,7 +53,12 @@ struct TestBuilder {
 }
 
 impl AgentBuilder for TestBuilder {
-    fn build(&self, run: &RunId, cwd: &Path) -> BoxFut<'static, Result<BuiltAgent, String>> {
+    fn build(
+        &self,
+        run: &RunId,
+        cwd: &Path,
+        _cancel: &omatik_core::adapter::Cancel,
+    ) -> BoxFut<'static, Result<BuiltAgent, String>> {
         let address = self.address;
         let cwd = cwd.to_path_buf();
         let step = self
@@ -195,7 +200,12 @@ async fn start_refusing(message: &'static str) -> World {
 struct RefusingBuilder(&'static str);
 
 impl AgentBuilder for RefusingBuilder {
-    fn build(&self, _run: &RunId, _cwd: &Path) -> BoxFut<'static, Result<BuiltAgent, String>> {
+    fn build(
+        &self,
+        _run: &RunId,
+        _cwd: &Path,
+        _cancel: &omatik_core::adapter::Cancel,
+    ) -> BoxFut<'static, Result<BuiltAgent, String>> {
         Box::pin(std::future::ready(Err(self.0.to_owned())))
     }
 }

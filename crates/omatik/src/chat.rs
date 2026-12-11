@@ -451,8 +451,11 @@ struct Session {
     conversation: Vec<Message>,
     /// The run the next one resumes, whatever way the last ended.
     last_run: Option<RunId>,
-    /// The agent put together before the banner, for the first prompt.
-    ready: Option<(Agent, RunId)>,
+    /// The agent put together before the banner, for the first prompt,
+    /// with the run's id and the cancel flag it was put together with:
+    /// the flag is the first prompt's own, so a cancel reaches the
+    /// servers it holds (question 78 of the mcp spec).
+    ready: Option<(Agent, RunId, Cancel)>,
     /// The chain the flags asked for, read back before the loop: the
     /// run to begin at and the conversation it ended with. An error is
     /// the one line the session says about it, and the session goes on
@@ -529,8 +532,16 @@ impl Session {
         // this run, and is not mistaken for a stop at the prompt line.
         // The run's question signal is at the gate with it, so a stop
         // that lands at any point of the run — before a question is
-        // written included — reaches it.
-        let cancel = Cancel::new();
+        // written included — reaches it. The flag is the one the
+        // agent was put together with: the first prompt takes the one
+        // the pre-banner agent holds, a later prompt makes a fresh one
+        // for the agent it assembles here, so a cancel reaches the
+        // servers before they start (question 78 of the mcp spec).
+        let ready = self.ready.take();
+        let cancel = match &ready {
+            Some((_, _, cancel)) => cancel.clone(),
+            None => Cancel::new(),
+        };
         let (stop_ask, stop_asked) = tokio::sync::watch::channel(false);
         *self.shared.gate.lock().expect("the gate lock holds") = RunGate {
             cancel: Some(cancel.clone()),
@@ -542,8 +553,8 @@ impl Session {
         // later prompt puts an agent together again from the text that
         // was read once, hooks included, so the hooks of `omatik.toml`
         // run at every prompt.
-        let (agent, run_id) = match self.ready.take() {
-            Some(ready) => ready,
+        let (agent, run_id) = match ready {
+            Some((agent, run_id, _)) => (agent, run_id),
             None => {
                 let run_id = RunId::random();
                 let sink: Box<dyn EventSink> = Box::new(self.sink());
@@ -554,6 +565,7 @@ impl Session {
                     self.environment.clone(),
                     &run_id,
                     &[],
+                    cancel.clone(),
                 ) {
                     Ok(agent) => (agent, run_id),
                     Err(error) => {
@@ -818,9 +830,13 @@ pub fn serve(
     // agent are a usage error, and no banner is written (question 56).
     // Its sink is the session's own (design A of the chunk: the sinks
     // are the caller's to give, and `serve` will use this same door),
-    // and its run id is the first prompt's.
+    // and its run id is the first prompt's. Its cancel flag goes with
+    // it, kept with the ready agent: the first prompt's run uses that
+    // one, so a cancel reaches the servers before they start
+    // (question 78 of the mcp spec).
     let prices = settings::prices(&file_settings);
     let run_id = RunId::random();
+    let cancel = Cancel::new();
     let sink: Box<dyn EventSink> = Box::new(ChatSink {
         inner: session_sink(&router, request.out_is_terminal, prices),
     });
@@ -831,6 +847,7 @@ pub fn serve(
         environment.clone(),
         &run_id,
         &[],
+        cancel.clone(),
     )?;
 
     // The chain the flags ask for, read back the way `run` reads it
@@ -889,7 +906,7 @@ pub fn serve(
         usage: SessionUsage::default(),
         conversation: Vec::new(),
         last_run: None,
-        ready: Some((agent, run_id)),
+        ready: Some((agent, run_id, cancel)),
         begin_chain,
     };
     let code = runtime.block_on(session.run(leave_receiver));

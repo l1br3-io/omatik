@@ -13,10 +13,13 @@
 //! `omatik-instructions`'s piece, over the run's working directory; and
 //! the turn limit is the settings' number.
 //!
-//! `mcp` is not here yet: it adds its piece inside this function
-//! later, and touches nothing else in this crate for it.
+//! `mcp` adds its piece here: the `[[mcp.servers]]` tables of the
+//! same file are read by the mcp crate, its piece is built with the
+//! same filtered environment the tools' commands get and the run's
+//! working directory, and one `Tools` piece carries the built-in
+//! tools and the servers' together.
 
-use omatik_core::adapter::{EventSink, Policy};
+use omatik_core::adapter::{Cancel, EventSink, Policy};
 use omatik_core::run::{Adapters, RunId};
 use omatik_core::secrets::Secrets;
 use omatik_provider_openai::ProviderError;
@@ -42,6 +45,11 @@ pub enum AssembleError {
     /// A hook of `omatik.toml` breaks one of its checks.
     #[error(transparent)]
     Hooks(#[from] omatik_hooks::HooksError),
+    /// A server of `omatik.toml` breaks one of its checks. Only in a
+    /// build with the `mcp` feature.
+    #[cfg(feature = "mcp")]
+    #[error(transparent)]
+    Mcp(#[from] omatik_mcp::ServerError),
     /// The store could not open at the home directory.
     #[error(transparent)]
     Store(#[from] StoreError),
@@ -60,15 +68,86 @@ pub struct Agent {
     pub secrets: Secrets,
 }
 
+/// The tools of a run: the built-in tools and, in a build with the
+/// `mcp` feature, the tools of the servers the run started. One piece,
+/// because the core's `Tools` slot takes one.
+struct CombinedTools {
+    /// The four built-in tools, in the run's working directory.
+    built_in: Builtin,
+    /// The servers' piece. It exists whenever this build has `mcp` at
+    /// all, and `assemble` always fills it: with an empty table when
+    /// `omatik.toml` names no server, so there is no `None` case to
+    /// reach.
+    #[cfg(feature = "mcp")]
+    mcp: omatik_mcp::Mcp,
+}
+
+impl omatik_core::adapter::Tools for CombinedTools {
+    /// Getting ready asks both lists and joins them: the tools, and
+    /// one problem per server that would not start. The built-in tools
+    /// are always ready, so their list is asked first only for the
+    /// order of the problems.
+    fn ready(&self) -> omatik_core::adapter::BoxFut<'static, omatik_core::adapter::ToolsReady> {
+        // In a build with `mcp` this block is the body's last
+        // expression and the run below is compiled out; in the light
+        // build the block is compiled out and the run is all there is.
+        #[cfg(feature = "mcp")]
+        {
+            let built_in = self.built_in.ready();
+            let mcp = self.mcp.ready();
+            Box::pin(async move {
+                let mut built = built_in.await;
+                let mcp_ready = mcp.await;
+                built.tools.extend(mcp_ready.tools);
+                built.problems.extend(mcp_ready.problems);
+                built
+            })
+        }
+        #[cfg(not(feature = "mcp"))]
+        self.built_in.ready()
+    }
+
+    /// Whether the tool is read-only. A name that starts with
+    /// `mcp__` belongs to the servers' list, and it is asked first;
+    /// no built-in tool's name can start with it, so the order cannot
+    /// change an answer.
+    fn read_only(&self, name: &str) -> bool {
+        #[cfg(feature = "mcp")]
+        if name.starts_with("mcp__") {
+            return self.mcp.read_only(name);
+        }
+        self.built_in.read_only(name)
+    }
+
+    /// Runs one call. A name that starts with `mcp__` goes to the
+    /// servers' list - asked first, for the same reason as above; when
+    /// no server offers the tool, that list's own error says so. Every
+    /// other name goes to the built-in tools.
+    fn run(
+        &self,
+        request: &omatik_core::adapter::CallRequest,
+        cancel: omatik_core::adapter::Cancel,
+    ) -> omatik_core::adapter::BoxFut<'static, omatik_core::adapter::ToolOutcome> {
+        #[cfg(feature = "mcp")]
+        if request.tool.starts_with("mcp__") {
+            return self.mcp.run(request, cancel);
+        }
+        self.built_in.run(request, cancel)
+    }
+}
+
 /// Puts an agent together from the resolved settings, the policy file
 /// the settings read (when there is one), the sink the run's events go
 /// to, the environment `main` read at the edge, the run's id, which
-/// the hooks' JSON carries, and the extra values to mask everywhere
-/// the run writes. The sink is the caller's to give: `run` hands the
+/// the hooks' JSON carries, the extra values to mask everywhere
+/// the run writes, and the run's cancel flag, which the servers' piece
+/// holds so a cancel reaches it before the servers start (question 78
+/// of the mcp spec). The sink is the caller's to give: `run` hands the
 /// one text or JSON mode hands today on the standard streams, and the
 /// chat session hands its own on its lines. The extra values are what
 /// the caller holds that no setting named — `serve` hands its own
-/// token, `run` and the chat hand none. Nothing is started before the
+/// token, `run` and the chat hand none. One flag for one run, from
+/// before the servers start to the end. Nothing is started before the
 /// provider's own settings are known to be usable.
 ///
 /// # Errors
@@ -84,6 +163,9 @@ pub fn assemble(
     environment: Vec<(String, String)>,
     run: &RunId,
     extra_secrets: &[String],
+    // The light build holds no servers, so the flag has no reader
+    // there; the attribute keeps the parameter name in both shapes.
+    #[cfg_attr(not(feature = "mcp"), allow(unused_variables))] cancel: Cancel,
 ) -> Result<Agent, AssembleError> {
     // The provider's own settings, resolved once more for their checks:
     // the winners of the order are handed over as the flag level, so no
@@ -135,6 +217,17 @@ pub fn assemble(
         None => omatik_hooks::HookList::default(),
     };
 
+    // The servers' tools, out of the same text. With no
+    // `[[mcp.servers]]` table there are none; a mistake in one is an
+    // error here, before anything is opened or started. Nothing is
+    // started at the assembly: the servers start when the run asks the
+    // piece to get ready.
+    #[cfg(feature = "mcp")]
+    let server_list = match policy_file {
+        Some(file) => omatik_mcp::ServerList::parse(&file.text)?,
+        None => omatik_mcp::ServerList::default(),
+    };
+
     // The store at the home directory.
     let store = SessionStore::open(&settings.home)?;
 
@@ -156,8 +249,32 @@ pub fn assemble(
         }
     }
     let filtered_environment = command_environment(environment.clone(), key_variable, &stripped);
-    let tools =
+    let built_in =
         Builtin::new(&settings.working_directory).with_environment(filtered_environment.clone());
+
+    // The servers' piece, with the same filtered environment the
+    // built-in tools get and the run's working directory (question 70
+    // of the mcp spec). The bounds are the spec's: 30 seconds for a
+    // server's handshake and for its listing, 120 seconds for one
+    // call, as a `shell` call has. The run's cancel flag goes with
+    // them: a cancel while a server is still starting ends the wait at
+    // once (question 78).
+    #[cfg(feature = "mcp")]
+    let mcp = omatik_mcp::Mcp::new(
+        server_list,
+        filtered_environment.clone(),
+        std::time::Duration::from_secs(30),
+        std::time::Duration::from_secs(120),
+        settings.working_directory.clone(),
+        cancel.clone(),
+    );
+
+    // One `Tools` for both lists: the built-in tools and the servers'.
+    let tools = CombinedTools {
+        built_in,
+        #[cfg(feature = "mcp")]
+        mcp,
+    };
 
     // The hooks adapter, with the same filtered environment the `shell`
     // tool gets, the run's id for its JSON, and the run's working
@@ -346,6 +463,111 @@ mod tests {
         }
     }
 
+    /// The one piece that holds both lists, in a build with `mcp`,
+    /// built by hand: the built-in tools of a directory of the test's
+    /// own, and the servers' piece over an empty table.
+    #[cfg(feature = "mcp")]
+    fn a_combined(dir: &TestDir) -> super::CombinedTools {
+        super::CombinedTools {
+            built_in: omatik_tools::Builtin::new(dir.path()),
+            mcp: omatik_mcp::Mcp::new(
+                omatik_mcp::ServerList::parse("").expect("an empty table parses"),
+                Vec::new(),
+                std::time::Duration::from_secs(10),
+                std::time::Duration::from_secs(10),
+                dir.path(),
+                omatik_core::adapter::Cancel::new(),
+            ),
+        }
+    }
+
+    /// A call the tests hand a piece.
+    #[cfg(feature = "mcp")]
+    fn a_call(tool: &str, arguments: serde_json::Value) -> CallRequest {
+        CallRequest {
+            call: "call_1".to_owned(),
+            tool: tool.to_owned(),
+            arguments: arguments.as_object().cloned().unwrap_or_default(),
+        }
+    }
+
+    /// The piece's four lists, each behind its own gate of the code.
+    #[cfg(feature = "mcp")]
+    mod combined {
+        use super::{TestDir, a_call, a_combined, wait};
+        use omatik_core::adapter::{Cancel, Tools as _};
+
+        /// Getting ready with no server lists the four built-in tools
+        /// and brings no problem.
+        #[test]
+        fn getting_ready_with_no_server_lists_the_built_in_tools_alone() {
+            let dir = TestDir::new();
+            let piece = a_combined(&dir);
+            let ready = wait(piece.ready());
+            assert!(
+                ready.problems.is_empty(),
+                "no problems: {:?}",
+                ready.problems
+            );
+            let names: Vec<&str> = ready.tools.iter().map(|spec| spec.name.as_str()).collect();
+            assert_eq!(
+                names,
+                ["read_file", "write_file", "edit_file", "shell"],
+                "the four built-in tools, and nothing of a server"
+            );
+        }
+
+        /// `read_only` asks the list that names the tool: the built-in
+        /// names answer as the built-in list says, and a name that
+        /// starts with `mcp__` is not read-only when no server offers
+        /// it.
+        #[test]
+        fn read_only_asks_the_list_that_names_the_tool() {
+            let dir = TestDir::new();
+            let piece = a_combined(&dir);
+            assert!(piece.read_only("read_file"), "the built-in mark");
+            assert!(!piece.read_only("write_file"), "the built-in mark");
+            assert!(
+                !piece.read_only("mcp__docs__search"),
+                "no server offers it, so it is not read-only"
+            );
+        }
+
+        /// A call of a server's tool with no server ends with the
+        /// servers' piece's own words, and no output.
+        #[test]
+        fn a_call_of_a_servers_tool_with_no_server_is_the_servers_error() {
+            let dir = TestDir::new();
+            let piece = a_combined(&dir);
+            let outcome = wait(piece.run(
+                &a_call("mcp__docs__search", serde_json::json!({"query":"x"})),
+                Cancel::new(),
+            ));
+            assert_eq!(
+                outcome.error.as_deref(),
+                Some("no server offers the tool `mcp__docs__search`"),
+                "the servers' piece's own words: {outcome:?}"
+            );
+            assert_eq!(outcome.output, "", "no output beside the error");
+        }
+
+        /// A call of a built-in tool goes to the built-in list: a file
+        /// of the test's own comes back numbered.
+        #[test]
+        fn a_call_of_a_built_in_tool_goes_to_the_built_in_list() {
+            let dir = TestDir::new();
+            std::fs::write(dir.path().join("notes.txt"), "alpha\nbeta\n")
+                .expect("the test's file is written");
+            let piece = a_combined(&dir);
+            let outcome = wait(piece.run(
+                &a_call("read_file", serde_json::json!({"path":"notes.txt"})),
+                Cancel::new(),
+            ));
+            assert_eq!(outcome.error, None, "the call ran: {outcome:?}");
+            assert_eq!(outcome.output, "1: alpha\n2: beta\n");
+        }
+    }
+
     /// No model anywhere is an error at the settings: resolve refuses,
     /// so assemble is never reached and nothing is started. The check
     /// is the refusal itself; that nothing starts follows from where
@@ -394,6 +616,7 @@ mod tests {
             environment,
             &a_run_id(),
             &[],
+            omatik_core::adapter::Cancel::new(),
         )
         .expect("the agent is built");
         let tools = &agent.adapters.tools;
@@ -455,6 +678,7 @@ mod tests {
             environment,
             &a_run_id(),
             &[],
+            omatik_core::adapter::Cancel::new(),
         )
         .expect("the agent is built");
         assert_eq!(agent.secrets.mask("a-long-key-value"), "***", "the key");
@@ -484,6 +708,7 @@ mod tests {
             Vec::new(),
             &a_run_id(),
             &[],
+            omatik_core::adapter::Cancel::new(),
         )
         .expect("the agent is built");
         assert!(agent.adapters.policy.is_none(), "no policy adapter");
@@ -506,6 +731,7 @@ mod tests {
             Vec::new(),
             &a_run_id(),
             &[],
+            omatik_core::adapter::Cancel::new(),
         )
         .expect("the agent is built");
         let policy = agent
@@ -544,6 +770,7 @@ mod tests {
             Vec::new(),
             &a_run_id(),
             &[],
+            omatik_core::adapter::Cancel::new(),
         ) {
             Err(error) => error,
             Ok(_) => panic!("the provider refuses the base url"),
@@ -566,6 +793,7 @@ mod tests {
             environment,
             &a_run_id(),
             &[],
+            omatik_core::adapter::Cancel::new(),
         ) {
             Err(error) => error,
             Ok(_) => panic!("a mistake in a hook is an error"),
@@ -597,6 +825,7 @@ mod tests {
             environment,
             &a_run_id(),
             std::slice::from_ref(&serve_token),
+            omatik_core::adapter::Cancel::new(),
         )
         .expect("the agent is built");
         assert_eq!(

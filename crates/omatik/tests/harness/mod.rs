@@ -213,6 +213,40 @@ pub fn run_binary(
     run_binary_with_environment(args, &environment, work, stdin)
 }
 
+/// Kills the process ids it holds, when it drops: a red run's
+/// clean-up, so no test leaves a server or its sleeper behind. The
+/// kill is `/bin/kill -s KILL`, by the pid the test took from a spawn
+/// or from a log, never from `ps`.
+///
+/// Both helpers of this pair serve the tests of the `mcp` shape only,
+/// so they are compiled only there: the light build has no servers,
+/// and their names would be dead weight in it.
+#[cfg(feature = "mcp")]
+pub struct KillOnDrop(pub Vec<i32>);
+
+#[cfg(feature = "mcp")]
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        for pid in &self.0 {
+            let _ = std::process::Command::new("/bin/kill")
+                .args(["-s", "KILL", &pid.to_string()])
+                .status();
+        }
+    }
+}
+
+/// Whether the process is there: asked by signal 0, which changes
+/// nothing. A child the test's own process spawned still answers as a
+/// zombie until its runtime reaps it, so a gone check that looks at
+/// such a child waits on the runtime that owns it.
+#[cfg(feature = "mcp")]
+pub fn a_process_is_alive(pid: i32) -> bool {
+    std::process::Command::new("/bin/kill")
+        .args(["-0", &pid.to_string()])
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
 /// Starts the binary and hands it back running, with the environment
 /// run_binary builds and the bytes of standard input written and
 /// closed. A test that signals the child takes this one, waits for it

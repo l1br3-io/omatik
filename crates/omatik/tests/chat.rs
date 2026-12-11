@@ -1180,6 +1180,150 @@ fn a_stop_while_the_model_holds_its_answer_ends_the_run_stopped() {
     );
 }
 
+/// A stop while a server is still starting ends the run `stopped`
+/// within a bound of its own (question 78), not after the handshake's
+/// whole limit. The fake server is in its `hang` mode; the prompt is
+/// the first one, whose run uses the agent put together before the
+/// banner, so the flag the stop has to reach is that agent's own.
+///
+/// A build that knows the servers: the light build ignores the table,
+/// no server starts, and the stop would have nothing to end.
+#[cfg(feature = "mcp")]
+#[test]
+fn a_stop_while_a_server_is_starting_ends_the_run_stopped() {
+    let world = sandbox();
+    let server = start_server();
+    // The model holds its answer long past the test's end: the only
+    // wait a stop has to end is the server's start.
+    server.script(ScriptedResponse {
+        before: Duration::from_secs(600),
+        abort: false,
+        status: 200,
+        headers: vec![("content-type".to_owned(), "text/event-stream".to_owned())],
+        body: vec![Piece {
+            delay: Duration::ZERO,
+            bytes: b"data: {\"choices\":[{\"delta\":{\"content\":\"late\"}}]}\n\n".to_vec(),
+        }],
+    });
+    // The fake server, in the sandbox's omatik.toml before the session
+    // starts: the pre-banner agent puts the servers together. The
+    // table is written with the toml crate, the way the run tests
+    // write theirs, because a path spelled with Rust's `{:?}` escapes
+    // what TOML does not read.
+    let script = world.work.join("fake-mcp.sh");
+    std::fs::write(&script, omatik_mcp::testing::script_text()).expect("the MCP script is written");
+    let log = world.work.join("mcp-requests.log");
+    let mut mcp = toml::Table::new();
+    let mut server_table = toml::Table::new();
+    server_table.insert("name".into(), "docs".into());
+    server_table.insert("command".into(), "/bin/sh".into());
+    server_table.insert(
+        "args".into(),
+        toml::Value::Array(vec![
+            script.display().to_string().into(),
+            log.display().to_string().into(),
+            "hang".into(),
+        ]),
+    );
+    mcp.insert(
+        "servers".into(),
+        toml::Value::Array(vec![server_table.into()]),
+    );
+    let mut root = toml::Table::new();
+    root.insert("mcp".into(), mcp.into());
+    let mut file_text = std::fs::read_to_string(world.work.join("omatik.toml")).unwrap_or_default();
+    file_text.push('\n');
+    file_text.push_str(&toml::to_string(&root).expect("the server table serializes"));
+    std::fs::write(world.work.join("omatik.toml"), file_text)
+        .expect("the sandbox's omatik.toml is written");
+
+    let lines = TestLines::new();
+    let (stop, stop_in) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let request = a_request(
+        lines.clone(),
+        Some(stop_in),
+        Some("test-model".to_owned()),
+        None,
+    );
+    let done = serve_soon(request, world.work.clone(), environment(&world, &server));
+    lines.feed("say something");
+
+    // The script's own id and the sleeper's, as `hang` writes them:
+    // the stop goes once they are there, and the two are what the
+    // gone check below looks at.
+    let started_log = Instant::now();
+    let pids = loop {
+        if let Ok(written) = std::fs::read_to_string(&log) {
+            let log_lines: Vec<&str> = written.lines().collect();
+            if log_lines.len() >= 2 {
+                let script_pid: i32 = log_lines[0].trim().parse().expect("the script's id");
+                let sleeper: i32 = log_lines[1].trim().parse().expect("the sleeper's id");
+                break (script_pid, sleeper);
+            }
+        }
+        assert!(
+            Instant::now() < started_log + Duration::from_secs(15),
+            "the two process ids were never written"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    // Guards on both, so a red run leaves nothing behind.
+    let _cleanup = harness::KillOnDrop(vec![pids.0, pids.1]);
+
+    // The stop, one and a half seconds after the ids are in the log.
+    std::thread::sleep(Duration::from_millis(1500));
+    stop.send(()).expect("the stop feed is open");
+
+    // "the run was stopped." within five seconds of the stop: the
+    // wait the stop ends is the server's start, not the handshake's
+    // whole limit. This is `wait_for` with a bound of its own.
+    let started = Instant::now();
+    while !lines.transcript().contains("the run was stopped.") {
+        if let Ok(result) = done.try_recv() {
+            panic!(
+                "the session ended without ever writing the line: {result:?}; {:?}",
+                lines.transcript()
+            );
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the session did not say the run was stopped within the bound: {:?}; {:?}",
+            started.elapsed(),
+            lines.transcript()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // Both processes are gone: the run's end killed the group. The
+    // session's own runtime lives while the session is at its
+    // prompt, so the child the piece spawned is reaped there.
+    let started = Instant::now();
+    loop {
+        let script_alive = harness::a_process_is_alive(pids.0);
+        let sleeper_alive = harness::a_process_is_alive(pids.1);
+        if !script_alive && !sleeper_alive {
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "a process is still there: script {} alive: {}, sleeper {} alive: {}, after {:?}",
+            pids.0,
+            script_alive,
+            pids.1,
+            sleeper_alive,
+            started.elapsed()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    lines.feed("/quit");
+    assert_eq!(the_code(done), 0, "the session ends");
+    let files = session_files(&world);
+    let stopped = std::fs::read_to_string(&files[0]).expect("the session is readable");
+    assert!(
+        stopped.contains(r#""status":"stopped""#),
+        "the run ended stopped: {stopped}"
+    );
+}
+
 /// A stop with no run going ends the session with 130.
 #[test]
 fn a_stop_with_no_run_going_ends_the_session_with_130() {
@@ -1479,6 +1623,12 @@ fn with_colors_on_every_escape_sequence_is_one_of_the_session_s_own() {
 
 /// The warnings of the policy file are written once, on standard
 /// error, before the banner, the way `run` writes them.
+///
+/// The light build is the one build with a warning to write: a build
+/// that knows the servers reads the table and warns of nothing. `just
+/// check` runs the default build and all features, so this test runs
+/// only by hand, with `--no-default-features`.
+#[cfg(not(feature = "mcp"))]
 #[test]
 fn the_warnings_of_the_policy_file_are_written_once_on_standard_error() {
     let world = sandbox();
@@ -1496,6 +1646,34 @@ fn the_warnings_of_the_policy_file_are_written_once_on_standard_error() {
         stderr.matches("the mcp table is ignored").count(),
         1,
         "the warning is written once: {stderr}"
+    );
+    let stdout = String::from_utf8_lossy(&outcome.stdout);
+    assert!(
+        stdout.starts_with("omatik chat. Type /help for the commands."),
+        "the banner opens the session on the lines: {stdout:?}"
+    );
+}
+
+/// In a build that knows the servers, a `[mcp]` table in the policy
+/// file is known and gives no warning: the session's standard error
+/// names no mcp table, and the banner opens the session as usual.
+#[cfg(feature = "mcp")]
+#[test]
+fn an_mcp_table_in_chat_gives_no_warning() {
+    let world = sandbox();
+    std::fs::write(world.work.join("omatik.toml"), "[mcp]\n").expect("the policy file is written");
+    let outcome = harness::run_binary(
+        &["chat", "--model", "test-model"],
+        &[],
+        &world.work,
+        &world.home,
+        b"/quit\n",
+    );
+    assert_eq!(outcome.code, 0, "the session ends");
+    let stderr = String::from_utf8_lossy(&outcome.stderr);
+    assert!(
+        !stderr.contains("mcp table"),
+        "no line names the mcp table: {stderr}"
     );
     let stdout = String::from_utf8_lossy(&outcome.stdout);
     assert!(

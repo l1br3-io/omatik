@@ -197,13 +197,17 @@ pub struct ServeParts {
 /// stream.
 pub trait AgentBuilder: Send + Sync {
     /// Builds the agent for the run `run` in the working directory
-    /// `cwd`. The `Err` text is the message the 400 carries: what
+    /// `cwd`, with the run's cancel flag, made before the builder is
+    /// asked, so the agent's servers hold the one flag of the run and
+    /// a cancel reaches them before they start (question 78 of the
+    /// mcp spec). The `Err` text is the message the 400 carries: what
     /// went wrong before the run could start (no model set, a broken
     /// `omatik.toml`).
     fn build(
         &self,
         run: &RunId,
         cwd: &std::path::Path,
+        cancel: &omatik_core::adapter::Cancel,
     ) -> BoxFut<'static, Result<BuiltAgent, String>>;
 }
 
@@ -670,6 +674,7 @@ mod tests {
             &self,
             _run: &omatik_core::run::RunId,
             _cwd: &std::path::Path,
+            _cancel: &omatik_core::adapter::Cancel,
         ) -> BoxFut<'static, Result<BuiltAgent, String>> {
             Box::pin(std::future::ready(Err(
                 "no test of this module builds an agent".to_owned(),

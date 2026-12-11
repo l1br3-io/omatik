@@ -20,6 +20,10 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use harness::{ScriptedResponse, run_binary, sandbox, spawn_binary, start_server};
+// The two helpers of the mcp shape's cancel-route test, used by it
+// alone, so they are imported only where it exists.
+#[cfg(feature = "mcp")]
+use harness::{KillOnDrop, a_process_is_alive};
 use omatik_serve::tcp::Client;
 
 /// The bound on one wait of these tests: the listening line, a whole
@@ -990,4 +994,132 @@ fn a_first_ctrl_c_cancels_two_runs_and_the_command_ends_130() {
             "{name} run's own end"
         );
     }
+}
+
+/// Question 78, over HTTP: the cancel route ends a run whose server
+/// is still starting. The model holds its answer, the fake server is
+/// in its `hang` mode, and `POST /v1/runs/<run id>/cancel` goes one
+/// and a half seconds after the sleeper's id is in the log. The
+/// stream ends `stopped` within five seconds (the red is the handshake
+/// limit that ignores the cancel), and the server and its sleeper are
+/// gone. No test of this file posts the cancel route but this one.
+///
+/// A build that knows the servers: the light build ignores the table,
+/// no server starts, and the run would wait on nothing to cancel.
+#[cfg(feature = "mcp")]
+#[test]
+fn a_cancel_route_ends_a_run_whose_server_is_starting() {
+    let world = World::start();
+    // The model holds its answer long past the test's end: the only
+    // wait a cancel has to end is the server's start.
+    world.model.script(ScriptedResponse {
+        before: std::time::Duration::from_secs(600),
+        abort: false,
+        status: 200,
+        headers: vec![("content-type".to_owned(), "text/event-stream".to_owned())],
+        body: vec![harness::Piece {
+            delay: std::time::Duration::ZERO,
+            bytes: b"data: {\"choices\":[{\"delta\":{\"content\":\"late\"}}]}\n\n".to_vec(),
+        }],
+    });
+    // The fake server, in the run's working directory's omatik.toml.
+    let script = world.sandbox.work.join("fake-mcp.sh");
+    std::fs::write(&script, omatik_mcp::testing::script_text()).expect("the MCP script is written");
+    let log = world.sandbox.work.join("mcp-requests.log");
+    let table = format!(
+        "\n[[mcp.servers]]\nname = \"docs\"\ncommand = \"/bin/sh\"\nargs = [{script:?}, {log:?}, \"hang\"]\n",
+        script = script.display(),
+        log = log.display(),
+    );
+    let mut toml_text =
+        std::fs::read_to_string(world.sandbox.work.join("omatik.toml")).unwrap_or_default();
+    toml_text.push_str(&table);
+    std::fs::write(world.sandbox.work.join("omatik.toml"), toml_text)
+        .expect("the omatik.toml is written");
+
+    let mut child = world.serve(&[], &[]);
+    let lines = StderrLines::start(&mut child.child);
+    let address = listening_line(&lines);
+
+    let mut client = connect_client(address);
+    assert_eq!(
+        start_run(&mut client, None, r#"{"prompt":"Say hello."}"#).status(),
+        200
+    );
+    let started = read_until_kind(&mut client, "run.started");
+    let run = started
+        .first()
+        .expect("run.started is first")
+        .json()
+        .get("run")
+        .and_then(serde_json::Value::as_str)
+        .expect("run.started names the run")
+        .to_owned();
+
+    // The script's own id and the sleeper's, as `hang` writes them.
+    // Guards on both and on nothing of the server's own: the serve
+    // child ends by its wrapper and the interrupt below.
+    let started_log = Instant::now();
+    let pids = loop {
+        if let Ok(written) = std::fs::read_to_string(&log) {
+            let lines: Vec<&str> = written.lines().collect();
+            if lines.len() >= 2 {
+                let script: i32 = lines[0].trim().parse().expect("the script's id");
+                let sleeper: i32 = lines[1].trim().parse().expect("the sleeper's id");
+                break (script, sleeper);
+            }
+        }
+        assert!(
+            started_log.elapsed() < WAIT_BOUND,
+            "the two process ids were never written"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let _cleanup = KillOnDrop(vec![pids.0, pids.1]);
+
+    // The cancel route, one and a half seconds after the ids, on a
+    // connection of its own: the stream holds the first one.
+    std::thread::sleep(Duration::from_millis(1500));
+    let mut cancel_client = connect_client(address);
+    let head = cancel_client
+        .request("POST", &format!("/v1/runs/{run}/cancel"), None, None, None)
+        .expect("the head of the cancel is read");
+    assert_eq!(head.status(), 202, "the cancel is taken");
+
+    // The stream ends `stopped`, within five seconds (the red is the
+    // handshake limit, which the cancel does not reach).
+    let started = Instant::now();
+    let mut events = Vec::new();
+    while let Some(line) = client.body_line().expect("the stream is read") {
+        if line.starts_with("data: ") {
+            events.push(line);
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the stream did not end within the bound: {:?}",
+            started.elapsed()
+        );
+    }
+    assert!(
+        events
+            .iter()
+            .any(|data| data.contains("\"status\":\"stopped\"")),
+        "the run ended stopped: {events:?}"
+    );
+
+    // The server and its sleeper are gone: the run's end killed the
+    // group.
+    let started = Instant::now();
+    loop {
+        if !a_process_is_alive(pids.0) && !a_process_is_alive(pids.1) {
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the server and its sleeper did not end"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    interrupt_and_wait(&mut child.child);
 }

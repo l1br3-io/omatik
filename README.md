@@ -17,3 +17,4 @@ The agent works on a codebase through built-in tools (read a file, write or edit
 - [Hooks](docs/hooks.md) — your own scripts at the four moments of a run: what a hook is given, what its exit code means, and its time limit.
 - [The chat](docs/chat.md) — `omatik chat`: the session line by line, the question and its three answers, the commands, and Ctrl-C.
 - [The serve](docs/serve.md) — `omatik serve`: the routes a client drives runs over, the stream of events, the token and where it listens.
+- [MCP servers](docs/mcp.md) — extra tools from MCP servers named in `omatik.toml`: how to name one, how its tools appear and are permitted, and when it runs and ends.

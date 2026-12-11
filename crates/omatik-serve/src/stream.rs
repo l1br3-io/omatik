@@ -239,6 +239,7 @@ mod tests {
             &self,
             _run: &omatik_core::run::RunId,
             _cwd: &std::path::Path,
+            _cancel: &omatik_core::adapter::Cancel,
         ) -> BoxFut<'static, Result<crate::BuiltAgent, String>> {
             Box::pin(std::future::ready(Err(
                 "no test of this module builds an agent".to_owned(),
@@ -440,6 +441,7 @@ mod tests {
                 &self,
                 _run: &omatik_core::run::RunId,
                 _cwd: &std::path::Path,
+                _cancel: &omatik_core::adapter::Cancel,
             ) -> omatik_core::adapter::BoxFut<'static, Result<crate::BuiltAgent, String>>
             {
                 Box::pin(std::future::ready(Err(

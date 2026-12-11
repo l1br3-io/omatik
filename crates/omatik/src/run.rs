@@ -148,8 +148,12 @@ pub fn run(
 
     // The run's id is made once, before the agent is put together, and
     // handed to both the hooks' JSON and the run itself, so a hook sees
-    // the id the run's events carry.
+    // the id the run's events carry. The cancel flag is made before
+    // the agent too, and is the one flag of the whole run: the servers
+    // the agent holds get it, so a cancel while a server is still
+    // starting ends their wait at once (question 78 of the mcp spec).
     let run_id = RunId::random();
+    let cancel = Cancel::new();
     let agent = {
         // Each warning of the policy file is one line on standard
         // error, before the run's first event; every usage error above
@@ -182,6 +186,7 @@ pub fn run(
             environment,
             &run_id,
             &[],
+            cancel.clone(),
         )?
     };
     let (conversation, resumed) = resumed
@@ -194,6 +199,7 @@ pub fn run(
         conversation,
         resumed,
         run_id,
+        cancel,
     )
 }
 
@@ -302,6 +308,7 @@ fn run_agent(
     conversation: Vec<Message>,
     resumed: Option<RunId>,
     run: RunId,
+    cancel: Cancel,
 ) -> Result<ExitCode, RunError> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -310,8 +317,9 @@ fn run_agent(
     // The interrupt: the first Ctrl-C sets the cancel flag, so the run
     // ends stopped at its next step; a second one ends the process at
     // once. The watcher lives on the run's runtime and goes with it,
-    // and this command's run is the target it is handed.
-    let cancel = Cancel::new();
+    // and this command's run is the target it is handed. The flag is
+    // the one the agent was put together with, so a cancel reaches the
+    // servers before they start (question 78 of the mcp spec).
     watch_interrupt(&runtime, Arc::new(RunTarget(cancel.clone())));
     let output = runtime.block_on(omatik_core::run::run(RunInput {
         adapters: agent.adapters,
@@ -374,10 +382,14 @@ pub(crate) fn watch_interrupt(
         interrupt.recv().await;
         target.interrupt();
         // The second Ctrl-C ends the process at once, with the exit
-        // code of an interrupted run. It has no test: nothing in this
-        // build ignores a cancel for long, so the path cannot be
-        // reached in a test. It is read at review and is on the
-        // findings list.
+        // code of an interrupted run. It has no test: every wait of
+        // this build watches the flag — a model turn (the provider
+        // selects against it), a hook and a shell call and a server's
+        // call (each ends on the flag), and a server's start (the mcp
+        // piece's ready watches it, question 78) — so the first
+        // Ctrl-C ends the run within a poll slice, and the path
+        // cannot be reached in a test. It is read at review and is on
+        // the findings list.
         interrupt.recv().await;
         std::process::exit(130);
     });
