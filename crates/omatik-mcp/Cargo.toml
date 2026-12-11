@@ -26,6 +26,8 @@ rmcp = { version = "=3.12.1", default-features = false, features = [
 ] }
 # The arguments and results of a tool call, as one JSON object.
 serde_json = { workspace = true }
+# The `Tools` trait this crate fills, and the tool types it hands over.
+omatik-core = { path = "../omatik-core" }
 # Servers are child processes with their own process group, and the
 # handshake and a call wait within a limit.
 tokio = { version = "1.54.1", default-features = false, features = [

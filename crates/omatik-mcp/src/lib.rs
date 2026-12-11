@@ -5,6 +5,7 @@
 mod config;
 
 mod connect;
+mod tools;
 
 #[cfg(test)]
 mod testdir;

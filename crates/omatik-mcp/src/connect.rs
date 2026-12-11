@@ -218,6 +218,33 @@ pub(crate) fn peer(connected: &ConnectedServer) -> &Peer<RoleClient> {
     connected.service.peer()
 }
 
+/// Lists the tools a connected server offers, within the limit, and
+/// turns them into the core's tool specs. The whole listing is one
+/// message from the server, and what a server sends is untrusted: a
+/// listing over the message bound is refused.
+pub(crate) async fn list_tools(
+    connected: &ConnectedServer,
+    server: &str,
+    limit: Duration,
+) -> Result<Vec<omatik_core::adapter::ToolSpec>, crate::tools::ToolsError> {
+    let tools = match tokio::time::timeout(limit, connected.service.peer().list_all_tools()).await {
+        Err(_limit_over) => {
+            return Err(crate::tools::ToolsError::AskFailed {
+                server: server.to_owned(),
+                cause: format!("no answer within {} seconds", limit.as_secs()),
+            });
+        }
+        Ok(Err(error)) => {
+            return Err(crate::tools::ToolsError::AskFailed {
+                server: server.to_owned(),
+                cause: error.to_string(),
+            });
+        }
+        Ok(Ok(tools)) => tools,
+    };
+    crate::tools::tool_specs(server, &tools)
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
