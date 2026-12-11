@@ -876,6 +876,7 @@ dependencies = [
  "omatik-core",
  "omatik-hooks",
  "omatik-instructions",
+ "omatik-mcp",
  "omatik-policy",
  "omatik-provider-openai",
  "omatik-serve",

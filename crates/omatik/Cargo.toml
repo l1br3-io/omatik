@@ -63,10 +63,19 @@ path = "../omatik-instructions"
 [dependencies.omatik-hooks]
 path = "../omatik-hooks"
 
+# A server's extra tools, out of the `[[mcp.servers]]` tables of
+# omatik.toml. Optional: the light build has none of it.
+[dependencies.omatik-mcp]
+path = "../omatik-mcp"
+optional = true
+
 [dev-dependencies]
 # The fake model server the end-to-end tests start, built only with the
 # `testing` feature on. The normal build keeps the feature off.
 omatik-provider-openai = { path = "../omatik-provider-openai", features = ["testing"] }
+# The fake MCP server the end-to-end tests write, built only with the
+# `testing` feature on. The normal build keeps the feature off.
+omatik-mcp = { path = "../omatik-mcp", features = ["testing"] }
 # The TCP client of the serve tests, built only with the `testing`
 # feature on here too. The normal build keeps the feature off.
 omatik-serve = { path = "../omatik-serve", features = ["testing"] }
@@ -78,5 +87,5 @@ features = ["rt"]
 
 [features]
 default = ["mcp"]
-mcp = []
-mcp-http = ["mcp"]
+mcp = ["dep:omatik-mcp"]
+mcp-http = ["mcp", "omatik-mcp/http"]

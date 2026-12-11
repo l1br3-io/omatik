@@ -13,8 +13,11 @@
 //! `omatik-instructions`'s piece, over the run's working directory; and
 //! the turn limit is the settings' number.
 //!
-//! `mcp` is not here yet: it adds its piece inside this function
-//! later, and touches nothing else in this crate for it.
+//! `mcp` adds its piece here: the `[[mcp.servers]]` tables of the
+//! same file are read by the mcp crate, its piece is built with the
+//! same filtered environment the tools' commands get and the run's
+//! working directory, and one `Tools` piece carries the built-in
+//! tools and the servers' together.
 
 use omatik_core::adapter::{EventSink, Policy};
 use omatik_core::run::{Adapters, RunId};
@@ -42,6 +45,11 @@ pub enum AssembleError {
     /// A hook of `omatik.toml` breaks one of its checks.
     #[error(transparent)]
     Hooks(#[from] omatik_hooks::HooksError),
+    /// A server of `omatik.toml` breaks one of its checks. Only in a
+    /// build with the `mcp` feature.
+    #[cfg(feature = "mcp")]
+    #[error(transparent)]
+    Mcp(#[from] omatik_mcp::ServerError),
     /// The store could not open at the home directory.
     #[error(transparent)]
     Store(#[from] StoreError),
@@ -58,6 +66,81 @@ pub struct Agent {
     pub turn_limit: u32,
     /// The secret values to mask everywhere the run writes.
     pub secrets: Secrets,
+}
+
+/// The tools of a run: the built-in tools and, in a build with the
+/// `mcp` feature, the tools of the servers the run started. One piece,
+/// because the core's `Tools` slot takes one.
+struct CombinedTools {
+    /// The four built-in tools, in the run's working directory.
+    built_in: Builtin,
+    /// The servers' piece, when this build has `mcp` at all.
+    #[cfg(feature = "mcp")]
+    mcp: Option<omatik_mcp::Mcp>,
+}
+
+impl omatik_core::adapter::Tools for CombinedTools {
+    /// Getting ready asks both lists and joins them: the tools, and
+    /// one problem per server that would not start. The built-in tools
+    /// are always ready, so their list is asked first only for the
+    /// order of the problems.
+    fn ready(&self) -> omatik_core::adapter::BoxFut<'static, omatik_core::adapter::ToolsReady> {
+        #[cfg(feature = "mcp")]
+        if let Some(mcp) = &self.mcp {
+            let built_in = self.built_in.ready();
+            let mcp = mcp.ready();
+            return Box::pin(async move {
+                let mut built = built_in.await;
+                let mcp_ready = mcp.await;
+                built.tools.extend(mcp_ready.tools);
+                built.problems.extend(mcp_ready.problems);
+                built
+            });
+        }
+        #[allow(unused_mut)]
+        let (built_in,) = (self.built_in.ready(),);
+        built_in
+    }
+
+    /// Whether the tool is read-only. A name that starts with
+    /// `mcp__` belongs to the servers' list, and it is asked first;
+    /// no built-in tool's name can start with it, so the order cannot
+    /// change an answer.
+    fn read_only(&self, name: &str) -> bool {
+        #[cfg(feature = "mcp")]
+        if name.starts_with("mcp__") {
+            return self.mcp.as_ref().is_some_and(|mcp| mcp.read_only(name));
+        }
+        self.built_in.read_only(name)
+    }
+
+    /// Runs one call. A name that starts with `mcp__` goes to the
+    /// servers' list - asked first, for the same reason as above; in
+    /// a build without `mcp`, or when no server offers the tool, the
+    /// call ends with an error that says so. Every other name goes to
+    /// the built-in tools.
+    fn run(
+        &self,
+        request: &omatik_core::adapter::CallRequest,
+        cancel: omatik_core::adapter::Cancel,
+    ) -> omatik_core::adapter::BoxFut<'static, omatik_core::adapter::ToolOutcome> {
+        #[cfg(feature = "mcp")]
+        if request.tool.starts_with("mcp__") {
+            if let Some(mcp) = &self.mcp {
+                return mcp.run(request, cancel);
+            }
+            return Box::pin(std::future::ready(omatik_core::adapter::ToolOutcome {
+                output: String::new(),
+                error: Some(format!(
+                    "no server offers the tool `{}`: this build has no mcp",
+                    request.tool
+                )),
+                duration_ms: 0,
+                truncated: false,
+            }));
+        }
+        self.built_in.run(request, cancel)
+    }
 }
 
 /// Puts an agent together from the resolved settings, the policy file
@@ -135,6 +218,17 @@ pub fn assemble(
         None => omatik_hooks::HookList::default(),
     };
 
+    // The servers' tools, out of the same text. With no
+    // `[[mcp.servers]]` table there are none; a mistake in one is an
+    // error here, before anything is opened or started. Nothing is
+    // started at the assembly: the servers start when the run asks the
+    // piece to get ready.
+    #[cfg(feature = "mcp")]
+    let server_list = match policy_file {
+        Some(file) => omatik_mcp::ServerList::parse(&file.text)?,
+        None => omatik_mcp::ServerList::default(),
+    };
+
     // The store at the home directory.
     let store = SessionStore::open(&settings.home)?;
 
@@ -156,8 +250,29 @@ pub fn assemble(
         }
     }
     let filtered_environment = command_environment(environment.clone(), key_variable, &stripped);
-    let tools =
+    let built_in =
         Builtin::new(&settings.working_directory).with_environment(filtered_environment.clone());
+
+    // The servers' piece, with the same filtered environment the
+    // built-in tools get and the run's working directory (question 70
+    // of the mcp spec). The bounds are the spec's: 30 seconds for a
+    // server's handshake and for its listing, 120 seconds for one
+    // call, as a `shell` call has.
+    #[cfg(feature = "mcp")]
+    let mcp = omatik_mcp::Mcp::new(
+        server_list,
+        filtered_environment.clone(),
+        std::time::Duration::from_secs(30),
+        std::time::Duration::from_secs(120),
+        settings.working_directory.clone(),
+    );
+
+    // One `Tools` for both lists: the built-in tools and the servers'.
+    let tools = CombinedTools {
+        built_in,
+        #[cfg(feature = "mcp")]
+        mcp: Some(mcp),
+    };
 
     // The hooks adapter, with the same filtered environment the `shell`
     // tool gets, the run's id for its JSON, and the run's working

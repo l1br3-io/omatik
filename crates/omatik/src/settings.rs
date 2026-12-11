@@ -319,7 +319,14 @@ struct FileDocument {
         reason = "the key is named so it is not refused; the policy crate reads it from the text"
     )]
     secrets: Option<toml::Table>,
-    /// The `mcp` table, a part this build does not have.
+    /// The `mcp` table, the `mcp` crate's own. Named here only so the
+    /// key is not refused; that crate reads its part out of the same
+    /// text. In a build without the `mcp` feature the table is ignored
+    /// with a line.
+    #[allow(
+        dead_code,
+        reason = "the key is named so it is not refused; the mcp crate reads it from the text"
+    )]
     mcp: Option<toml::Table>,
 }
 
@@ -374,11 +381,18 @@ fn parse_settings(text: &str) -> Result<(FileSettings, Vec<String>), SettingsErr
         return Err(SettingsError::ApiKeyInFile);
     }
     let mut warnings = Vec::new();
+    // In a build with the `mcp` feature the table is known: the mcp
+    // crate reads it where the hooks are read, and no warning is due.
+    // In the light build the part does not exist, and the one line is
+    // the whole of it.
+    #[cfg(not(feature = "mcp"))]
     if document.mcp.is_some() {
         warnings.push(
             "mcp servers are a part this build does not have: the mcp table is ignored".to_owned(),
         );
     }
+    #[cfg(feature = "mcp")]
+    let _ = &document.mcp;
     let input_price = price_of(document.input_price.as_deref(), "input_price")?;
     let output_price = price_of(document.output_price.as_deref(), "output_price")?;
     Ok((
@@ -1221,6 +1235,7 @@ output_price = "0.60"
 
     /// `[[mcp.servers]]`, a table for a part this build does not have,
     /// is ignored with one line to carry to standard error.
+    #[cfg(not(feature = "mcp"))]
     #[test]
     fn an_mcp_table_is_ignored_with_one_line() {
         let text = "model = \"qwen3:8b\"\n\n[[mcp.servers]]\ncommand = [\"a-server\"]\n";
@@ -1231,6 +1246,20 @@ output_price = "0.60"
         assert!(
             warning.contains("mcp"),
             "the line names the part: {warning}"
+        );
+    }
+
+    /// With the `mcp` feature on, the table is known and gives no
+    /// warning: the mcp crate reads it where the hooks are read.
+    #[cfg(feature = "mcp")]
+    #[test]
+    fn an_mcp_table_gives_no_warning() {
+        let text = "model = \"qwen3:8b\"\n\n[[mcp.servers]]\ncommand = [\"a-server\"]\n";
+        let (file, warnings) = parse_settings(text).expect("the mcp table is known in this build");
+        assert_eq!(file.model.as_deref(), Some("qwen3:8b"), "the rest is read");
+        assert!(
+            warnings.iter().all(|line| !line.contains("mcp")),
+            "no line about the mcp table: {warnings:?}"
         );
     }
 
