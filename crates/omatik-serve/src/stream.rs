@@ -289,6 +289,7 @@ mod tests {
         impl crate::AgentBuilder for RefusingBuilder {
             fn build(
                 &self,
+                _run: &omatik_core::run::RunId,
                 _cwd: &std::path::Path,
             ) -> omatik_core::adapter::BoxFut<'static, Result<crate::BuiltAgent, String>>
             {

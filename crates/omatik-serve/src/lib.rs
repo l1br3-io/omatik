@@ -45,7 +45,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Json, Response};
 use omatik_core::adapter::{AdapterError, Ask, AskQuestion, BoxFut, Cancel, Clock};
 use omatik_core::event::Answer;
-use omatik_core::run::Adapters;
+use omatik_core::run::{Adapters, RunId};
 use omatik_core::secrets::Secrets;
 use omatik_store::SessionStore;
 use tokio::sync::mpsc;
@@ -82,15 +82,25 @@ pub struct ServeParts {
 }
 
 /// Puts the agent of one run together, around the run's working
-/// directory. The binary hands its own builder in, built on its
-/// `assemble()`; a test hands in one built on the fake model server.
-/// The builder is asked before a run's first byte goes out: an answer
-/// that refuses becomes a 400 with its message, and no stream.
+/// directory. The run's id goes with the ask: the binary's builder is
+/// built on its `assemble()`, which hands the id to the hooks — a
+/// hook's input JSON names the run by it — and the run is stored
+/// under it, so the id a hook is told is the id the stream names and
+/// the file is named by. The binary hands its own builder in, built
+/// on its `assemble()`; a test hands in one built on the fake model
+/// server. The builder is asked before a run's first byte goes out:
+/// an answer that refuses becomes a 400 with its message, and no
+/// stream.
 pub trait AgentBuilder: Send + Sync {
-    /// Builds the agent for a working directory. The `Err` text is the
-    /// message the 400 carries: what went wrong before the run could
-    /// start (no model set, a broken `omatik.toml`).
-    fn build(&self, cwd: &std::path::Path) -> BoxFut<'static, Result<BuiltAgent, String>>;
+    /// Builds the agent for the run `run` in the working directory
+    /// `cwd`. The `Err` text is the message the 400 carries: what
+    /// went wrong before the run could start (no model set, a broken
+    /// `omatik.toml`).
+    fn build(
+        &self,
+        run: &RunId,
+        cwd: &std::path::Path,
+    ) -> BoxFut<'static, Result<BuiltAgent, String>>;
 }
 
 /// What a builder hands back for one run: the adapters that are the
@@ -411,7 +421,11 @@ mod tests {
     struct NoBuilder;
 
     impl AgentBuilder for NoBuilder {
-        fn build(&self, _cwd: &std::path::Path) -> BoxFut<'static, Result<BuiltAgent, String>> {
+        fn build(
+            &self,
+            _run: &omatik_core::run::RunId,
+            _cwd: &std::path::Path,
+        ) -> BoxFut<'static, Result<BuiltAgent, String>> {
             Box::pin(std::future::ready(Err(
                 "no test of this module builds an agent".to_owned(),
             )))

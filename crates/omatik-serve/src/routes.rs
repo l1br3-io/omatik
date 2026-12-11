@@ -158,7 +158,7 @@ async fn start_run(State(state): State<Arc<Inner>>, Body(body): Body<RunBody>) -
     // The builder is asked before the first byte of the 200 goes
     // out: a problem it finds is 400 with its message, and no
     // stream (trap D).
-    let built = match state.builder.build(&cwd).await {
+    let built = match state.builder.build(&run, &cwd).await {
         Ok(built) => built,
         Err(message) => return error_json(StatusCode::BAD_REQUEST, message),
     };
@@ -398,7 +398,7 @@ mod tests {
     use omatik_core::event::{
         Event, Kind, MessageCompleted, Prompt, RunCompleted, RunStarted, RunStatus,
     };
-    use omatik_core::run::Adapters;
+    use omatik_core::run::{Adapters, RunId};
     use omatik_core::secrets::Secrets;
     use omatik_provider_openai::client::OpenAiProvider;
     use omatik_provider_openai::settings::{SettingSources, Settings};
@@ -432,15 +432,23 @@ mod tests {
         /// sort newest first by a difference the test made, not by a
         /// race.
         steps: std::sync::atomic::AtomicU64,
+        /// The ids the builder was asked with, in the order they came,
+        /// for the test that pins the ask. Shared with the world the
+        /// test reads them from.
+        asked: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     }
 
     impl AgentBuilder for TestBuilder {
-        fn build(&self, cwd: &Path) -> BoxFut<'static, Result<BuiltAgent, String>> {
+        fn build(&self, run: &RunId, cwd: &Path) -> BoxFut<'static, Result<BuiltAgent, String>> {
             let address = self.address;
             let cwd = cwd.to_path_buf();
             let step = self
                 .steps
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.asked
+                .lock()
+                .expect("the asked lock holds")
+                .push(run.as_str().to_owned());
             Box::pin(async move {
                 let provider = OpenAiProvider::new(
                     Settings::resolve(
@@ -511,6 +519,8 @@ mod tests {
         _work: TestDir,
         work: PathBuf,
         address: SocketAddr,
+        /// The ids the builder was asked with, as the server asked it.
+        asked_ids: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
         task: tokio::task::JoinHandle<Result<(), crate::ServeError>>,
     }
 
@@ -547,14 +557,17 @@ mod tests {
             .await
             .expect("the listener binds");
         let address = listener.local_addr().expect("the address is read");
+        let builder = TestBuilder {
+            address: model.address(),
+            steps: std::sync::atomic::AtomicU64::new(0),
+            asked: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+        };
+        let asked_ids = std::sync::Arc::clone(&builder.asked);
         let task = tokio::spawn(serve(
             listener,
             ServeParts {
                 store: store_open,
-                builder: Box::new(TestBuilder {
-                    address: model.address(),
-                    steps: std::sync::atomic::AtomicU64::new(0),
-                }),
+                builder: Box::new(builder),
                 token: None,
                 quiet_interval: QUIET,
             },
@@ -565,6 +578,7 @@ mod tests {
             _work: work_dir,
             work,
             address,
+            asked_ids,
             task,
         }
     }
@@ -575,7 +589,7 @@ mod tests {
         let payload = serde_json::json!({
             "choices": [{ "delta": { "content": text } }],
         });
-        format!("data: {payload}\n\n").into_bytes()
+        format!("data: {payload}\n").into_bytes()
     }
 
     /// The usage chunk of a stream: the tokens of the turn.
@@ -588,7 +602,7 @@ mod tests {
                 "total_tokens": input.saturating_add(output),
             },
         });
-        format!("data: {payload}\n\n").into_bytes()
+        format!("data: {payload}\n").into_bytes()
     }
 
     /// A plain streamed answer: one chunk with the whole text, the
@@ -792,7 +806,7 @@ mod tests {
         )
         .expect("the session file is read");
         let data_lines: Vec<&str> = events.iter().map(|event| event.data.as_str()).collect();
-        assert_eq!(session, format!("{}\n", data_lines.join("\n")));
+        assert_eq!(session, data_lines.join("\n") + "\n");
         // And the first event says where the run started.
         let started = events.first().expect("run.started is first").json();
         // With no `cwd` in the body, the run starts in the directory
@@ -1028,7 +1042,7 @@ mod tests {
             body: vec![
                 Piece {
                     delay: Duration::ZERO,
-                    bytes: format!("data: {payload}\n\n").into_bytes(),
+                    bytes: format!("data: {payload}\n").into_bytes(),
                 },
                 Piece {
                     delay: Duration::ZERO,
@@ -1566,5 +1580,40 @@ mod tests {
             )
             .expect("the head is read");
         assert_eq!(head.status(), 404, "no such run");
+    }
+
+    /// The builder is asked with the id the run is known by: the id of
+    /// its `run.started` event, and the name of the file the run is
+    /// stored under. A hook is told the id the builder was asked with,
+    /// so the three can never disagree.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_builder_is_asked_with_the_id_the_run_is_known_by() {
+        let world = start().await;
+        world.model.script(text_stream("All done."));
+        let run = run_to_the_end(&world, "known by one id");
+        wait_for_the_run_to_end(&world, &run);
+
+        let asked = world
+            .asked_ids
+            .lock()
+            .expect("the asked lock holds")
+            .clone();
+        assert_eq!(
+            asked,
+            vec![run.clone()],
+            "the builder was asked with the id of the run's own events"
+        );
+        // The run is stored under the same id: its session file is
+        // there, and it holds the events.
+        let file = world
+            .store
+            .path()
+            .join("sessions")
+            .join(format!("{run}.jsonl"));
+        let stored = std::fs::read_to_string(&file).expect("the session file is read");
+        assert!(
+            stored.contains("run.started"),
+            "the events of the run are under the id: {file:?}"
+        );
     }
 }
