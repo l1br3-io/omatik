@@ -424,13 +424,16 @@ mod tests {
         drop(guard);
     }
 
-    /// With `silent`, the script never answers.
+    /// With `silent`, the script answers nothing within the second
+    /// the test waits — a hold of one second, with the handshake's
+    /// own 30-second limit far beyond it, is what "never answers"
+    /// stands for here; nothing pins the whole of that limit.
     #[test]
     fn with_silent_the_script_never_answers() {
         let dir = TestDir::new();
         let (mut run, guard, _log) = started(&dir, "silent");
         let answer = run.ask(&a_tools_list(1), Duration::from_secs(1));
-        assert!(answer.is_none(), "no answer ever comes: {answer:?}");
+        assert!(answer.is_none(), "no answer within the wait: {answer:?}");
         drop(guard);
     }
 
