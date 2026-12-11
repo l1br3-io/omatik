@@ -136,8 +136,7 @@ fn judged_path_texts(request: &CallRequest, working_directory: &str) -> Vec<Opti
 /// text longer than 4,096 bytes cannot be opened — Linux stops at
 /// 4,096 bytes and macOS at 1,024 — so the answer is `None` for one
 /// at once, before any start. The longest start of the joined text
-/// that
-/// the disk can read is found — `canonicalize` of the whole text,
+/// that the disk can read is found — `canonicalize` of the whole text,
 /// then of the text without its last part, and so on, one lookup per
 /// part, with no cap that gives up — and the real path is that start's
 /// real path with the parts cut off joined on. When the disk cannot
@@ -149,9 +148,11 @@ fn judged_path_texts(request: &CallRequest, working_directory: &str) -> Vec<Opti
 /// same lookup runs on the new text, so a link behind a link is read
 /// too. At most 40 links are followed — the kernel's own limit is
 /// lower: 32 on macOS, 40 on Linux — and past that the answer is
-/// `None`, as it is when a link's target is not UTF-8. The answer is
-/// `None` also when no start can be read at all, or when the text is
-/// not valid as a path. The lookup is a few calls of the system on a
+/// `None`. The answer is `None` also when no start can be read at all,
+/// or when the text is not valid as a path. A link whose target is not
+/// UTF-8 is not followed: it is cut away like a name that is not
+/// there, and the answer keeps the real path of the folder with the
+/// link's own name. The lookup is a few calls of the system on a
 /// local file system, and `decide` is synchronous: the cost, once per
 /// call with a path, is accepted.
 fn real_path_text(path: &str, working_directory: &str) -> Option<String> {
