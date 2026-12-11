@@ -23,6 +23,13 @@ with a letter and holding no `__`; a second server with a name already
 used is refused. A server either runs as a command (`command` with
 optional `args`) or is reached at a `url` — never both, never neither.
 
+A table that breaks one of these rules is an error, by the same door
+a mistake in the hooks table takes: the run does not start. `omatik
+run` and `chat` end alike, with exit code 2 and one line on standard
+error that names the server and the rule — for a server with both a
+command and a url, `omatik: server \`docs\`: a server has either a
+\`command\` or a \`url\`, not both`.
+
 ## The two builds
 
 The default build starts servers as child processes. The full build
@@ -51,9 +58,28 @@ gives `mcp__docs__search` — and a rule can name one tool or a whole
 server (`tool = "mcp__docs__*"`), exactly as the rules name the
 built-in tools.
 
+A tool whose name in omatik — `mcp__<server>__<tool>` — is over 64
+characters, or holds a character outside ASCII letters, digits, `-`
+and `_`, is left out of the list: the model's API would refuse such a
+name, and one name it refuses would fail every request of the run.
+So is a tool with an empty name, which no call could reach. A problem
+names the server and the tool; the tools that stay are what the model
+sees.
+
+The read-only mark a server puts on a tool is the server's own claim,
+and the default trusts it for reading: `lookup`, marked read-only by
+its server, runs with no rule naming it, allowed by the built-in
+default. A server decides in this way what runs unasked. A rule can
+deny one of its tools (`tool = "mcp__docs__lookup"`); for anything
+else the mark is not trusted.
+
 A server has 30 seconds to answer the handshake and to give up its
 tool list, and each call has 120 seconds, as a `shell` call has.
-While a call waits, the run's cancel flag ends it at once.
+While a call waits, the run's cancel flag ends it at once. The
+listing itself is bounded in size: a listing over 1 MiB is refused,
+one problem, and the run goes on. The library under omatik reads one
+line of a server of up to 16 MiB, so that much can be held before
+omatik sees it.
 
 A server's standard error goes to omatik's standard error, as it is;
 nothing of it is read or kept. Standard output is the protocol's, so
