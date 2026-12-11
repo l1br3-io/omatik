@@ -1105,14 +1105,9 @@ fn a_cancel_route_ends_a_run_whose_server_is_starting() {
     // handshake limit, which the cancel does not reach).
     let started = Instant::now();
     let mut events = Vec::new();
-    loop {
-        match client.body_line().expect("the stream is read") {
-            Some(line) => {
-                if line.starts_with("data: ") {
-                    events.push(line);
-                }
-            }
-            None => break,
+    while let Some(line) = client.body_line().expect("the stream is read") {
+        if line.starts_with("data: ") {
+            events.push(line);
         }
         assert!(
             started.elapsed() < Duration::from_secs(5),
