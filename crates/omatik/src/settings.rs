@@ -380,11 +380,12 @@ fn parse_settings(text: &str) -> Result<(FileSettings, Vec<String>), SettingsErr
     if document.api_key.is_some() {
         return Err(SettingsError::ApiKeyInFile);
     }
-    let mut warnings = Vec::new();
     // In a build with the `mcp` feature the table is known: the mcp
-    // crate reads it where the hooks are read, and no warning is due.
-    // In the light build the part does not exist, and the one line is
-    // the whole of it.
+    // crate reads it where the hooks are read, and no warning is due,
+    // so nothing is pushed. In the light build the part does not
+    // exist, and the one line is the whole of it.
+    #[cfg_attr(feature = "mcp", allow(unused_mut))]
+    let mut warnings = Vec::new();
     #[cfg(not(feature = "mcp"))]
     if document.mcp.is_some() {
         warnings.push(
