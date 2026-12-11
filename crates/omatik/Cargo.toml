@@ -79,6 +79,9 @@ omatik-mcp = { path = "../omatik-mcp", features = ["testing"] }
 # The TCP client of the serve tests, built only with the `testing`
 # feature on here too. The normal build keeps the feature off.
 omatik-serve = { path = "../omatik-serve", features = ["testing"] }
+# The mcp table of an end-to-end test is written with it: a path
+# spelled with Rust's `{:?}` escapes what TOML does not read.
+toml = "1.2.3"
 # The sinks' tests bring a runtime up for their futures.
 [dev-dependencies.tokio]
 version = "1"

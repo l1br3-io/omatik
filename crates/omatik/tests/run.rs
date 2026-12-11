@@ -2167,25 +2167,41 @@ mod mcp_end_to_end {
 
     use super::*;
 
-    /// Writes the fake MCP server's script and log into the sandbox, and
-    /// the `[[mcp.servers]]` table onto the `omatik.toml` of the
-    /// directory the test names (the run's working directory, which a
-    /// `--cwd` test points elsewhere), beside any text a test already
-    /// put there.
+    /// Writes the fake MCP server's script and log beside the
+    /// `omatik.toml` of the directory the test names (the run's
+    /// working directory, which a `--cwd` test points elsewhere), and
+    /// appends the `[[mcp.servers]]` table onto that file, beside any
+    /// text a test already put there. The table is written with the
+    /// toml crate: a path spelled with Rust's `{:?}` escapes what TOML
+    /// does not read (a directory name with a zero-width space comes
+    /// out `\u{200b}`), while the toml crate writes the characters as
+    /// themselves.
     fn write_mcp_server(
         world: &harness::Sandbox,
         dir: &std::path::Path,
         mode: &str,
     ) -> std::path::PathBuf {
-        let script = world.root().join("fake-mcp.sh");
+        let script = dir.join("fake-mcp.sh");
         std::fs::write(&script, mcp_script_text()).expect("the MCP script is written");
-        let log = world.root().join("mcp-requests.log");
+        let log = dir.join("mcp-requests.log");
+        let mut server = toml::Table::new();
+        server.insert("name".into(), "docs".into());
+        server.insert("command".into(), "/bin/sh".into());
+        server.insert(
+            "args".into(),
+            toml::Value::Array(vec![
+                script.display().to_string().into(),
+                log.display().to_string().into(),
+                mode.into(),
+            ]),
+        );
+        let mut mcp = toml::Table::new();
+        mcp.insert("servers".into(), toml::Value::Array(vec![server.into()]));
+        let mut root = toml::Table::new();
+        root.insert("mcp".into(), mcp.into());
         let mut text = std::fs::read_to_string(dir.join("omatik.toml")).unwrap_or_default();
-        text.push_str(&format!(
-        "\n[[mcp.servers]]\nname = \"docs\"\ncommand = \"/bin/sh\"\nargs = [{script:?}, {log:?}, \"{mode}\"]\n",
-        script = script.display(),
-        log = log.display(),
-    ));
+        text.push('\n');
+        text.push_str(&toml::to_string(&root).expect("the server table serializes"));
         std::fs::write(dir.join("omatik.toml"), text).expect("the omatik.toml is written");
         log
     }
@@ -2350,7 +2366,11 @@ mod mcp_end_to_end {
     #[test]
     fn an_mcp_server_runs_in_the_cwd_directory() {
         let world = sandbox();
-        let run_dir = world.root().join("run-here");
+        // The name holds a zero-width space: a path spelled with
+        // Rust's `{:?}` would escape it, and TOML would not read that
+        // spelling. The table is written with the toml crate, so the
+        // name travels as itself.
+        let run_dir = world.root().join("run\u{200b}here");
         std::fs::create_dir_all(&run_dir).expect("the run directory is made");
         // The run directory is a root of its own, like every working
         // directory the harness makes.
