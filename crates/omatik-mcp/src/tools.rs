@@ -44,12 +44,6 @@ pub(crate) enum ToolsError {
         /// What rmcp said, or the limit that ended the wait.
         cause: String,
     },
-    /// No server offers the tool the call names.
-    #[error("no server offers the tool `{tool}`")]
-    NoSuchTool {
-        /// The tool the call names.
-        tool: String,
-    },
 }
 
 /// A tool of rmcp to a tool spec of the core: the name
@@ -91,10 +85,6 @@ pub(crate) fn tool_specs(server: &str, tools: &[Tool]) -> Result<Vec<ToolSpec>, 
         })
         .collect())
 }
-
-/// How long a tool call may wait, when the piece is built with the
-/// default (SPEC-mcp.md, "A run", as a `shell` call has by default).
-pub(crate) const DEFAULT_CALL_LIMIT: Duration = Duration::from_secs(120);
 
 /// How many characters of a result are kept from the start.
 pub(crate) const OUTPUT_HEAD_CHARS: usize = 10_000;
@@ -263,7 +253,7 @@ pub(crate) async fn call_tool(
     let started = std::time::Instant::now();
     let mut params = rmcp::model::CallToolRequestParams::new(tool.to_owned());
     params.arguments = Some(arguments);
-    let call = crate::connect::peer(connected).call_tool(params);
+    let call = connected.peer().call_tool(params);
     tokio::select! {
         result = tokio::time::timeout(call_limit, call) => {
             let duration_ms = elapsed_ms(&started);

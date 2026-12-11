@@ -16,7 +16,459 @@ pub mod testing;
 pub mod prelude {
     //! The items a user of `omatik-mcp` almost always names.
 
+    pub use crate::Mcp;
     pub use crate::config::{Server, ServerError, ServerList};
 }
 
 pub use crate::config::{Server, ServerError, ServerList};
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use omatik_core::adapter::{BoxFut, CallRequest, Cancel, ToolOutcome, ToolSpec, ToolsReady};
+
+/// One server that came up, and the bare names of the tools it
+/// offered. Shared with the futures of [`Mcp`], which run on the
+/// runtime of the host that handed the piece in.
+struct Slot {
+    /// The connected server, ready to be asked.
+    connected: Arc<crate::connect::ConnectedServer>,
+    /// The server's name, as its tools are prefixed with it.
+    server: String,
+    /// The bare names of its tools, as the server spelled them.
+    tools: Vec<String>,
+}
+
+/// The extra tools of the MCP servers: the `[[mcp.servers]]` tables of
+/// `omatik.toml`, the filtered environment a server is started with,
+/// and the two limits. A run asks it by handing one in as its tools
+/// (`omatik_core::adapter::Tools`). With no table, it has no tools.
+///
+/// Getting ready starts every server, joins their tool lists, and
+/// hands back one problem for each server that failed; the run goes on
+/// with the tools that did come up. Running one finds the server whose
+/// list names the tool, and asks that one. A dropped piece stops every
+/// server it started, however the run ended: each one's whole process
+/// group.
+///
+/// The futures of this crate are polled inside a tokio 1.x runtime
+/// with its time driver on (`enable_all`). Polled outside one, every
+/// step panics: there is no reactor running.
+pub struct Mcp {
+    /// The servers of the file, in its order.
+    servers: ServerList,
+    /// The environment a server is started with. What the host hands
+    /// over is already filtered, and nothing is added here.
+    environment: Vec<(String, String)>,
+    /// How long a server has to answer the handshake, and, with it,
+    /// to give up its tool list.
+    connect_limit: Duration,
+    /// How long one tool call may wait.
+    call_limit: Duration,
+    /// What getting ready found: one slot per server that came up.
+    slots: Arc<Mutex<Vec<Slot>>>,
+    /// The tools of every server that came up, under their
+    /// `mcp__<server>__<tool>` names, for `read_only`.
+    specs: Arc<Mutex<Vec<ToolSpec>>>,
+}
+
+impl Mcp {
+    /// Builds the piece from the tables the file parsed, the filtered
+    /// environment a server is started with, and the two limits.
+    pub fn new(
+        servers: ServerList,
+        environment: Vec<(String, String)>,
+        connect_limit: Duration,
+        call_limit: Duration,
+    ) -> Self {
+        Self {
+            servers,
+            environment,
+            connect_limit,
+            call_limit,
+            slots: Arc::new(Mutex::new(Vec::new())),
+            specs: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+}
+
+impl Drop for Mcp {
+    fn drop(&mut self) {
+        // However the run ended, every server's whole process group is
+        // killed at once, with SIGKILL. Nobody waits for a server to
+        // leave on its own: rmcp's own cleanup of the running service
+        // is not waited for here (a drop cannot await); the kill above
+        // is what stops the server, and the process it started.
+        let Ok(slots) = self.slots.lock() else {
+            return;
+        };
+        for slot in slots.iter() {
+            if let Some(pid) = slot.connected.pid {
+                crate::connect::kill_group(Some(pid));
+            }
+        }
+    }
+}
+
+/// Splits a tool's name into its server and the bare name the server
+/// spelled: `mcp__docs__search` asks the server `docs` for `search`.
+/// A name no server offers comes back as none.
+fn route_of(name: &str) -> Option<(String, String)> {
+    let rest = name.strip_prefix("mcp__")?;
+    let (server, tool) = rest.split_once("__")?;
+    if server.is_empty() || tool.is_empty() {
+        return None;
+    }
+    Some((server.to_owned(), tool.to_owned()))
+}
+
+impl omatik_core::adapter::Tools for Mcp {
+    /// Starts every server of the table, joins their tool lists, and
+    /// hands back one problem for each server that failed: a server
+    /// that would not start, or whose listing was refused, is a
+    /// problem, never a failure of the run.
+    fn ready(&self) -> BoxFut<'static, ToolsReady> {
+        let servers = self.servers.clone();
+        let environment = self.environment.clone();
+        let connect_limit = self.connect_limit;
+        let slots = Arc::clone(&self.slots);
+        let specs = Arc::clone(&self.specs);
+        Box::pin(async move {
+            let mut tools = Vec::new();
+            let mut problems = Vec::new();
+            let mut found = Vec::new();
+            for server in servers.servers() {
+                let name = server.name().to_owned();
+                match crate::connect::connect(server, &environment, connect_limit).await {
+                    Err(error) => problems.push(error.to_string()),
+                    Ok(connected) => {
+                        match crate::connect::list_tools(&connected, &name, connect_limit).await {
+                            Err(error) => {
+                                problems.push(error.to_string());
+                                connected.stop().await;
+                            }
+                            Ok(specs_of_server) => {
+                                tools.extend(specs_of_server.iter().cloned());
+                                found.push(Slot {
+                                    connected: Arc::new(connected),
+                                    server: name.clone(),
+                                    tools: specs_of_server
+                                        .iter()
+                                        .map(|spec| {
+                                            spec.name
+                                                .strip_prefix(&format!("mcp__{name}__"))
+                                                .map_or_else(
+                                                    || spec.name.clone(),
+                                                    |bare| bare.to_owned(),
+                                                )
+                                        })
+                                        .collect(),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            if let Ok(mut taken) = slots.lock() {
+                *taken = found;
+            }
+            if let Ok(mut taken) = specs.lock() {
+                *taken = tools.clone();
+            }
+            ToolsReady { tools, problems }
+        })
+    }
+
+    /// Whether the tool is read-only, as its server marked it. A tool
+    /// no server offered is not read-only.
+    fn read_only(&self, name: &str) -> bool {
+        let Ok(specs) = self.specs.lock() else {
+            return false;
+        };
+        specs
+            .iter()
+            .find(|spec| spec.name == name)
+            .is_some_and(|spec| spec.read_only)
+    }
+
+    /// Runs one tool call on the server whose list names the tool. A
+    /// name no server offers is an error; the ask itself comes back as
+    /// one outcome, never a failure of the run.
+    fn run(&self, request: &CallRequest, cancel: Cancel) -> BoxFut<'static, ToolOutcome> {
+        let call_limit = self.call_limit;
+        let slots = Arc::clone(&self.slots);
+        let name = request.tool.clone();
+        let arguments = request.arguments.clone();
+        Box::pin(async move {
+            // The lock is held only to find the server: the ask below
+            // waits on the `Arc`, never on the lock.
+            let routed = slots.lock().ok().and_then(|slots| {
+                let (server, tool) = route_of(&name)?;
+                slots
+                    .iter()
+                    .find(|slot| slot.server == server && slot.tools.contains(&tool))
+                    .map(|slot| (Arc::clone(&slot.connected), tool))
+            });
+            match routed {
+                None => ToolOutcome {
+                    output: String::new(),
+                    error: Some(format!("no server offers the tool `{name}`")),
+                    duration_ms: 0,
+                    truncated: false,
+                },
+                Some((connected, tool)) => {
+                    crate::tools::call_tool(&connected, &tool, arguments, call_limit, &cancel).await
+                }
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use omatik_core::adapter::{CallRequest, Cancel, Tools as CoreTools};
+
+    use crate::config::ServerList;
+    use crate::testdir::{EndByPid, TestDir};
+
+    /// How long a test waits for anything at all.
+    const TEST_BOUND: Duration = Duration::from_secs(15);
+
+    /// How long a test lets a server answer.
+    const CONNECT_LIMIT: Duration = Duration::from_secs(10);
+
+    /// A piece over one server of the mode a test names.
+    fn a_piece(dir: &TestDir, name: &str, mode: &str) -> crate::Mcp {
+        let script = dir.write("fake-mcp.sh", &crate::testing::script_text());
+        let log = dir.file(&format!("requests-{name}.log"));
+        let text = format!(
+            "[[mcp.servers]]\nname = \"{name}\"\ncommand = \"/bin/sh\"\nargs = [{script:?}, {log:?}, \"{mode}\"]\n",
+            script = script.display(),
+            log = log.display(),
+        );
+        let servers = ServerList::parse(&text).expect("the server parses");
+        crate::Mcp::new(servers, Vec::new(), CONNECT_LIMIT, Duration::from_secs(120))
+    }
+
+    /// Getting ready starts the server and joins its list: the tools
+    /// are there under `mcp__<server>__<tool>`, read through the
+    /// trait object the core takes, and a tool runs on its own
+    /// server.
+    #[test]
+    fn getting_ready_joins_the_lists_and_a_tool_runs_on_its_own_server() {
+        let dir = TestDir::new();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("the test runtime builds");
+        let piece: Box<dyn CoreTools> = Box::new(a_piece(&dir, "docs", "none"));
+        let ready = runtime.block_on(piece.ready());
+        assert!(
+            ready.problems.is_empty(),
+            "no problems: {:?}",
+            ready.problems
+        );
+        let mut names: Vec<&str> = ready.tools.iter().map(|spec| spec.name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            ["mcp__docs__lookup", "mcp__docs__search"],
+            "the tools of the one server"
+        );
+        let search = ready
+            .tools
+            .iter()
+            .find(|spec| spec.name == "mcp__docs__search")
+            .expect("search");
+        assert!(!search.read_only);
+        assert!(piece.read_only("mcp__docs__lookup"), "lookup is read-only");
+        assert!(
+            !piece.read_only("mcp__docs__search"),
+            "search is not read-only"
+        );
+        assert!(
+            !piece.read_only("mcp__docs__nope"),
+            "an unknown tool is not read-only"
+        );
+
+        let mut arguments = serde_json::Map::new();
+        arguments.insert(String::from("query"), serde_json::Value::from("docs"));
+        let request = CallRequest {
+            call: String::from("call_1"),
+            tool: String::from("mcp__docs__search"),
+            arguments,
+        };
+        let outcome = runtime.block_on(piece.run(&request, Cancel::new()));
+        assert_eq!(outcome.error, None, "the call went through: {outcome:?}");
+        assert_eq!(outcome.output, "found\nalso found");
+    }
+
+    /// With one `exit` server, the other's tools are still listed, and
+    /// one problem comes back: a server that would not start is a
+    /// problem, never a failure of the run.
+    #[test]
+    fn an_exit_server_is_one_problem_and_the_others_tools_are_still_listed() {
+        let dir = TestDir::new();
+        let script = dir.write("fake-mcp.sh", &crate::testing::script_text());
+        let text = format!(
+            "[[mcp.servers]]\nname = \"good\"\ncommand = \"/bin/sh\"\nargs = [{script:?}, {log:?}, \"none\"]\n\n\
+             [[mcp.servers]]\nname = \"bad\"\ncommand = \"/bin/sh\"\nargs = [{script:?}, {log:?}, \"exit\"]\n",
+            script = script.display(),
+            log = dir.file("requests-good.log").display(),
+        );
+        let servers = ServerList::parse(&text).expect("the servers parse");
+        let piece: Box<dyn CoreTools> = Box::new(crate::Mcp::new(
+            servers,
+            Vec::new(),
+            CONNECT_LIMIT,
+            Duration::from_secs(120),
+        ));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("the test runtime builds");
+        let ready = runtime.block_on(piece.ready());
+        assert_eq!(ready.problems.len(), 1, "one problem: {:?}", ready.problems);
+        assert!(
+            ready
+                .problems
+                .first()
+                .expect("the one problem")
+                .contains("bad"),
+            "the problem names the server that failed: {:?}",
+            ready.problems
+        );
+        let mut names: Vec<&str> = ready.tools.iter().map(|spec| spec.name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            ["mcp__good__lookup", "mcp__good__search"],
+            "the tools of the server that came up"
+        );
+    }
+
+    /// A name no server offers is an error.
+    #[test]
+    fn a_name_no_server_offers_is_an_error() {
+        let dir = TestDir::new();
+        let piece = a_piece(&dir, "docs", "none");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("the test runtime builds");
+        runtime.block_on(piece.ready());
+        let request = CallRequest {
+            call: String::from("call_1"),
+            tool: String::from("mcp__docs__nope"),
+            arguments: serde_json::Map::new(),
+        };
+        let outcome = runtime.block_on(piece.run(&request, Cancel::new()));
+        let error = outcome.error.expect("an unknown tool is an error");
+        assert!(
+            error.contains("mcp__docs__nope"),
+            "the error names it: {error}"
+        );
+    }
+
+    /// A tool is run on its own server: two servers, and the call
+    /// lands in the log of the one whose list names the tool, and in
+    /// no other's.
+    #[test]
+    fn the_call_lands_in_the_log_of_the_right_server_only() {
+        let dir = TestDir::new();
+        let script = dir.write("fake-mcp.sh", &crate::testing::script_text());
+        let text = format!(
+            "[[mcp.servers]]\nname = \"one\"\ncommand = \"/bin/sh\"\nargs = [{script:?}, {first:?}, \"none\"]\n\n\
+             [[mcp.servers]]\nname = \"two\"\ncommand = \"/bin/sh\"\nargs = [{script:?}, {second:?}, \"none\"]\n",
+            script = script.display(),
+            first = dir.file("requests-one.log").display(),
+            second = dir.file("requests-two.log").display(),
+        );
+        let servers = ServerList::parse(&text).expect("the servers parse");
+        let piece = crate::Mcp::new(servers, Vec::new(), CONNECT_LIMIT, Duration::from_secs(120));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("the test runtime builds");
+        runtime.block_on(piece.ready());
+        let request = CallRequest {
+            call: String::from("call_1"),
+            tool: String::from("mcp__two__search"),
+            arguments: serde_json::Map::new(),
+        };
+        let outcome = runtime.block_on(piece.run(&request, Cancel::new()));
+        assert_eq!(outcome.error, None, "the call went through: {outcome:?}");
+        let one = std::fs::read_to_string(dir.file("requests-one.log")).expect("one's log");
+        let two = std::fs::read_to_string(dir.file("requests-two.log")).expect("two's log");
+        assert!(
+            !one.contains("tools/call"),
+            "the call did not go to the other server: {one:?}"
+        );
+        assert!(two.contains("tools/call"), "the call went to two: {two:?}");
+    }
+
+    /// Dropping the piece stops the servers, and their processes are
+    /// gone: the sleepers each server started are the ids the fake
+    /// server wrote, and the guards end them if the piece did not.
+    #[test]
+    fn dropping_the_piece_stops_the_servers_and_their_processes() {
+        let dir = TestDir::new();
+        let script = dir.write("fake-mcp.sh", &crate::testing::script_text());
+        let text = format!(
+            "[[mcp.servers]]\nname = \"one\"\ncommand = \"/bin/sh\"\nargs = [{script:?}, {first:?}, \"child\"]\n\n\
+             [[mcp.servers]]\nname = \"two\"\ncommand = \"/bin/sh\"\nargs = [{script:?}, {second:?}, \"child\"]\n",
+            script = script.display(),
+            first = dir.file("requests-one.log").display(),
+            second = dir.file("requests-two.log").display(),
+        );
+        let servers = ServerList::parse(&text).expect("the servers parse");
+        let piece = crate::Mcp::new(servers, Vec::new(), CONNECT_LIMIT, Duration::from_secs(120));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("the test runtime builds");
+        runtime.block_on(piece.ready());
+        // The sleepers' pids are the logs' first lines, read and
+        // guarded before anything else: whatever fails, they end with
+        // the test.
+        let mut sleepers = Vec::new();
+        for name in ["one", "two"] {
+            let started = std::time::Instant::now();
+            let log = dir.file(&format!("requests-{name}.log"));
+            let mut pid_line = None;
+            while started.elapsed() < TEST_BOUND {
+                if let Ok(written) = std::fs::read_to_string(&log)
+                    && let Some(line) = written.lines().next()
+                {
+                    pid_line = Some(line.to_owned());
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let sleeper: i32 = pid_line
+                .unwrap_or_else(|| panic!("the sleeper's pid is in {name}'s log"))
+                .trim()
+                .parse()
+                .expect("a process id");
+            sleepers.push(sleeper);
+        }
+        let guards: Vec<EndByPid> = sleepers.iter().copied().map(EndByPid).collect();
+        drop(piece);
+        for sleeper in sleepers {
+            let mut gone = false;
+            for _ in 0..50 {
+                // SAFETY: asking the system whether process `sleeper`
+                // exists; signal 0 changes nothing.
+                if unsafe { libc::kill(sleeper, 0) } != 0 {
+                    gone = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            assert!(gone, "the sleeper {sleeper} died with the piece");
+        }
+        drop(guards);
+    }
+}

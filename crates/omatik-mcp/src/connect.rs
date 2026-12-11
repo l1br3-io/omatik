@@ -18,15 +18,11 @@
 use std::time::Duration;
 
 use rmcp::model::{ClientCapabilities, ClientConfig, Implementation, ProtocolVersion};
-use rmcp::service::{Peer, RoleClient, serve_client};
+use rmcp::service::{RoleClient, serve_client};
 use rmcp::transport::TokioChildProcess;
 use tokio::process::Command;
 
 use crate::config::Server;
-
-/// How long a server has to answer the handshake, when the piece is
-/// built with the default (SPEC-mcp.md, "A run").
-pub const DEFAULT_CONNECT_LIMIT: Duration = Duration::from_secs(30);
 
 /// How long the end of a server waits for rmcp's own cleanup, after
 /// the group was killed. The group is already gone, so this returns at
@@ -131,7 +127,7 @@ pub(crate) fn build_command(server: &Server, environment: &[(String, String)]) -
 /// "Safety"), so the pattern is repeated here. A process is never
 /// found through the text of `ps`: the number is taken when the
 /// process is spawned.
-fn kill_group(pid: Option<i32>) {
+pub(crate) fn kill_group(pid: Option<i32>) {
     if let Some(pid) = pid {
         // The server leads a process group of its own, so the group's
         // number is the pid; a negative pid names the group.
@@ -144,6 +140,12 @@ fn kill_group(pid: Option<i32>) {
 }
 
 impl ConnectedServer {
+    /// The peer of the running client: the asks (`tools/list`,
+    /// `tools/call`) go through it.
+    pub(crate) fn peer(&self) -> &rmcp::service::Peer<RoleClient> {
+        self.service.peer()
+    }
+
     /// Stops the server: its whole process group is killed at once,
     /// and rmcp's own cleanup is waited for within a bound, which
     /// reaps the process omatik started. rmcp's own stop alone would
@@ -210,12 +212,6 @@ pub(crate) async fn connect(
         Ok(Ok(service)) => service,
     };
     Ok(ConnectedServer { service, pid })
-}
-
-/// The peer of a connected server: the asks (`tools/list`,
-/// `tools/call`) go through it.
-pub(crate) fn peer(connected: &ConnectedServer) -> &Peer<RoleClient> {
-    connected.service.peer()
 }
 
 /// Lists the tools a connected server offers, within the limit, and
