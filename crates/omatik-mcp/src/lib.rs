@@ -102,10 +102,11 @@ impl Mcp {
 impl Drop for Mcp {
     fn drop(&mut self) {
         // However the run ended, every server's whole process group is
-        // killed at once, with SIGKILL. Nobody waits for a server to
-        // leave on its own: rmcp's own cleanup of the running service
-        // is not waited for here (a drop cannot await); the kill above
-        // is what stops the server, and the process it started.
+        // killed at once, with SIGKILL, by the loop below. Nobody
+        // waits for a server to leave on its own, and rmcp's own
+        // cleanup of the running service is not waited for here (a
+        // drop cannot await): the kill is what stops the server, and
+        // the process it started.
         let Ok(slots) = self.slots.lock() else {
             return;
         };

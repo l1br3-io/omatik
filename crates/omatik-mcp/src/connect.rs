@@ -289,11 +289,14 @@ async fn connect_http(server: &Server, limit: Duration) -> Result<ConnectedServe
     let name = server.name().to_owned();
     let url = server.url().expect("a url server has a url").to_owned();
     // What a server sends is untrusted: the transport's own limits are
-    // ours, one mebibyte per message. (The child-process transport has
-    // no such knob - see the finding at the listing task.)
+    // ours, one mebibyte per message. The child-process transport has
+    // no such knob: rmcp 3.12.1 reads a child's line with a limit of
+    // 16 MiB of its own, and its builder exposes no way to lower it
+    // (the Findings of tasks/mcp.md).
     let mut config = StreamableHttpClientTransportConfig::with_uri(url);
-    // No session to establish: each request stands alone, the way the
-    // tests' scripted server answers.
+    // rmcp's own default: the initialize may come back without a
+    // session id, and when a server gives one, it is sent back on
+    // every later request. The tests' scripted server gives none.
     config.allow_stateless = true;
     config.max_json_response_size = crate::tools::MAX_MESSAGE_BYTES;
     config.max_sse_event_size = crate::tools::MAX_MESSAGE_BYTES;
@@ -511,14 +514,11 @@ mod tests {
         assert_eq!(carried, given, "exactly the environment handed in");
     }
 
-    /// A server that exits at once is a problem, and one that never
-    /// answers ends at the limit. Neither is a failure of the run:
-    /// both come back as errors, and the errors name the server.
     /// A scripted HTTP server on 127.0.0.1 with port 0, answering
     /// each request from a table. Built only for these tests: the
-    /// crate depends on no other adapter, so this test carries its own
-    /// (the fake model server of the `openai` crate is the pattern,
-    /// not a dependency).
+    /// crate depends on no other adapter, so these tests carry their
+    /// own (the fake model server of the `openai` crate is the
+    /// pattern, not a dependency).
     #[cfg(all(test, feature = "http"))]
     mod http_tests {
         use std::io::{Read, Write};
@@ -700,9 +700,16 @@ mod tests {
                 .first()
                 .expect("the one server")
                 .clone();
-            crate::connect::connect(&server, &[], Duration::from_secs(10))
-                .await
-                .expect("the server answers")
+            // A server over HTTP has no directory; the piece still
+            // hands one in, and the transport takes none.
+            crate::connect::connect(
+                &server,
+                &[],
+                Duration::from_secs(10),
+                std::path::Path::new(""),
+            )
+            .await
+            .expect("the server answers")
         }
 
         /// Over HTTP: the tools are listed under
@@ -767,6 +774,7 @@ mod tests {
                     &server,
                     &[],
                     Duration::from_secs(1),
+                    std::path::Path::new(""),
                 ))
                 .expect_err("no answer is a problem");
             let waited = started.elapsed();
@@ -782,6 +790,9 @@ mod tests {
         }
     }
 
+    /// A server that exits at once is a problem, and one that never
+    /// answers ends at the limit. Neither is a failure of the run:
+    /// both come back as errors, and the errors name the server.
     #[test]
     fn exit_and_silent_are_problems_and_the_second_ends_at_the_limit() {
         let dir = TestDir::new();

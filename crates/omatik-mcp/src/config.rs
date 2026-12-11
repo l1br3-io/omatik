@@ -298,25 +298,22 @@ fn server_from_table(mut table: toml::Table, index: u32) -> Result<Server, Serve
             }
         },
     };
-    let mut _had_args = false;
+    let had_args = table.contains_key("args");
     let args = match table.remove("args") {
         None => Vec::new(),
-        Some(value) => {
-            _had_args = true;
-            match value.as_array() {
-                Some(values) => {
-                    let mut args = Vec::with_capacity(values.len());
-                    for value in values {
-                        match value.as_str() {
-                            Some(arg) => args.push(arg.to_owned()),
-                            None => return Err(ServerError::BadArgs { server: name }),
-                        }
+        Some(value) => match value.as_array() {
+            Some(values) => {
+                let mut args = Vec::with_capacity(values.len());
+                for value in values {
+                    match value.as_str() {
+                        Some(arg) => args.push(arg.to_owned()),
+                        None => return Err(ServerError::BadArgs { server: name }),
                     }
-                    args
                 }
-                None => return Err(ServerError::BadArgs { server: name }),
+                args
             }
-        }
+            None => return Err(ServerError::BadArgs { server: name }),
+        },
     };
     let url = match table.remove("url") {
         None => None,
@@ -338,7 +335,7 @@ fn server_from_table(mut table: toml::Table, index: u32) -> Result<Server, Serve
                 return Err(ServerError::UrlNeedsFullBuild { server: name });
             }
             #[cfg(feature = "http")]
-            if _had_args {
+            if had_args && cfg!(feature = "http") {
                 return Err(ServerError::ArgsWithUrl { server: name });
             }
         }
@@ -371,8 +368,8 @@ mod tests {
     #[test]
     fn a_command_server_is_read_in_both_builds_and_a_url_one_with_http() {
         // The second server is written only with the `http` feature
-        // on; without it the mut has nothing to do.
-        #[cfg_attr(not(feature = "http"), allow(unused_mut))]
+        // on; `cfg!` keeps the push in both builds, so the mut is
+        // used in both.
         let mut text = String::from(
             "model = \"qwen3:8b\"\n\n\
              [[mcp.servers]]\n\
@@ -380,12 +377,13 @@ mod tests {
              command = \"npx\"\n\
              args = [\"-y\", \"@modelcontextprotocol/server-docs\"]\n",
         );
-        #[cfg(feature = "http")]
-        text.push_str(
-            "\n[[mcp.servers]]\n\
-             name = \"remote\"\n\
-             url = \"http://127.0.0.1:8000/mcp\"\n",
-        );
+        if cfg!(feature = "http") {
+            text.push_str(
+                "\n[[mcp.servers]]\n\
+                 name = \"remote\"\n\
+                 url = \"http://127.0.0.1:8000/mcp\"\n",
+            );
+        }
         let list = ServerList::parse(&text).expect("the servers parse");
         let servers = list.servers();
         #[cfg(not(feature = "http"))]
@@ -555,6 +553,15 @@ command = \"echo\"
             .expect_err("arguments go with a command");
             assert!(matches!(error, ServerError::ArgsWithUrl { .. }), "{error}");
         }
+    }
+
+    /// A `url` that is not text is refused, naming the server.
+    #[test]
+    fn a_url_of_the_wrong_shape_is_refused() {
+        let error = ServerList::parse("[[mcp.servers]]\nname = \"remote\"\nurl = 3\n")
+            .expect_err("a number is not an address");
+        assert!(matches!(error, ServerError::BadUrl { .. }), "{error}");
+        assert!(error.to_string().contains("remote"), "{error}");
     }
 
     /// A name with a letter outside ASCII is refused, and the error

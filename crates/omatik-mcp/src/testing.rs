@@ -490,8 +490,11 @@ mod tests {
     }
 
     /// With `child`, the script starts a long sleep before it answers
-    /// anything, and the sleeper's process id is the first line of the
-    /// log file. The guard ends the sleeper whenever the test ends.
+    /// anything: the log's first line parses as a process id, and the
+    /// guard ends that process whenever the test ends. That the pid is
+    /// the sleeper's own is how the script is written (`echo $!`
+    /// before the read loop), not something a pid can prove - another
+    /// process's number parses the same way.
     #[test]
     fn with_child_the_sleeper_pid_is_the_first_line_of_the_log() {
         let dir = TestDir::new();

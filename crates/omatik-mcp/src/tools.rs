@@ -1,8 +1,14 @@
 //! rmcp tools to the core's tool type, and results back.
 //!
-//! What a server sends is untrusted input: at most one mebibyte is
-//! taken from one message (SPEC-mcp.md, "The tools"), and every field
-//! is taken as it came, never guessed.
+//! What a server sends is untrusted input. The bound of one mebibyte
+//! per message is kept at this crate's layer, after rmcp parsed the
+//! line: rmcp reads a child server's line with a limit of 16 MiB of
+//! its own, and 3.12.1 gives no way to lower it, so one message can
+//! make omatik hold that much before this crate sees it. Over HTTP the
+//! transport's two size limits are set to one mebibyte. Within the
+//! crate, a listing over the bound is refused, and a result of any
+//! size reaches the model as its first and last 10,000 characters
+//! only. Every field is taken as it came, never guessed.
 //!
 //! The two clippy warnings of `SPEC.md` stand here: a slice is never
 //! indexed without a bound, and arithmetic never wraps silently.
@@ -13,9 +19,10 @@ use std::time::Duration;
 use omatik_core::adapter::ToolSpec;
 use rmcp::model::Tool;
 
-/// At most this many bytes are taken from one message a server sends:
-/// a message may hold 1 MiB, and all of it would go to the model
-/// without this (SPEC-mcp.md, question 62).
+/// The most bytes a listing of tools may take: a message may hold 1
+/// MiB, and all of it would go to the model without this (SPEC-mcp.md,
+/// question 62). The bound is kept here, after rmcp parsed the line;
+/// see the comment at the top of this file.
 pub(crate) const MAX_MESSAGE_BYTES: usize = 1_024 * 1_024;
 
 /// What went wrong with what a server offered or answered. Every one
