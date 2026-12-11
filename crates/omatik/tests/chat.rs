@@ -1594,3 +1594,92 @@ fn a_run_at_its_turn_limit_says_so() {
         "the run ended at the limit: {session}"
     );
 }
+
+/// `--policy` is the session's policy file: a call the rules allow
+/// runs with no question, and its `tool.result` says who allowed it.
+#[test]
+fn the_policy_flag_names_the_rules_the_session_runs_by() {
+    let world = sandbox();
+    let policy = world.root().join("the-rules.toml");
+    std::fs::write(
+        &policy,
+        "[[rules]]\ntool = \"shell\"\ncommand = \"echo asked*\"\ndecision = \"allow\"\n",
+    )
+    .expect("the policy file is written");
+    let server = start_server();
+    server.script(echo_call(r#"{"command":"echo asked"}"#));
+    server.script(text_stream("the answer goes on."));
+    let policy_text = policy.display().to_string();
+    let outcome = harness::run_binary(
+        &[
+            "chat",
+            "--model",
+            "test-model",
+            "--policy",
+            &policy_text,
+            "--base-url",
+            &server_url(&server),
+        ],
+        &[],
+        &world.work,
+        &world.home,
+        b"ask the tool\n/quit\n",
+    );
+    assert_eq!(outcome.code, 0, "the session ends: {:?}", outcome.stderr);
+    let stdout = String::from_utf8_lossy(&outcome.stdout);
+    assert!(
+        !stdout.contains("y: allow once"),
+        "a rule-allowed call is asked no question: {stdout:?}"
+    );
+    assert!(
+        stdout.contains("the answer goes on."),
+        "the answer goes on: {stdout:?}"
+    );
+    let files = session_files(&world);
+    let session = std::fs::read_to_string(&files[0]).expect("the session is readable");
+    assert!(
+        session.contains(r#""allowed_by":"rule""#),
+        "the rule allowed the call: {session}"
+    );
+}
+
+/// A working directory that is a file is a usage error: exit 2, the
+/// line on standard error, and nothing on standard output. The
+/// policy file is named beside it, so the line is the working
+/// directory's own, not the policy read's.
+#[test]
+fn a_working_directory_that_is_a_file_ends_with_exit_two() {
+    let world = sandbox();
+    let not_a_directory = world.root().join("a-file");
+    std::fs::write(&not_a_directory, "not a directory\n").expect("the file is written");
+    let policy = world.root().join("the-rules.toml");
+    std::fs::write(&policy, "").expect("the policy file is written");
+    let cwd = not_a_directory.display().to_string();
+    let policy_text = policy.display().to_string();
+    let outcome = harness::run_binary(
+        &[
+            "chat",
+            "--model",
+            "test-model",
+            "--cwd",
+            &cwd,
+            "--policy",
+            &policy_text,
+        ],
+        &[],
+        &world.work,
+        &world.home,
+        b"",
+    );
+    assert_eq!(outcome.code, 2, "a usage error ends with exit 2");
+    assert!(
+        outcome.stdout.is_empty(),
+        "nothing is written on the lines: {:?}",
+        outcome.stdout
+    );
+    let stderr = String::from_utf8_lossy(&outcome.stderr);
+    assert!(
+        stderr.contains(&format!("not a directory: {cwd}")),
+        "the line names the path: {stderr}"
+    );
+}
