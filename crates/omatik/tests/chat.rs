@@ -431,3 +431,290 @@ fn settings_that_do_not_resolve_end_before_the_banner() {
         "no banner is written before the error"
     );
 }
+
+/// The session files the world holds, sorted by name.
+fn session_files(world: &Sandbox) -> Vec<PathBuf> {
+    let mut paths: Vec<PathBuf> = std::fs::read_dir(world.home.join("sessions"))
+        .expect("the sessions directory is there")
+        .map(|entry| entry.expect("the entry is readable").path())
+        .collect();
+    paths.sort();
+    paths
+}
+
+/// The run a session file's `run.started` names as resumed: none
+/// inside when the field is null, none outside when no `run.started`
+/// line is there.
+fn resumed_of(path: &PathBuf) -> Option<Option<String>> {
+    let text = std::fs::read_to_string(path).expect("the session file is readable");
+    text.lines().find_map(|line| {
+        let value = serde_json::from_str::<serde_json::Value>(line).ok()?;
+        if value.get("kind")?.as_str()? == "run.started" {
+            Some(value.get("resumed")?.as_str().map(str::to_owned))
+        } else {
+            None
+        }
+    })
+}
+
+/// The body of the request the server holds at `at`.
+fn request_body(server: &FakeModelServer, at: usize) -> String {
+    String::from_utf8(server.requests()[at].body.clone()).expect("the request body is text")
+}
+
+/// Three prompts in a row: each run's `resumed` names the run before
+/// it, and the third request the fake model server records holds the
+/// first exchange. Every run is saved on its own.
+#[test]
+fn three_prompts_in_a_row_each_run_resumed_from_the_one_before() {
+    let world = sandbox();
+    let server = start_server();
+    server.script(text_stream("the first answer."));
+    server.script(text_stream("the second answer."));
+    server.script(text_stream("the third answer."));
+    let lines = TestLines::new();
+    let done = serve_soon(
+        a_request(lines.clone(), None, Some("test-model".to_owned()), None),
+        world.work.clone(),
+        environment(&world, &server),
+    );
+    lines.feed("the first question");
+    lines.feed("the second question");
+    lines.feed("the third question");
+    lines.feed("/quit");
+    assert_eq!(the_code(done), 0, "the session ends");
+    let third = request_body(&server, 2);
+    assert!(
+        third.contains("the first question") && third.contains("the first answer."),
+        "the third request holds the first exchange: {third}"
+    );
+
+    // Three runs, saved on their own, and the line of `resumed` is
+    // total: one run begins from nothing, and the other two name the
+    // two other runs.
+    let files = session_files(&world);
+    assert_eq!(files.len(), 3, "each run is saved on its own");
+    let resumed: Vec<Option<String>> = files
+        .iter()
+        .map(|path| resumed_of(path).expect("every run starts"))
+        .collect();
+    let named: Vec<String> = resumed.iter().flatten().cloned().collect();
+    let ids: Vec<String> = files
+        .iter()
+        .map(|path| {
+            path.file_stem()
+                .expect("the file is named by the run")
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    assert_eq!(named.len(), 2, "two of the three runs resume: {resumed:?}");
+    for name in &named {
+        assert!(
+            ids.contains(name),
+            "each resumed names one of the runs: {name} in {ids:?}"
+        );
+    }
+    let begins_at_nothing = resumed.iter().filter(|one| one.is_none()).count();
+    assert_eq!(begins_at_nothing, 1, "one run begins from nothing");
+}
+
+/// `/new` starts a new session: the next run has `resumed` null, and
+/// the model is asked with no earlier exchange.
+#[test]
+fn new_starts_the_next_run_from_nothing() {
+    let world = sandbox();
+    let server = start_server();
+    server.script(text_stream("the first answer."));
+    server.script(text_stream("the second answer."));
+    let lines = TestLines::new();
+    let done = serve_soon(
+        a_request(lines.clone(), None, Some("test-model".to_owned()), None),
+        world.work.clone(),
+        environment(&world, &server),
+    );
+    lines.feed("the first question");
+    lines.feed("/new");
+    lines.feed("the second question");
+    lines.feed("/quit");
+    assert_eq!(the_code(done), 0, "the session ends");
+    let second = request_body(&server, 1);
+    assert!(
+        second.contains("the second question"),
+        "the second question is asked: {second}"
+    );
+    assert!(
+        !second.contains("the first question") && !second.contains("the first answer."),
+        "no earlier exchange is in the request: {second}"
+    );
+
+    // Neither run resumes anything: the first began the session from
+    // nothing, and the one after `/new` began a fresh chain.
+    let files = session_files(&world);
+    assert_eq!(files.len(), 2, "two runs, saved on their own");
+    for path in &files {
+        assert_eq!(
+            resumed_of(path),
+            Some(None),
+            "no run resumes after /new: {}",
+            path.display()
+        );
+    }
+    // The run after `/new` is its own file, and holds no earlier
+    // exchange.
+    let fresh = files
+        .iter()
+        .find(|path| {
+            std::fs::read_to_string(path)
+                .expect("the session is readable")
+                .contains("the second question")
+        })
+        .expect("the run after /new is saved");
+    let fresh_text = std::fs::read_to_string(fresh).expect("the session is readable");
+    assert!(
+        !fresh_text.contains("the first question"),
+        "the run after /new holds no earlier exchange: {fresh_text}"
+    );
+}
+
+/// `--resume <run id>` begins the chain at an earlier run, read back
+/// from the store the way `omatik run` reads it back.
+#[test]
+fn resume_begins_the_chain_at_an_earlier_run() {
+    let world = sandbox();
+    let server = start_server();
+    server.script(text_stream("the earlier answer."));
+    let earlier = harness::run_binary(
+        &[
+            "run",
+            "--model",
+            "test-model",
+            "--base-url",
+            &server_url(&server),
+            "the earlier question",
+        ],
+        &[],
+        &world.work,
+        &world.home,
+        b"",
+    );
+    assert_eq!(earlier.code, 0, "the earlier run completed");
+
+    // The run id of the earlier run: the one file its world holds.
+    let files = session_files(&world);
+    assert_eq!(files.len(), 1, "the earlier run is saved");
+    let earlier_id = files[0]
+        .file_stem()
+        .expect("the file is named by the run")
+        .to_string_lossy()
+        .into_owned();
+
+    server.script(text_stream("the later answer."));
+    let lines = TestLines::new();
+    let mut request = a_request(lines.clone(), None, Some("test-model".to_owned()), None);
+    request.resume = Some(earlier_id.clone());
+    let done = serve_soon(request, world.work.clone(), environment(&world, &server));
+    lines.feed("the later question");
+    lines.feed("/quit");
+    assert_eq!(the_code(done), 0, "the session ends");
+    let first_chat_request = request_body(&server, 1);
+    assert!(
+        first_chat_request.contains("the earlier question")
+            && first_chat_request.contains("the earlier answer."),
+        "the chain begins at the earlier run's conversation: {first_chat_request}"
+    );
+
+    // The chat's own run names the earlier one in its `resumed`.
+    let files = session_files(&world);
+    assert_eq!(files.len(), 2, "the earlier run and the chat's own");
+    let chat_run = files
+        .iter()
+        .find(|path| resumed_of(path).is_some_and(|inner| inner.is_some()))
+        .expect("the chat's run resumes");
+    assert_eq!(
+        resumed_of(chat_run)
+            .expect("the chat's run starts")
+            .as_deref(),
+        Some(earlier_id.as_str()),
+        "the chat's first run names the run the flag named"
+    );
+}
+
+/// `--continue` begins the chain at the latest run started in the
+/// working directory.
+#[test]
+fn continue_begins_the_chain_at_the_latest_run() {
+    let world = sandbox();
+    let server = start_server();
+    server.script(text_stream("the earlier answer."));
+    let earlier = harness::run_binary(
+        &[
+            "run",
+            "--model",
+            "test-model",
+            "--base-url",
+            &server_url(&server),
+            "the earlier question",
+        ],
+        &[],
+        &world.work,
+        &world.home,
+        b"",
+    );
+    assert_eq!(earlier.code, 0, "the earlier run completed");
+    let files = session_files(&world);
+    let earlier_id = files[0]
+        .file_stem()
+        .expect("the file is named by the run")
+        .to_string_lossy()
+        .into_owned();
+
+    server.script(text_stream("the later answer."));
+    let lines = TestLines::new();
+    let mut request = a_request(lines.clone(), None, Some("test-model".to_owned()), None);
+    request.continue_latest = true;
+    let done = serve_soon(request, world.work.clone(), environment(&world, &server));
+    lines.feed("the later question");
+    lines.feed("/quit");
+    assert_eq!(the_code(done), 0, "the session ends");
+    let first_chat_request = request_body(&server, 1);
+    assert!(
+        first_chat_request.contains("the earlier answer."),
+        "the chain begins at the latest run: {first_chat_request}"
+    );
+    let files = session_files(&world);
+    let chat_run = files
+        .iter()
+        .find(|path| resumed_of(path).is_some_and(|inner| inner.is_some()))
+        .expect("the chat's run resumes");
+    assert_eq!(
+        resumed_of(chat_run)
+            .expect("the chat's run starts")
+            .as_deref(),
+        Some(earlier_id.as_str())
+    );
+}
+
+/// A run that cannot be found is one line, and the session goes on
+/// (nothing starts for it).
+#[test]
+fn a_run_that_cannot_be_found_is_one_line_and_the_session_goes_on() {
+    let world = sandbox();
+    let server = start_server();
+    let lines = TestLines::new();
+    let mut request = a_request(lines.clone(), None, Some("test-model".to_owned()), None);
+    request.resume = Some("0123456789abcdef0123456789abcdef".to_owned());
+    let done = serve_soon(request, world.work.clone(), environment(&world, &server));
+    lines.feed("/quit");
+    assert_eq!(the_code(done), 0, "the session goes on");
+    let transcript = lines.transcript();
+    assert!(
+        transcript.contains("cannot be resumed"),
+        "one line names the run that cannot be read: {transcript:?}"
+    );
+    assert_eq!(
+        server.requests().len(),
+        0,
+        "nothing starts for a run that cannot be found"
+    );
+}

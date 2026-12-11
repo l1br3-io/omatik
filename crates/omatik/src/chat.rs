@@ -24,8 +24,9 @@ use omatik_core::run::{RunId, RunInput};
 
 use crate::assemble::{Agent, AssembleError, assemble};
 use crate::output::TextSink;
-use crate::run::WallClock;
+use crate::run::{WallClock, resume_from};
 use crate::settings::{self, FileText, Flags, Settings, SettingsError, read_policy_file};
+use omatik_store::SessionStore;
 
 /// What went wrong before the session began. Each one is a usage
 /// error: the exit code is 2, the reason is on standard error, and no
@@ -372,6 +373,11 @@ struct Session {
     last_run: Option<RunId>,
     /// The agent put together before the banner, for the first prompt.
     ready: Option<(Agent, RunId)>,
+    /// The chain the flags asked for, read back before the loop: the
+    /// run to begin at and the conversation it ended with. An error is
+    /// the one line the session says about it, and the session goes on
+    /// from nothing.
+    begin_chain: Result<Option<(RunId, Vec<Message>)>, String>,
 }
 
 impl Session {
@@ -494,6 +500,21 @@ impl Session {
             .lock()
             .expect("the router lock holds")
             .write_own("omatik chat. Type /help for the commands.", None);
+        match std::mem::replace(&mut self.begin_chain, Ok(None)) {
+            Ok(Some((run, conversation))) => {
+                self.last_run = Some(run);
+                self.conversation = conversation;
+            }
+            Ok(None) => {}
+            Err(reason) => {
+                // A run that cannot be found is one line, and the
+                // session goes on from nothing.
+                self.router
+                    .lock()
+                    .expect("the router lock holds")
+                    .write_own(&format!("this run cannot be resumed: {reason}"), None);
+            }
+        }
         loop {
             {
                 let mut router = self.router.lock().expect("the router lock holds");
@@ -517,6 +538,12 @@ impl Session {
             }
             match trimmed {
                 "/quit" => return 0,
+                "/new" => {
+                    // The model forgets the earlier exchange: the next
+                    // run begins from nothing.
+                    self.conversation = Vec::new();
+                    self.last_run = None;
+                }
                 "/help" => {
                     let mut router = self.router.lock().expect("the router lock holds");
                     router.write_own("/help   the commands", None);
@@ -627,6 +654,31 @@ pub fn serve(
         &run_id,
     )?;
 
+    // The chain the flags ask for, read back the way `run` reads it
+    // back: one walk, no second copy of it. A run that cannot be found
+    // is one line, and the session goes on from nothing.
+    let begin_chain = if let Some(id) = &request.resume {
+        match SessionStore::open(&resolved.home) {
+            Err(error) => Err(error.to_string()),
+            Ok(store) => resume_from(&store, id)
+                .map(Some)
+                .map_err(|error| error.to_string()),
+        }
+    } else if request.continue_latest {
+        match SessionStore::open(&resolved.home) {
+            Err(error) => Err(error.to_string()),
+            Ok(store) => match store.latest(&resolved.working_directory.display().to_string()) {
+                Err(error) => Err(error.to_string()),
+                Ok(None) => Err("no run started in this directory".to_owned()),
+                Ok(Some(summary)) => resume_from(&store, &summary.id)
+                    .map(Some)
+                    .map_err(|error| error.to_string()),
+            },
+        }
+    } else {
+        Ok(None)
+    };
+
     let session = Session {
         settings: resolved,
         file_text,
@@ -639,6 +691,7 @@ pub fn serve(
         conversation: Vec::new(),
         last_run: None,
         ready: Some((agent, run_id)),
+        begin_chain,
     };
     let code = runtime.block_on(session.run(reads_receiver, leave_receiver, outbox));
     // The session is over: every run has ended, every sink has taken

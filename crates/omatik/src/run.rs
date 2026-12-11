@@ -217,7 +217,8 @@ fn write_warnings<W: std::io::Write>(
 /// line is walked back run by run, oldest first. A run further back
 /// that the store no longer has ends the walk there, and so does a run
 /// met twice; nothing is said. The run the new one names in its own
-/// `resumed` is the one the flag named.
+/// `resumed` is the one the flag named. The chat session walks the
+/// same line, so this one function is the only copy of the walk.
 ///
 /// # Errors
 /// `RunError::Resume` when the run is not a run id, when the run the
@@ -226,7 +227,10 @@ fn write_warnings<W: std::io::Write>(
 /// of the line that is gone is a normal thing, and the walk ends there
 /// without a word, but a run that is there and still cannot be read
 /// back is a damaged store, and it is heard.
-fn resume_from(store: &SessionStore, id: &str) -> Result<(RunId, Vec<Message>), RunError> {
+pub(crate) fn resume_from(
+    store: &SessionStore,
+    id: &str,
+) -> Result<(RunId, Vec<Message>), RunError> {
     // The run id is checked before the store reads: what keeps the run
     // safe is plain in the order, and no text outside `sessions/` is
     // opened for a text that was never a run id.
