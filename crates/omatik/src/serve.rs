@@ -233,7 +233,7 @@ pub fn command(
     omatik_serve::guard::guard(address, token.clone())
         .map_err(|error| anyhow::anyhow!("{error}"))?;
     let home =
-        omatik_store::paths::default_dir(&lookup).map_err(|error| anyhow::anyhow!("{error}"))?;
+        omatik_store::paths::default_dir(lookup).map_err(|error| anyhow::anyhow!("{error}"))?;
     let store =
         omatik_store::SessionStore::open(&home).map_err(|error| anyhow::anyhow!("{error}"))?;
     let control = omatik_serve::ServeControl::new();

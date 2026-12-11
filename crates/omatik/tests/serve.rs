@@ -98,7 +98,7 @@ impl StderrLines {
     fn drain_within(&self) -> Vec<String> {
         let started = Instant::now();
         let mut lines = Vec::new();
-        while let Some(line) = self.lines.recv_timeout(Duration::from_secs(1)).ok() {
+        while let Ok(line) = self.lines.recv_timeout(Duration::from_secs(1)) {
             lines.push(line);
             assert!(
                 started.elapsed() < WAIT_BOUND,
@@ -891,10 +891,10 @@ fn find_the_plain_value(root: &Path, token: &str) -> Vec<std::path::PathBuf> {
             let path = entry.path();
             if path.is_dir() {
                 stack.push(path);
-            } else if let Ok(text) = std::fs::read_to_string(&path) {
-                if text.contains(token) {
-                    found.push(path);
-                }
+            } else if let Ok(text) = std::fs::read_to_string(&path)
+                && text.contains(token)
+            {
+                found.push(path);
             }
         }
     }
