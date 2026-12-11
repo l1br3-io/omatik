@@ -160,14 +160,21 @@ pub fn run(
             .map(|file| file.warnings.as_slice())
             .unwrap_or(&[]);
         let _ = write_warnings(&mut std::io::stderr(), warnings, request.err_is_terminal);
-        assemble(
-            &resolved,
-            file_text.as_ref(),
-            request.mode,
-            request.err_is_terminal,
-            environment,
-            &run_id,
-        )?
+        // The sink is this command's to give: what text or JSON mode
+        // has always handed, on the standard streams. The cost on a
+        // text mode's last line is shown when both prices are set in
+        // the policy file, which is read here already.
+        let sink: Box<dyn omatik_core::adapter::EventSink> = match request.mode {
+            Mode::Text { out_is_terminal } => Box::new(crate::output::TextSink::new(
+                std::io::stdout(),
+                std::io::stderr(),
+                out_is_terminal,
+                request.err_is_terminal,
+                settings::prices(&file_settings),
+            )),
+            Mode::Json => Box::new(crate::output::JsonSink::new(std::io::stdout())),
+        };
+        assemble(&resolved, file_text.as_ref(), sink, environment, &run_id)?
     };
     let (conversation, resumed) = resumed
         .map(|(id, conversation)| (conversation, Some(id)))
@@ -351,8 +358,9 @@ fn exit_code(output: &RunOutput) -> u8 {
     }
 }
 
-/// The wall clock of the machine, for the events' moments.
-struct WallClock;
+/// The wall clock of the machine, for the events' moments. The chat
+/// session stamps its runs with it too, one clock, one place.
+pub(crate) struct WallClock;
 
 impl Clock for WallClock {
     fn now_ms(&self) -> u64 {
