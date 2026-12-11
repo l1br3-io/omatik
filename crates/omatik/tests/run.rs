@@ -2412,4 +2412,139 @@ mod mcp_end_to_end {
             "the server did not run in the binary's own directory: {first:?}"
         );
     }
+
+    /// Kills the process ids it holds, when it drops: a red run's
+    /// clean-up, so no test leaves a server or its sleeper behind.
+    struct KillOnDrop(Vec<i32>);
+
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            for pid in &self.0 {
+                let _ = std::process::Command::new("/bin/kill")
+                    .args(["-s", "KILL", &pid.to_string()])
+                    .status();
+            }
+        }
+    }
+
+    /// Whether the process is there: asked by signal 0, which changes
+    /// nothing.
+    fn a_process_is_alive(pid: i32) -> bool {
+        std::process::Command::new("/bin/kill")
+            .args(["-0", &pid.to_string()])
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+
+    /// Question 78, end to end: a first Ctrl-C while a server is
+    /// still starting ends the run at once. The model holds its
+    /// answer, so the run is between getting ready — which starts the
+    /// server — and the first model question when the signal comes;
+    /// the wait being ended is the server's. The child ends with 130
+    /// within five seconds (the red is the 28.5 seconds a handshake
+    /// that ignores the cancel waits), no event says the handshake
+    /// timed out, the run's last status is `stopped`, and the server
+    /// and its sleeper are gone.
+    #[test]
+    fn a_ctrl_c_while_a_server_is_starting_ends_the_run_at_once() {
+        use std::io::Read as _;
+
+        let world = sandbox();
+        let model = start_server();
+        // The model holds its answer long past the test's end.
+        model.script(ScriptedResponse {
+            before: std::time::Duration::from_secs(600),
+            abort: false,
+            status: 200,
+            headers: vec![("content-type".to_owned(), "text/event-stream".to_owned())],
+            body: vec![Piece {
+                delay: std::time::Duration::ZERO,
+                bytes: b"data: {\"choices\":[{\"delta\":{\"content\":\"late\"}}]}\n\n".to_vec(),
+            }],
+        });
+        std::fs::write(world.work.join("omatik.toml"), "")
+            .expect("the sandbox's omatik.toml is written");
+        let log = write_mcp_server(&world.work, "hang");
+        let args = json_run(&model, "Say hello.");
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let mut child = spawn_binary(&refs, &[], &world.work, &world.home, b"");
+        let binary_guard = child.id() as i32;
+
+        // The script's own id and the sleeper's, as `hang` writes
+        // them, first in the log. Guards on both, so a red run or a
+        // panic leaves nothing behind.
+        let started_log = std::time::Instant::now();
+        let pids = loop {
+            if let Ok(written) = std::fs::read_to_string(&log) {
+                let lines: Vec<&str> = written.lines().collect();
+                if lines.len() >= 2 {
+                    let script: i32 = lines[0].trim().parse().expect("the script's id");
+                    let sleeper: i32 = lines[1].trim().parse().expect("the sleeper's id");
+                    break (script, sleeper);
+                }
+            }
+            assert!(
+                started_log.elapsed() < std::time::Duration::from_secs(15),
+                "the two process ids were never written"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        let _cleanup = KillOnDrop(vec![binary_guard, pids.0, pids.1]);
+
+        // The signal, one and a half seconds after the ids are in the
+        // log.
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        let signal = std::process::Command::new("/bin/kill")
+            .args(["-s", "INT", &binary_guard.to_string()])
+            .status()
+            .expect("the signal is sent");
+        assert!(signal.success(), "the signal was sent to the child");
+
+        // The child ends within five seconds: the wait the cancel
+        // ends is the server's start, not the handshake's whole limit.
+        let started = std::time::Instant::now();
+        let status = loop {
+            match child.try_wait().expect("the child's status is known") {
+                Some(status) => break status,
+                None => {
+                    assert!(
+                        started.elapsed() < std::time::Duration::from_secs(5),
+                        "the child did not end within the bound: {:?}",
+                        started.elapsed()
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+            }
+        };
+        assert_eq!(status.code(), Some(130), "the run was interrupted");
+
+        // The child is done and both processes are gone before the
+        // pipes are read to their end: a sleeper left behind would
+        // hold the standard error it inherited and hang every read.
+        let started = std::time::Instant::now();
+        loop {
+            if !a_process_is_alive(pids.0) && !a_process_is_alive(pids.1) {
+                break;
+            }
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(5),
+                "the server and its sleeper did not end"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        let mut stdout = Vec::new();
+        child
+            .stdout
+            .take()
+            .expect("standard output is piped")
+            .read_to_end(&mut stdout)
+            .expect("the events are read");
+        let stdout = String::from_utf8(stdout).expect("the events are text");
+        assert!(
+            !stdout.contains("handshake"),
+            "no event says the handshake timed out: {stdout}"
+        );
+        assert_eq!(the_last_status(&stdout), "stopped");
+    }
 }
