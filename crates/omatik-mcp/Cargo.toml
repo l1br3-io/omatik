@@ -4,3 +4,23 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+
+[features]
+# Servers reached over the streamable HTTP transport. Off by default:
+# the transport brings `reqwest` (SPEC-mcp.md, "Two build shapes").
+http = ["rmcp/transport-streamable-http-client-reqwest"]
+# The fake MCP server of the tests, an `sh` script. Off by default.
+testing = []
+
+[dependencies]
+# The `[[mcp.servers]]` table of `omatik.toml`, with its checks.
+serde = { workspace = true }
+thiserror = { workspace = true }
+toml = "1.2.3"
+# The client and its transports (SPEC-mcp.md, "Tech stack"). Pinned
+# exactly: the boundary refuses a major bump, and 3.13.0 is not in the
+# offline cache.
+rmcp = { version = "=3.12.1", default-features = false, features = [
+    "client",
+    "transport-child-process",
+] }
