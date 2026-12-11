@@ -293,6 +293,9 @@ impl Tools for FakeTools {
 /// built-in default, which this fake does not second-guess.
 pub struct FakePolicy {
     table: HashMap<String, Decision>,
+    /// The flag the fake sets when it is asked to decide. The run hands
+    /// no flag to a policy, so a test hands one over itself.
+    cancel_on_decide: Option<Cancel>,
     asked: Mutex<Vec<CallRequest>>,
 }
 
@@ -301,6 +304,7 @@ impl FakePolicy {
     pub fn new() -> Self {
         Self {
             table: HashMap::new(),
+            cancel_on_decide: None,
             asked: Mutex::new(Vec::new()),
         }
     }
@@ -308,6 +312,13 @@ impl FakePolicy {
     /// One rule: this tool gets this decision.
     pub fn with_rule(mut self, tool: &str, decision: Decision) -> Self {
         self.table.insert(tool.to_owned(), decision);
+        self
+    }
+
+    /// Asked to decide, the fake sets this flag, then answers from its
+    /// table as before.
+    pub fn with_cancel_on_decide(mut self, cancel: Cancel) -> Self {
+        self.cancel_on_decide = Some(cancel);
         self
     }
 
@@ -329,6 +340,9 @@ impl Policy for FakePolicy {
             .lock()
             .expect("no test holds the policy")
             .push(request.clone());
+        if let Some(cancel) = &self.cancel_on_decide {
+            cancel.cancel();
+        }
         Box::pin(std::future::ready(self.table.get(&request.tool).cloned()))
     }
 }

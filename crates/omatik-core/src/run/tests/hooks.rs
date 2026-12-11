@@ -5,9 +5,11 @@ use super::{
     a_tool_call, ask_setup, assert_events_match, plain_turn, read_file_spec, request_with,
     shell_spec,
 };
-use crate::adapter::{AdapterError, Decision, EventSink, HookOutcome, Moment, Policy, TurnItem};
+use crate::adapter::{
+    AdapterError, Cancel, Decision, EventSink, HookOutcome, Moment, Policy, TurnItem,
+};
 use crate::conversation::Part;
-use crate::event::{AllowedBy, DeniedBy, Kind, RunStatus};
+use crate::event::{AllowedBy, DeniedBy, HookRan, Kind, RunStatus};
 use crate::fakes::{
     FakeAsk, FakeHooks, FakePolicy, FakeStore, FakeTools, RecordingSink, ScriptedProvider,
     ScriptedTurn, block_on,
@@ -23,6 +25,18 @@ fn the_run_finished_hook_ran(kind: &Kind) -> bool {
 /// The `hook.ran` of `run-started`.
 fn the_run_started_hook_ran(kind: &Kind) -> bool {
     matches!(kind, Kind::HookRan(ran) if ran.event == "run-started")
+}
+
+/// The `hook.ran` events of `before-tool`, as the store holds them.
+fn the_before_tool_hooks_ran(store: &FakeStore) -> Vec<HookRan> {
+    store
+        .events()
+        .iter()
+        .filter_map(|event| match event.kind() {
+            Kind::HookRan(ran) if ran.event == "before-tool" => Some(ran.clone()),
+            _ => None,
+        })
+        .collect()
 }
 
 /// The `run.completed`, whatever its status.
@@ -1127,12 +1141,23 @@ fn a_hook_that_cancels_at_run_started_asks_the_model_nothing() {
 
 /// A hook that sets the cancel flag at `before_tool` and does not block
 /// stops the call before the tool runs: no `tool.result`, and the run
-/// ends stopped.
+/// ends stopped. The flag is looked at when the hooks come back, so the
+/// `hook.ran` of the hook that set it is in the store first.
 #[test]
 fn a_cancel_at_before_tool_stops_the_call_before_the_tool_runs() {
     let store = FakeStore::new();
     let tools = FakeTools::new(vec![shell_spec()]);
-    let hooks = FakeHooks::new().with_cancel_at(Moment::BeforeTool);
+    let hooks = FakeHooks::new()
+        .with_cancel_at(Moment::BeforeTool)
+        .with_outcomes(
+            Moment::BeforeTool,
+            vec![HookOutcome {
+                hook: "hooks/gate.sh".to_owned(),
+                blocked: false,
+                error: None,
+                duration_ms: 120,
+            }],
+        );
     let policy = FakePolicy::new().with_rule(
         "shell",
         Decision::Allow {
@@ -1150,6 +1175,17 @@ fn a_cancel_at_before_tool_stops_the_call_before_the_tool_runs() {
 
     assert_eq!(output.status, RunStatus::Stopped);
     assert!(tools.ran().is_empty(), "the tool never runs");
+    assert_eq!(
+        the_before_tool_hooks_ran(&store),
+        vec![HookRan {
+            hook: "hooks/gate.sh".to_owned(),
+            event: "before-tool".to_owned(),
+            blocked: false,
+            error: None,
+            duration_ms: 120,
+        }],
+        "the hook.ran of the hook that set the flag is in the store"
+    );
     let saw_result = store
         .events()
         .iter()
@@ -1158,7 +1194,8 @@ fn a_cancel_at_before_tool_stops_the_call_before_the_tool_runs() {
 }
 
 /// The same cancel with a block: the flag is looked at first, so there
-/// is no `tool.denied` either, and nothing of the tool follows.
+/// is no `tool.denied` either, and nothing of the tool follows. The block
+/// itself is in `hook.ran`, and goes no further.
 #[test]
 fn a_cancel_at_before_tool_beats_a_block() {
     let store = FakeStore::new();
@@ -1191,6 +1228,17 @@ fn a_cancel_at_before_tool_beats_a_block() {
 
     assert_eq!(output.status, RunStatus::Stopped);
     assert!(tools.ran().is_empty(), "the tool never runs");
+    assert_eq!(
+        the_before_tool_hooks_ran(&store),
+        vec![HookRan {
+            hook: "scripts/gate.sh".to_owned(),
+            event: "before-tool".to_owned(),
+            blocked: true,
+            error: Some("the hook refused".to_owned()),
+            duration_ms: 120,
+        }],
+        "the block is in hook.ran, and the store holds nothing else of it"
+    );
     let saw_denied = store
         .events()
         .iter()
@@ -1201,4 +1249,71 @@ fn a_cancel_at_before_tool_beats_a_block() {
         .any(|event| matches!(event.kind(), Kind::ToolResult(_)));
     assert!(!saw_denied, "the flag is looked at before any block");
     assert!(!saw_result, "no tool.result follows a cut call");
+}
+
+/// A cancel flag that is up before the hooks of `before_tool` would be
+/// asked: a rule allows the call, and the policy sets the flag while it
+/// decides. The call ends there. The hooks are asked nothing at
+/// `before_tool`, though a hook is scripted there; no `hook.ran` of
+/// `before-tool` is in the store; the call is neither denied nor run;
+/// and the run ends stopped.
+#[test]
+fn a_cancel_flag_up_before_the_before_tool_hooks_asks_the_hooks_nothing() {
+    let store = FakeStore::new();
+    let tools = FakeTools::new(vec![shell_spec()]);
+    let hooks = FakeHooks::new().with_outcomes(
+        Moment::BeforeTool,
+        vec![HookOutcome {
+            hook: "hooks/gate.sh".to_owned(),
+            blocked: false,
+            error: None,
+            duration_ms: 120,
+        }],
+    );
+    let hooks_handle = hooks.clone();
+    let cancel = Cancel::new();
+    let policy = FakePolicy::new()
+        .with_rule(
+            "shell",
+            Decision::Allow {
+                allowed_by: AllowedBy::Rule,
+            },
+        )
+        .with_cancel_on_decide(cancel.clone());
+    let mut request = hook_setup(
+        &store,
+        hooks,
+        tools.clone(),
+        Some(Box::new(policy)),
+        "Done.",
+    );
+    request.cancel = cancel;
+    let output = block_on(run(request));
+
+    assert_eq!(output.status, RunStatus::Stopped);
+    assert!(tools.ran().is_empty(), "the tool never runs");
+    let asked_moments: Vec<Moment> = hooks_handle
+        .asked()
+        .into_iter()
+        .map(|(moment, _)| moment)
+        .collect();
+    assert_eq!(
+        asked_moments,
+        [Moment::RunStarted, Moment::RunFinished],
+        "the hooks are asked nothing at before_tool"
+    );
+    assert!(
+        the_before_tool_hooks_ran(&store).is_empty(),
+        "no hook.ran of before-tool is in the store"
+    );
+    let saw_denied = store
+        .events()
+        .iter()
+        .any(|event| matches!(event.kind(), Kind::ToolDenied(_)));
+    let saw_result = store
+        .events()
+        .iter()
+        .any(|event| matches!(event.kind(), Kind::ToolResult(_)));
+    assert!(!saw_denied, "the call is not denied");
+    assert!(!saw_result, "the call does not run");
 }
