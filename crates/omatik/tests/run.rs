@@ -2456,11 +2456,14 @@ mod mcp_end_to_end {
         let args = json_run(&model, "Say hello.");
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
         let mut child = spawn_binary(&refs, &[], &world.work, &world.home, b"");
-        let binary_guard = child.id() as i32;
+        // The binary is guarded from the spawn: a red in the loop
+        // below — the ids never coming, a line not parsing — must not
+        // leave it running until the model's hold ends, 600 seconds.
+        let _binary = KillOnDrop(vec![child.id() as i32]);
 
         // The script's own id and the sleeper's, as `hang` writes
-        // them, first in the log. Guards on both, so a red run or a
-        // panic leaves nothing behind.
+        // them, first in the log. The guard below keeps the two, so a
+        // red there leaves neither behind.
         let started_log = std::time::Instant::now();
         let pids = loop {
             if let Ok(written) = std::fs::read_to_string(&log) {
@@ -2477,13 +2480,13 @@ mod mcp_end_to_end {
             );
             std::thread::sleep(std::time::Duration::from_millis(20));
         };
-        let _cleanup = KillOnDrop(vec![binary_guard, pids.0, pids.1]);
+        let _cleanup = KillOnDrop(vec![pids.0, pids.1]);
 
         // The signal, one and a half seconds after the ids are in the
         // log.
         std::thread::sleep(std::time::Duration::from_millis(1500));
         let signal = std::process::Command::new("/bin/kill")
-            .args(["-s", "INT", &binary_guard.to_string()])
+            .args(["-s", "INT", &child.id().to_string()])
             .status()
             .expect("the signal is sent");
         assert!(signal.success(), "the signal was sent to the child");
