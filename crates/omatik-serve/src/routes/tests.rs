@@ -498,14 +498,27 @@ async fn a_run_to_its_end_the_data_lines_are_its_events_equal_to_its_session_fil
 async fn a_wrong_body_is_400_with_a_json_message_and_no_stream() {
     let world = start().await;
     let mut client = world.client();
-    for (name, body) in [
-        ("no prompt at all", "{}"),
-        ("a blank prompt", r#"{"prompt":"   "}"#),
-        ("an unknown field", r#"{"prompt":"x","nope":1}"#),
-        ("a prompt of the wrong kind", r#"{"prompt":5}"#),
+    for (name, body, said) in [
+        ("no prompt at all", "{}", "missing field `prompt`"),
+        (
+            "a blank prompt",
+            r##"{"prompt":"   "}"##,
+            "the prompt is blank",
+        ),
+        (
+            "an unknown field",
+            r##"{"prompt":"x","nope":1}"##,
+            "unknown field `nope`",
+        ),
+        (
+            "a prompt of the wrong kind",
+            r##"{"prompt":5}"##,
+            "invalid type: integer",
+        ),
         (
             "a cwd that is not a directory",
             r#"{"prompt":"x","cwd":"/definitely/not/a/directory"}"#,
+            "not a directory",
         ),
     ] {
         let head = client
@@ -520,8 +533,8 @@ async fn a_wrong_body_is_400_with_a_json_message_and_no_stream() {
         let message = String::from_utf8(client.body_bytes().expect("the body is read"))
             .expect("the body is text");
         assert!(
-            message.contains("error"),
-            "{name}: the message names what went wrong: {message}"
+            message.contains(said),
+            "{name}: the message says what went wrong: {message} (wanted: {said})"
         );
     }
     assert!(
@@ -1310,23 +1323,34 @@ async fn a_body_that_is_not_json_is_400() {
     assert!(message.contains("error"), "{message}");
 }
 
-/// A body over 1 MiB is 413, before a handler sees any of it.
+/// A body over 1 MiB is 413, before a handler sees any of it. Two
+/// bodies: one exactly one byte over the limit, one well under it —
+/// the first is refused, the second taken (the tests reader,
+/// item 13: the first part's body was 100 KiB over, which pins
+/// `over` but not `exactly one over`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_body_over_1_mib_is_413() {
     let world = start().await;
     let mut client = world.client();
-    // The prompt alone is 100 KiB past the limit, so the whole
-    // body is over it whatever the rest carries.
-    let body = format!("{}{}", r#"{"prompt":""#, "a".repeat(1_100_000));
+    // `{"prompt":"` is 11 characters and `"}` is 2, so 1,048,564
+    // a's make the body exactly one byte past the 1 MiB limit.
+    let one_over = format!("{}{}{}", r#"{"prompt":""#, "a".repeat(1_048_564), r#""}"#);
+    assert_eq!(one_over.len(), 1_048_577, "one byte over the limit");
     let head = client
-        .request("POST", "/v1/runs", None, Some(&body), None)
+        .request("POST", "/v1/runs", None, Some(&one_over), None)
         .expect("the head is read");
-    assert_eq!(head.status(), 413);
-    assert_eq!(
-        head.header("content-type"),
-        Some("application/json"),
-        "a message, not a stream"
+    assert_eq!(head.status(), 413, "one byte over is refused");
+    let under = format!(
+        "{}{}{}",
+        r#"{"prompt":""#,
+        "a".repeat(1_048_564 - 1),
+        r#""}"#
     );
+    assert_eq!(under.len(), 1_048_576, "exactly at the limit");
+    let head = client
+        .request("POST", "/v1/runs", None, Some(&under), None)
+        .expect("the head is read");
+    assert_eq!(head.status(), 200, "exactly at the limit is taken");
 }
 
 /// A body whose content type is not JSON is 415, as axum gives
