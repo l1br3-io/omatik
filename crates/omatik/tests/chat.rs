@@ -837,6 +837,49 @@ fn a_resume_text_that_is_not_a_run_id_is_one_line_and_the_session_goes_on() {
     );
 }
 
+/// A `--resume` of a run whose file is there and holds no conversation
+/// is one line too, with the store's words for the run and the core's
+/// for why, and the session goes on (nothing starts for it). The
+/// session file is written by hand, in the shape the store's own test
+/// of the same error uses: one line, a tool call with no message of
+/// the model before it.
+#[test]
+fn a_resume_of_a_run_that_holds_no_conversation_is_one_line_and_the_session_goes_on() {
+    let world = sandbox();
+    let server = start_server();
+    let run = "9".repeat(32);
+    let line = format!(
+        "{{\"v\":1,\"run\":\"{run}\",\"seq\":1,\"at\":10,\
+         \"kind\":\"tool.call\",\"call\":\"call_1\",\"tool\":\"shell\",\
+         \"arguments\":{{\"command\":\"ls\"}}}}\n"
+    );
+    std::fs::create_dir_all(world.home.join("sessions")).expect("the sessions directory is made");
+    std::fs::write(
+        world.home.join("sessions").join(format!("{run}.jsonl")),
+        line,
+    )
+    .expect("the session file is written");
+    let lines = TestLines::new();
+    let mut request = a_request(lines.clone(), None, Some("test-model".to_owned()), None);
+    request.resume = Some(run.clone());
+    let done = serve_soon(request, world.work.clone(), environment(&world, &server));
+    lines.feed("/quit");
+    assert_eq!(the_code(done), 0, "the session goes on");
+    let transcript = lines.transcript();
+    assert!(
+        transcript.contains(&format!(
+            "this run cannot be resumed: {run}: the events do not hold a conversation: \
+             a tool call came before any message of the model\n"
+        )),
+        "one line, the store's words for the run and the core's for why: {transcript:?}"
+    );
+    assert_eq!(
+        server.requests().len(),
+        0,
+        "nothing starts for a run that cannot be read back"
+    );
+}
+
 /// The arguments of the one shell call the ask tests use.
 fn echo_call(arguments: &str) -> harness::ScriptedResponse {
     harness::tool_call_stream("call_1", "shell", arguments)
