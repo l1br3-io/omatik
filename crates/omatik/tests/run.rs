@@ -2173,11 +2173,11 @@ fn write_mcp_server(world: &harness::Sandbox, mode: &str) -> std::path::PathBuf 
     log
 }
 
-/// Case mcp-1: a call of `mcp__docs__search` runs through the policy,
-/// its result is in the events, and `mcp__docs__lookup`, marked
-/// read-only by its server, is allowed by the built-in default.
+/// Case mcp-1: a call of `mcp__docs__search` runs through the policy
+/// (the rule names the tool) and its result is in the events. The
+/// read-only default case is the next test's.
 #[test]
-fn an_mcp_tool_call_runs_and_a_read_only_one_is_allowed_by_the_default() {
+fn an_mcp_tool_call_runs_through_the_policy() {
     let world = sandbox();
     // The rule names the tool and nothing else: an MCP call carries no
     // `command` argument, so a rule narrowed by one would never match.
@@ -2216,14 +2216,6 @@ fn an_mcp_tool_call_runs_and_a_read_only_one_is_allowed_by_the_default() {
         output.contains("found") && output.contains("also found"),
         "the server's answer is in the result: {output:?}"
     );
-
-    // The second turn asks for `mcp__docs__lookup` on its own: with no
-    // rule for it, the read-only mark its server gave lets it through
-    // by the built-in default.
-    server.script(tool_call_stream("call_2", "mcp__docs__lookup", "{}"));
-    server.script(text_stream("Looked it up."));
-    // (A second script entry is consumed by the next model turn of the
-    // same run only; the lookup case runs in its own run below.)
 }
 
 /// Case mcp-1b: `mcp__docs__lookup` with no rule naming it is allowed
