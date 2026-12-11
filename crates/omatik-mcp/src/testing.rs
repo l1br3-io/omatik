@@ -25,7 +25,8 @@ pub fn script_text() -> String {
         r#"#!/bin/sh
 # The fake MCP server of the omatik-mcp tests. The first argument is
 # the log file, where every request is appended; the second chooses how
-# it behaves: nothing, exit, silent, image, slow, big, child.
+# it behaves: nothing, exit, silent, image, slow, big, child, where,
+# env.
 log="$1"
 mode="${2:-}"
 
@@ -38,6 +39,15 @@ child)
   # line of its own, first in the log.
   /bin/sleep 3000 &
   echo $! >> "$log"
+  ;;
+where)
+  # The directory the server runs in, first in the log.
+  pwd -P >> "$log"
+  ;;
+env)
+  # The names of the variables the server was given, never their
+  # values, first in the log.
+  env | sed 's/=.*//' | sort >> "$log"
   ;;
 esac
 

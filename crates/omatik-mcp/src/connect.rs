@@ -100,16 +100,25 @@ impl rmcp::handler::client::ClientHandler for OmatikClient {
 }
 
 /// Builds the command a server of the table is started with: its
-/// program, its arguments, and exactly the environment handed in. One
-/// function, so a test can read what it made without starting
-/// anything.
-pub(crate) fn build_command(server: &Server, environment: &[(String, String)]) -> Command {
+/// program, its arguments, exactly the environment handed in, and the
+/// directory it starts in, the run's working directory as a hook and a
+/// `shell` call run in it (SPEC-mcp.md, question 70). One function, so
+/// a test can read what it made without starting anything.
+pub(crate) fn build_command(
+    server: &Server,
+    environment: &[(String, String)],
+    cwd: &std::path::Path,
+) -> Command {
     let program = server.command().expect("a command server has a command");
     let mut command = Command::new(program);
     command.args(server.args());
     // What a server sees is handed in, never omatik's whole
     // environment: exactly the filtered list, nothing inherited.
     command.env_clear().envs(environment.iter().cloned());
+    // The server runs where the run runs, as a hook and a `shell`
+    // call do: a server that resolves a path against its directory
+    // sees the one the run names.
+    command.current_dir(cwd);
     // The server leads a process group of its own, so the stop can end
     // it and everything it started together.
     command.process_group(0);
@@ -181,6 +190,7 @@ pub(crate) async fn connect(
     server: &Server,
     environment: &[(String, String)],
     limit: Duration,
+    cwd: &std::path::Path,
 ) -> Result<ConnectedServer, ConnectError> {
     // A server with a command is a child process. One with a `url` is
     // reached over HTTP, in the full build only: the parse refuses a
@@ -196,7 +206,7 @@ pub(crate) async fn connect(
             });
         }
     }
-    connect_child(server, environment, limit).await
+    connect_child(server, environment, limit, cwd).await
 }
 
 /// Starts a server of the table as a child process and does the
@@ -205,9 +215,10 @@ async fn connect_child(
     server: &Server,
     environment: &[(String, String)],
     limit: Duration,
+    cwd: &std::path::Path,
 ) -> Result<ConnectedServer, ConnectError> {
     let name = server.name().to_owned();
-    let command = build_command(server, environment);
+    let command = build_command(server, environment, cwd);
     let transport = TokioChildProcess::new(command).map_err(|cause| ConnectError::Spawn {
         server: name.clone(),
         cause: cause.to_string(),
@@ -240,7 +251,9 @@ async fn connect_child(
 
 /// Reaches a server of the table over the streamable HTTP transport,
 /// within the limit. That transport brings `reqwest`, which is why it
-/// is not in the default build (SPEC-mcp.md, "Two build shapes").
+/// is not in the default build (SPEC-mcp.md, "Two build shapes"). A
+/// server over HTTP has no directory of its own: the url names where
+/// it is.
 #[cfg(feature = "http")]
 async fn connect_http(server: &Server, limit: Duration) -> Result<ConnectedServer, ConnectError> {
     use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
@@ -343,6 +356,7 @@ mod tests {
             &server,
             &[],
             Duration::from_secs(10),
+            dir.path(),
         ))
         .expect("the server answers");
         // The pid the connect call took at spawn, and the guard that
@@ -376,6 +390,7 @@ mod tests {
             &server,
             &[],
             Duration::from_secs(10),
+            dir.path(),
         ))
         .expect("the server answers");
         // The sleeper's pid is the log's first line, read and guarded
@@ -412,8 +427,8 @@ mod tests {
     }
 
     /// The command holds the program and the arguments of the table,
-    /// and exactly the environment handed in. No key is in it. The
-    /// command is read without starting anything.
+    /// exactly the environment handed in, and the directory handed in.
+    /// No key is in it. The command is read without starting anything.
     #[test]
     fn the_command_holds_the_program_the_arguments_and_exactly_the_environment() {
         let dir = TestDir::new();
@@ -422,7 +437,12 @@ mod tests {
             String::from("OMATIK_MCP_TEST_ENV"),
             String::from("invented"),
         )];
-        let command = crate::connect::build_command(&server, &environment);
+        let command = crate::connect::build_command(&server, &environment, dir.path());
+        assert_eq!(
+            command.as_std().get_current_dir(),
+            Some(dir.path()),
+            "the command starts in the directory handed in"
+        );
         let std_command = command.as_std();
         assert_eq!(
             std_command.get_program().to_string_lossy(),
@@ -737,6 +757,7 @@ mod tests {
             &exit_server,
             &[],
             Duration::from_secs(10),
+            dir.path(),
         ))
         .expect_err("a server that exits at once is a problem");
         assert!(
@@ -750,6 +771,7 @@ mod tests {
             &silent_server,
             &[],
             Duration::from_secs(1),
+            dir.path(),
         ))
         .expect_err("a server that never answers is a problem");
         let waited = started.elapsed();
@@ -761,6 +783,146 @@ mod tests {
         assert!(
             shown.contains("docs") && shown.contains("1 second"),
             "the error names the server and the limit: {shown}"
+        );
+    }
+
+    /// The server runs in the directory the piece was built with, the
+    /// run's working directory: the fake with `where` writes the
+    /// directory it runs in as the log's first line.
+    #[test]
+    fn the_server_runs_in_the_directory_handed_in() {
+        let dir = TestDir::new();
+        let (server, log) = a_server(&dir, "where");
+        let _connected = crate::testdir::block_on(crate::connect::connect(
+            &server,
+            &[],
+            Duration::from_secs(10),
+            dir.path(),
+        ))
+        .expect("the server answers");
+        let started = std::time::Instant::now();
+        let mut first_line = None;
+        while started.elapsed() < TEST_BOUND {
+            if let Ok(written) = std::fs::read_to_string(&log)
+                && let Some(line) = written.lines().next()
+            {
+                first_line = Some(line.to_owned());
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let where_it_ran = first_line
+            .expect("the directory is written")
+            .trim()
+            .to_owned();
+        assert_eq!(
+            std::fs::canonicalize(&where_it_ran).expect("the server's directory resolves"),
+            std::fs::canonicalize(dir.path()).expect("the test's directory resolves"),
+            "the server ran in the directory handed in, not omatik's own"
+        );
+    }
+
+    /// The names of the variables a `/bin/sh` started exactly this way
+    /// carries: the handed ones, and whatever the shell adds of its
+    /// own. The list is taken from a shell the test starts with the
+    /// same environment and nothing inherited, so the test hardcodes
+    /// no name of any machine.
+    fn sh_environment_names(environment: &[(String, String)]) -> Vec<String> {
+        let listed = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg("env | sed 's/=.*//' | sort")
+            .env_clear()
+            .envs(environment.iter().cloned())
+            .output()
+            .expect("the baseline shell runs");
+        assert!(
+            listed.status.success(),
+            "the baseline shell ends well: {:?}",
+            String::from_utf8_lossy(&listed.stderr)
+        );
+        let mut names = String::from_utf8_lossy(&listed.stdout)
+            .lines()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        names.sort();
+        names.dedup();
+        names
+    }
+
+    /// The server gets exactly the environment handed in, and nothing
+    /// of omatik's own: the names it logs are the handed ones and the
+    /// shell's own additions, and no other.
+    #[test]
+    fn the_server_gets_exactly_the_handed_environment() {
+        let dir = TestDir::new();
+        let (server, log) = a_server(&dir, "env");
+        let environment = vec![
+            (
+                String::from("OMATIK_MCP_TEST_ENV"),
+                String::from("invented"),
+            ),
+            (
+                String::from("OMATIK_MCP_TEST_SECOND"),
+                String::from("also invented"),
+            ),
+        ];
+        let expected = sh_environment_names(&environment);
+        let _connected = crate::testdir::block_on(crate::connect::connect(
+            &server,
+            &environment,
+            Duration::from_secs(10),
+            dir.path(),
+        ))
+        .expect("the server answers");
+        let names: std::collections::BTreeSet<String> =
+            String::from_utf8_lossy(&std::fs::read(&log).expect("the log is written"))
+                .lines()
+                .filter(|line| !line.contains("\"jsonrpc\""))
+                .map(str::to_owned)
+                .collect();
+        let expected: std::collections::BTreeSet<String> = expected.into_iter().collect();
+        assert_eq!(
+            names, expected,
+            "the names are the handed ones and the shell's own, and no other"
+        );
+    }
+
+    /// The handshake proposes the protocol version the client speaks:
+    /// `2025-11-25`, the newest with an `initialize` step. rmcp does
+    /// not check that a server's answer matches, so the request the
+    /// fake logged is what pins it.
+    #[test]
+    fn the_handshake_proposes_2025_11_25() {
+        let dir = TestDir::new();
+        let (server, log) = a_server(&dir, "none");
+        let _connected = crate::testdir::block_on(crate::connect::connect(
+            &server,
+            &[],
+            Duration::from_secs(10),
+            dir.path(),
+        ))
+        .expect("the server answers");
+        let started = std::time::Instant::now();
+        let mut asked = None;
+        while started.elapsed() < TEST_BOUND {
+            if let Ok(written) = std::fs::read_to_string(&log)
+                && let Some(line) = written.lines().find(|line| line.contains("\"initialize\""))
+            {
+                asked = Some(line.to_owned());
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let asked: serde_json::Value =
+            serde_json::from_str(asked.expect("the initialize request is in the log").trim())
+                .expect("the request is one JSON object");
+        assert_eq!(
+            asked
+                .get("params")
+                .and_then(|params| params.get("protocolVersion"))
+                .and_then(serde_json::Value::as_str),
+            Some("2025-11-25"),
+            "the version the handshake proposes: {asked}"
         );
     }
 }

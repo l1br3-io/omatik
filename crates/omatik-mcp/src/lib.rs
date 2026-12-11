@@ -65,6 +65,10 @@ pub struct Mcp {
     connect_limit: Duration,
     /// How long one tool call may wait.
     call_limit: Duration,
+    /// The directory a server starts in: the run's working directory,
+    /// as a hook and a `shell` call run in it (SPEC-mcp.md, question
+    /// 70).
+    cwd: std::path::PathBuf,
     /// What getting ready found: one slot per server that came up.
     slots: Arc<Mutex<Vec<Slot>>>,
     /// The tools of every server that came up, under their
@@ -74,18 +78,21 @@ pub struct Mcp {
 
 impl Mcp {
     /// Builds the piece from the tables the file parsed, the filtered
-    /// environment a server is started with, and the two limits.
+    /// environment a server is started with, the two limits, and the
+    /// run's working directory a server starts in.
     pub fn new(
         servers: ServerList,
         environment: Vec<(String, String)>,
         connect_limit: Duration,
         call_limit: Duration,
+        cwd: impl Into<std::path::PathBuf>,
     ) -> Self {
         Self {
             servers,
             environment,
             connect_limit,
             call_limit,
+            cwd: cwd.into(),
             slots: Arc::new(Mutex::new(Vec::new())),
             specs: Arc::new(Mutex::new(Vec::new())),
         }
@@ -131,6 +138,7 @@ impl omatik_core::adapter::Tools for Mcp {
         let servers = self.servers.clone();
         let environment = self.environment.clone();
         let connect_limit = self.connect_limit;
+        let cwd = self.cwd.clone();
         let slots = Arc::clone(&self.slots);
         let specs = Arc::clone(&self.specs);
         Box::pin(async move {
@@ -139,7 +147,7 @@ impl omatik_core::adapter::Tools for Mcp {
             let mut found = Vec::new();
             for server in servers.servers() {
                 let name = server.name().to_owned();
-                match crate::connect::connect(server, &environment, connect_limit).await {
+                match crate::connect::connect(server, &environment, connect_limit, &cwd).await {
                     Err(error) => problems.push(error.to_string()),
                     Ok(connected) => {
                         match crate::connect::list_tools(&connected, &name, connect_limit).await {
@@ -249,7 +257,13 @@ mod tests {
             log = log.display(),
         );
         let servers = ServerList::parse(&text).expect("the server parses");
-        crate::Mcp::new(servers, Vec::new(), CONNECT_LIMIT, Duration::from_secs(120))
+        crate::Mcp::new(
+            servers,
+            Vec::new(),
+            CONNECT_LIMIT,
+            Duration::from_secs(120),
+            dir.path(),
+        )
     }
 
     /// Getting ready starts the server and joins its list: the tools
@@ -324,6 +338,7 @@ mod tests {
             Vec::new(),
             CONNECT_LIMIT,
             Duration::from_secs(120),
+            dir.path(),
         ));
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -387,7 +402,13 @@ mod tests {
             second = dir.file("requests-two.log").display(),
         );
         let servers = ServerList::parse(&text).expect("the servers parse");
-        let piece = crate::Mcp::new(servers, Vec::new(), CONNECT_LIMIT, Duration::from_secs(120));
+        let piece = crate::Mcp::new(
+            servers,
+            Vec::new(),
+            CONNECT_LIMIT,
+            Duration::from_secs(120),
+            dir.path(),
+        );
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -424,7 +445,13 @@ mod tests {
             second = dir.file("requests-two.log").display(),
         );
         let servers = ServerList::parse(&text).expect("the servers parse");
-        let piece = crate::Mcp::new(servers, Vec::new(), CONNECT_LIMIT, Duration::from_secs(120));
+        let piece = crate::Mcp::new(
+            servers,
+            Vec::new(),
+            CONNECT_LIMIT,
+            Duration::from_secs(120),
+            dir.path(),
+        );
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()

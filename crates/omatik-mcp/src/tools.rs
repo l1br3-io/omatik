@@ -376,7 +376,7 @@ mod tests {
             .first()
             .expect("the one server")
             .clone();
-        crate::connect::connect(&server, &[], Duration::from_secs(10))
+        crate::connect::connect(&server, &[], Duration::from_secs(10), dir.path())
             .await
             .expect("the server answers")
     }
