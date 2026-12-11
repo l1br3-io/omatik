@@ -2156,234 +2156,244 @@ fn a_hooks_key_of_the_wrong_shape_exits_two_saying_list_of_tables() {
 /// `omatik-mcp`'s `testing` feature: the test writes it to a file of
 /// its own and names it in the `omatik.toml` of the sandbox, with the
 /// log the script appends to as its second file.
-use omatik_mcp::testing::script_text as mcp_script_text;
+///
+/// The cases are of a build that knows the servers: in the light
+/// build the table is ignored, no server starts, and every case would
+/// fail there, so the whole module is behind `#[cfg(feature = "mcp")]`
+/// and `just check`'s light shape runs none of it.
+#[cfg(feature = "mcp")]
+mod mcp_end_to_end {
+    use omatik_mcp::testing::script_text as mcp_script_text;
 
-/// Writes the fake MCP server's script and log into the sandbox, and
-/// the `[[mcp.servers]]` table onto the `omatik.toml` of the
-/// directory the test names (the run's working directory, which a
-/// `--cwd` test points elsewhere), beside any text a test already
-/// put there.
-fn write_mcp_server(
-    world: &harness::Sandbox,
-    dir: &std::path::Path,
-    mode: &str,
-) -> std::path::PathBuf {
-    let script = world.root().join("fake-mcp.sh");
-    std::fs::write(&script, mcp_script_text()).expect("the MCP script is written");
-    let log = world.root().join("mcp-requests.log");
-    let mut text = std::fs::read_to_string(dir.join("omatik.toml")).unwrap_or_default();
-    text.push_str(&format!(
+    use super::*;
+
+    /// Writes the fake MCP server's script and log into the sandbox, and
+    /// the `[[mcp.servers]]` table onto the `omatik.toml` of the
+    /// directory the test names (the run's working directory, which a
+    /// `--cwd` test points elsewhere), beside any text a test already
+    /// put there.
+    fn write_mcp_server(
+        world: &harness::Sandbox,
+        dir: &std::path::Path,
+        mode: &str,
+    ) -> std::path::PathBuf {
+        let script = world.root().join("fake-mcp.sh");
+        std::fs::write(&script, mcp_script_text()).expect("the MCP script is written");
+        let log = world.root().join("mcp-requests.log");
+        let mut text = std::fs::read_to_string(dir.join("omatik.toml")).unwrap_or_default();
+        text.push_str(&format!(
         "\n[[mcp.servers]]\nname = \"docs\"\ncommand = \"/bin/sh\"\nargs = [{script:?}, {log:?}, \"{mode}\"]\n",
         script = script.display(),
         log = log.display(),
     ));
-    std::fs::write(dir.join("omatik.toml"), text).expect("the omatik.toml is written");
-    log
-}
+        std::fs::write(dir.join("omatik.toml"), text).expect("the omatik.toml is written");
+        log
+    }
 
-/// Case mcp-1: a call of `mcp__docs__search` runs through the policy
-/// (the rule names the tool) and its result is in the events. The
-/// read-only default case is the next test's.
-#[test]
-fn an_mcp_tool_call_runs_through_the_policy() {
-    let world = sandbox();
-    // The rule names the tool and nothing else: an MCP call carries no
-    // `command` argument, so a rule narrowed by one would never match.
-    // The rules go in first; the mcp table is appended to the same
-    // file after them.
-    std::fs::write(
-        world.work.join("omatik.toml"),
-        "[[rules]]\ntool = \"mcp__docs__search\"\ndecision = \"allow\"\n",
-    )
-    .expect("the sandbox's omatik.toml is written");
-    let _log = write_mcp_server(&world, &world.work, "none");
-    let server = start_server();
-    server.script(tool_call_stream(
-        "call_1",
-        "mcp__docs__search",
-        r#"{"query":"the docs"}"#,
-    ));
-    server.script(text_stream("Found it."));
-    let args = json_run(&server, "Search the docs.");
-    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let outcome = run_binary(&refs, &[], &world.work, &world.home, b"");
+    /// Case mcp-1: a call of `mcp__docs__search` runs through the policy
+    /// (the rule names the tool) and its result is in the events. The
+    /// read-only default case is the next test's.
+    #[test]
+    fn an_mcp_tool_call_runs_through_the_policy() {
+        let world = sandbox();
+        // The rule names the tool and nothing else: an MCP call carries no
+        // `command` argument, so a rule narrowed by one would never match.
+        // The rules go in first; the mcp table is appended to the same
+        // file after them.
+        std::fs::write(
+            world.work.join("omatik.toml"),
+            "[[rules]]\ntool = \"mcp__docs__search\"\ndecision = \"allow\"\n",
+        )
+        .expect("the sandbox's omatik.toml is written");
+        let _log = write_mcp_server(&world, &world.work, "none");
+        let server = start_server();
+        server.script(tool_call_stream(
+            "call_1",
+            "mcp__docs__search",
+            r#"{"query":"the docs"}"#,
+        ));
+        server.script(text_stream("Found it."));
+        let args = json_run(&server, "Search the docs.");
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let outcome = run_binary(&refs, &[], &world.work, &world.home, b"");
 
-    assert_eq!(outcome.code, 0, "the call ran: {:?}", outcome.stderr);
-    let run_events = events(&String::from_utf8(outcome.stdout).expect("the events are text"));
-    let result = event_of(&run_events, "tool.result").expect("the mcp call ran");
-    assert_eq!(
-        result.get("tool").and_then(serde_json::Value::as_str),
-        Some("mcp__docs__search"),
-        "the tool as the model spelled it: {result}"
-    );
-    let output = result
-        .get("output")
-        .and_then(serde_json::Value::as_str)
-        .expect("an output");
-    assert!(
-        output.contains("found") && output.contains("also found"),
-        "the server's answer is in the result: {output:?}"
-    );
-}
+        assert_eq!(outcome.code, 0, "the call ran: {:?}", outcome.stderr);
+        let run_events = events(&String::from_utf8(outcome.stdout).expect("the events are text"));
+        let result = event_of(&run_events, "tool.result").expect("the mcp call ran");
+        assert_eq!(
+            result.get("tool").and_then(serde_json::Value::as_str),
+            Some("mcp__docs__search"),
+            "the tool as the model spelled it: {result}"
+        );
+        let output = result
+            .get("output")
+            .and_then(serde_json::Value::as_str)
+            .expect("an output");
+        assert!(
+            output.contains("found") && output.contains("also found"),
+            "the server's answer is in the result: {output:?}"
+        );
+    }
 
-/// Case mcp-1b: `mcp__docs__lookup` with no rule naming it is allowed
-/// by the built-in default (`allowed_by: "default"`), because its
-/// server marked it read-only.
-#[test]
-fn an_mcp_read_only_tool_is_allowed_by_the_default() {
-    let world = sandbox();
-    let _log = write_mcp_server(&world, &world.work, "none");
-    let server = start_server();
-    server.script(tool_call_stream("call_1", "mcp__docs__lookup", "{}"));
-    server.script(text_stream("Looked it up."));
-    let args = json_run(&server, "Look up one entry.");
-    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let outcome = run_binary(&refs, &[], &world.work, &world.home, b"");
+    /// Case mcp-1b: `mcp__docs__lookup` with no rule naming it is allowed
+    /// by the built-in default (`allowed_by: "default"`), because its
+    /// server marked it read-only.
+    #[test]
+    fn an_mcp_read_only_tool_is_allowed_by_the_default() {
+        let world = sandbox();
+        let _log = write_mcp_server(&world, &world.work, "none");
+        let server = start_server();
+        server.script(tool_call_stream("call_1", "mcp__docs__lookup", "{}"));
+        server.script(text_stream("Looked it up."));
+        let args = json_run(&server, "Look up one entry.");
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let outcome = run_binary(&refs, &[], &world.work, &world.home, b"");
 
-    assert_eq!(
-        outcome.code, 0,
-        "the read-only tool was allowed: {:?}",
-        outcome.stderr
-    );
-    let run_events = events(&String::from_utf8(outcome.stdout).expect("the events are text"));
-    let result = event_of(&run_events, "tool.result").expect("the mcp call ran");
-    assert_eq!(
-        result.get("tool").and_then(serde_json::Value::as_str),
-        Some("mcp__docs__lookup")
-    );
-    assert_eq!(
-        result.get("allowed_by").and_then(serde_json::Value::as_str),
-        Some("default"),
-        "the built-in default allowed the read-only tool: {result}"
-    );
-}
+        assert_eq!(
+            outcome.code, 0,
+            "the read-only tool was allowed: {:?}",
+            outcome.stderr
+        );
+        let run_events = events(&String::from_utf8(outcome.stdout).expect("the events are text"));
+        let result = event_of(&run_events, "tool.result").expect("the mcp call ran");
+        assert_eq!(
+            result.get("tool").and_then(serde_json::Value::as_str),
+            Some("mcp__docs__lookup")
+        );
+        assert_eq!(
+            result.get("allowed_by").and_then(serde_json::Value::as_str),
+            Some("default"),
+            "the built-in default allowed the read-only tool: {result}"
+        );
+    }
 
-/// Case mcp-2: a call a rule denies gives `tool.denied` with
-/// `by: "policy"`, and the server is never asked the call: its log
-/// holds what the server was asked before the call (the handshake and
-/// the listing) and no `tools/call`. The rules go in first; the mcp
-/// table is appended to the same file after them.
-#[test]
-fn a_denied_mcp_call_reaches_no_server() {
-    let world = sandbox();
-    std::fs::write(
-        world.work.join("omatik.toml"),
-        "[[rules]]\ntool = \"mcp__docs__*\"\ndecision = \"deny\"\n",
-    )
-    .expect("the sandbox's omatik.toml is written");
-    let log = write_mcp_server(&world, &world.work, "none");
-    let server = start_server();
-    server.script(tool_call_stream(
-        "call_1",
-        "mcp__docs__search",
-        r#"{"query":"x"}"#,
-    ));
-    server.script(text_stream("The call was denied, so I stopped."));
-    let args = json_run(&server, "Search the docs.");
-    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let outcome = run_binary(&refs, &[], &world.work, &world.home, b"");
+    /// Case mcp-2: a call a rule denies gives `tool.denied` with
+    /// `by: "policy"`, and the server is never asked the call: its log
+    /// holds what the server was asked before the call (the handshake and
+    /// the listing) and no `tools/call`. The rules go in first; the mcp
+    /// table is appended to the same file after them.
+    #[test]
+    fn a_denied_mcp_call_reaches_no_server() {
+        let world = sandbox();
+        std::fs::write(
+            world.work.join("omatik.toml"),
+            "[[rules]]\ntool = \"mcp__docs__*\"\ndecision = \"deny\"\n",
+        )
+        .expect("the sandbox's omatik.toml is written");
+        let log = write_mcp_server(&world, &world.work, "none");
+        let server = start_server();
+        server.script(tool_call_stream(
+            "call_1",
+            "mcp__docs__search",
+            r#"{"query":"x"}"#,
+        ));
+        server.script(text_stream("The call was denied, so I stopped."));
+        let args = json_run(&server, "Search the docs.");
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let outcome = run_binary(&refs, &[], &world.work, &world.home, b"");
 
-    assert_eq!(outcome.code, 3, "a call was denied");
-    let run_events = events(&String::from_utf8(outcome.stdout).expect("the events are text"));
-    let denied = event_of(&run_events, "tool.denied").expect("the denial is in the events");
-    assert_eq!(
-        denied.get("by").and_then(serde_json::Value::as_str),
-        Some("policy"),
-        "the rule denied it: {denied}"
-    );
-    let written = std::fs::read_to_string(&log).expect("the log is written");
-    assert!(
-        written.contains("initialize") && written.contains("tools/list"),
-        "the server came up and was listed: {written:?}"
-    );
-    assert!(
-        !written.contains("tools/call"),
-        "the server was never asked the call: {written:?}"
-    );
-}
+        assert_eq!(outcome.code, 3, "a call was denied");
+        let run_events = events(&String::from_utf8(outcome.stdout).expect("the events are text"));
+        let denied = event_of(&run_events, "tool.denied").expect("the denial is in the events");
+        assert_eq!(
+            denied.get("by").and_then(serde_json::Value::as_str),
+            Some("policy"),
+            "the rule denied it: {denied}"
+        );
+        let written = std::fs::read_to_string(&log).expect("the log is written");
+        assert!(
+            written.contains("initialize") && written.contains("tools/list"),
+            "the server came up and was listed: {written:?}"
+        );
+        assert!(
+            !written.contains("tools/call"),
+            "the server was never asked the call: {written:?}"
+        );
+    }
 
-#[test]
-fn an_mcp_server_that_exits_at_once_is_an_error_that_is_not_fatal() {
-    let world = sandbox();
-    let _log = write_mcp_server(&world, &world.work, "exit");
-    let server = start_server();
-    server.script(text_stream(
-        "The server was down, so I answered from what I know.",
-    ));
-    let args = json_run(&server, "Search the docs.");
-    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let outcome = run_binary(&refs, &[], &world.work, &world.home, b"");
+    #[test]
+    fn an_mcp_server_that_exits_at_once_is_an_error_that_is_not_fatal() {
+        let world = sandbox();
+        let _log = write_mcp_server(&world, &world.work, "exit");
+        let server = start_server();
+        server.script(text_stream(
+            "The server was down, so I answered from what I know.",
+        ));
+        let args = json_run(&server, "Search the docs.");
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let outcome = run_binary(&refs, &[], &world.work, &world.home, b"");
 
-    assert_eq!(outcome.code, 0, "the run goes on: {:?}", outcome.stderr);
-    let run_events = events(&String::from_utf8(outcome.stdout).expect("the events are text"));
-    let error = event_of(&run_events, "error").expect("the problem is in the events");
-    assert_eq!(
-        error.get("fatal").and_then(serde_json::Value::as_bool),
-        Some(false),
-        "not fatal: {error}"
-    );
-    let completed = event_of(&run_events, "run.completed").expect("the run completed");
-    assert_eq!(
-        completed.get("status").and_then(serde_json::Value::as_str),
-        Some("completed"),
-        "the run went on: {completed}"
-    );
-}
+        assert_eq!(outcome.code, 0, "the run goes on: {:?}", outcome.stderr);
+        let run_events = events(&String::from_utf8(outcome.stdout).expect("the events are text"));
+        let error = event_of(&run_events, "error").expect("the problem is in the events");
+        assert_eq!(
+            error.get("fatal").and_then(serde_json::Value::as_bool),
+            Some(false),
+            "not fatal: {error}"
+        );
+        let completed = event_of(&run_events, "run.completed").expect("the run completed");
+        assert_eq!(
+            completed.get("status").and_then(serde_json::Value::as_str),
+            Some("completed"),
+            "the run went on: {completed}"
+        );
+    }
 
-/// Question 70, end to end: the server runs in the run's working
-/// directory, not in the directory the binary runs in. `--cwd` names
-/// a directory of the test's own; the fake server, in its `where`
-/// mode, writes `pwd -P` first in its log, and the model answers with
-/// text only, because the server starts when the run gets ready,
-/// before the first request. The log's first line is the `--cwd`
-/// directory in its canonical spelling, and it is not the canonical
-/// spelling of the binary's own directory.
-#[test]
-fn an_mcp_server_runs_in_the_cwd_directory() {
-    let world = sandbox();
-    let run_dir = world.root().join("run-here");
-    std::fs::create_dir_all(&run_dir).expect("the run directory is made");
-    // The run directory is a root of its own, like every working
-    // directory the harness makes.
-    std::fs::write(run_dir.join(".git"), "gitdir: elsewhere\n")
-        .expect("the run directory's .git is written");
-    std::fs::write(run_dir.join("omatik.toml"), "")
-        .expect("the run directory's omatik.toml is written");
-    let log = write_mcp_server(&world, &run_dir, "where");
-    let canonical = std::fs::canonicalize(&run_dir).expect("the run directory resolves");
-    let binary_dir = std::fs::canonicalize(&world.work).expect("the sandbox resolves");
-    let server = start_server();
-    server.script(text_stream("All done."));
-    let outcome = run_binary(
-        &[
-            "run",
-            "--format",
-            "json",
-            "--model",
-            "test-model",
-            "--base-url",
-            &server_url(&server),
-            "--cwd",
-            &canonical.display().to_string(),
-            "Say hello.",
-        ],
-        &[],
-        &world.work,
-        &world.home,
-        b"",
-    );
+    /// Question 70, end to end: the server runs in the run's working
+    /// directory, not in the directory the binary runs in. `--cwd` names
+    /// a directory of the test's own; the fake server, in its `where`
+    /// mode, writes `pwd -P` first in its log, and the model answers with
+    /// text only, because the server starts when the run gets ready,
+    /// before the first request. The log's first line is the `--cwd`
+    /// directory in its canonical spelling, and it is not the canonical
+    /// spelling of the binary's own directory.
+    #[test]
+    fn an_mcp_server_runs_in_the_cwd_directory() {
+        let world = sandbox();
+        let run_dir = world.root().join("run-here");
+        std::fs::create_dir_all(&run_dir).expect("the run directory is made");
+        // The run directory is a root of its own, like every working
+        // directory the harness makes.
+        std::fs::write(run_dir.join(".git"), "gitdir: elsewhere\n")
+            .expect("the run directory's .git is written");
+        std::fs::write(run_dir.join("omatik.toml"), "")
+            .expect("the run directory's omatik.toml is written");
+        let log = write_mcp_server(&world, &run_dir, "where");
+        let canonical = std::fs::canonicalize(&run_dir).expect("the run directory resolves");
+        let binary_dir = std::fs::canonicalize(&world.work).expect("the sandbox resolves");
+        let server = start_server();
+        server.script(text_stream("All done."));
+        let outcome = run_binary(
+            &[
+                "run",
+                "--format",
+                "json",
+                "--model",
+                "test-model",
+                "--base-url",
+                &server_url(&server),
+                "--cwd",
+                &canonical.display().to_string(),
+                "Say hello.",
+            ],
+            &[],
+            &world.work,
+            &world.home,
+            b"",
+        );
 
-    assert_eq!(outcome.code, 0, "the run completed: {:?}", outcome.stderr);
-    let written = std::fs::read_to_string(&log).expect("the log is written");
-    let first = written.lines().next().expect("the log's first line");
-    assert_eq!(
-        first,
-        canonical.display().to_string(),
-        "the server ran in the --cwd directory as the kernel spells it: {written:?}"
-    );
-    assert_ne!(
-        first,
-        binary_dir.display().to_string(),
-        "the server did not run in the binary's own directory: {first:?}"
-    );
+        assert_eq!(outcome.code, 0, "the run completed: {:?}", outcome.stderr);
+        let written = std::fs::read_to_string(&log).expect("the log is written");
+        let first = written.lines().next().expect("the log's first line");
+        assert_eq!(
+            first,
+            canonical.display().to_string(),
+            "the server ran in the --cwd directory as the kernel spells it: {written:?}"
+        );
+        assert_ne!(
+            first,
+            binary_dir.display().to_string(),
+            "the server did not run in the binary's own directory: {first:?}"
+        );
+    }
 }
