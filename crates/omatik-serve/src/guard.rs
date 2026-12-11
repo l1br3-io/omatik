@@ -27,28 +27,47 @@ pub enum Guard {
     Bearer(String),
 }
 
-/// The refusal to listen: the address is not loopback and no token was
-/// given. Its text says why.
+/// The refusal to listen: the address is not loopback, and no usable
+/// token was given — none at all, or one that is empty or made of
+/// blanks only (question 75). Its text says which.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error(
-    "no token was given: the address {address} is not loopback, and an address \
-     others can reach needs a token (--token <text> or OMATIK_SERVE_TOKEN)"
+    "no usable token was given{}: the address {address} is not loopback, and an address \
+     others can reach needs a token that is not empty (--token <text> or \
+     OMATIK_SERVE_TOKEN; a token that is empty or blanks only counts as none)",
+    if *empty { ", and the one given is empty or blanks only" } else { "" }
 )]
 pub struct Refusal {
     /// The address the server was asked to listen on.
     pub address: SocketAddr,
+    /// Whether a token was given but is empty or made of blanks only.
+    pub empty: bool,
+}
+
+/// Whether the text counts as no token at all: empty, or made of
+/// blanks only (question 75).
+fn is_no_token(token: &str) -> bool {
+    token.trim().is_empty()
 }
 
 /// What the guard says about listening on `address` with `token`. A
 /// loopback address needs no token, whatever was given; an address that
-/// is not loopback needs one, and without it the answer is a refusal.
+/// is not loopback needs one, and without a usable one — none, or an
+/// empty one (question 75) — the answer is a refusal.
 pub fn guard(address: SocketAddr, token: Option<String>) -> Result<Guard, Refusal> {
     if address.ip().is_loopback() {
         return Ok(Guard::Loopback);
     }
     match token {
+        Some(token) if is_no_token(&token) => Err(Refusal {
+            address,
+            empty: true,
+        }),
         Some(token) => Ok(Guard::Bearer(token)),
-        None => Err(Refusal { address }),
+        None => Err(Refusal {
+            address,
+            empty: false,
+        }),
     }
 }
 
@@ -60,6 +79,12 @@ pub fn guard(address: SocketAddr, token: Option<String>) -> Result<Guard, Refusa
 /// early or late for a wrong token of the same shape would tell an
 /// attacker how much of it was right.
 pub fn authorizes(expected: &str, header: Option<&str>) -> bool {
+    if is_no_token(expected) {
+        // An empty token is no token (question 75): nothing answers
+        // it, and nothing of the machine is given away by the early
+        // answer — the text is not a secret.
+        return false;
+    }
     let Some(header) = header else {
         return false;
     };
@@ -144,6 +169,7 @@ mod tests {
             error,
             Refusal {
                 address: on_the_network(),
+                empty: false,
             }
         );
         let shown = error.to_string();
@@ -166,6 +192,32 @@ mod tests {
         assert!(!authorizes("a-token", Some("a-token")), "no scheme");
         assert!(!authorizes("a-token", Some("bearer a-token")));
         assert!(!authorizes("a-token", Some("Bearer other")));
+    }
+
+    /// An empty token, and one made of blanks only, is no token
+    /// (question 75): on loopback nothing is checked, as with none; on
+    /// an address others can reach the guard refuses, and the reason
+    /// says the token is empty. `authorizes` answers no to an empty
+    /// expected token, whatever the request carried.
+    #[test]
+    fn an_empty_or_blank_token_is_no_token() {
+        for token in [
+            Some(String::new()),
+            Some("   ".to_owned()),
+            Some("\t\n".to_owned()),
+        ] {
+            let decided = guard(loopback(), token.clone()).expect("loopback is not refused");
+            assert_eq!(decided, super::Guard::Loopback);
+            let error = guard(on_the_network(), token)
+                .expect_err("an empty token is none, and the address is not loopback");
+            assert!(error.empty, "the refusal names the empty token: {error}");
+            assert!(
+                error.to_string().contains("empty"),
+                "the reason says the token is empty: {error}"
+            );
+        }
+        assert!(!authorizes("", Some("Bearer ")));
+        assert!(!authorizes("   ", Some("Bearer x")));
     }
 
     /// The loopback `Host` names are known, with or without a port and
