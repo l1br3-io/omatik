@@ -130,9 +130,10 @@ fn connect_client(address: SocketAddr) -> Client {
     Client::connect(address, WAIT_BOUND).expect("the client connects to the server")
 }
 
-/// One event of a stream, whole: its id, its kind, and its data.
+/// One event of a stream, whole: its kind and its data. The id is
+/// checked as it is read: the ids go up by one, and the check is on
+/// the read, not kept.
 struct Received {
-    id: u64,
     event: String,
     data: String,
 }
@@ -153,6 +154,7 @@ impl Received {
 fn read_until_kind(client: &mut Client, kind: &str) -> Vec<Received> {
     let started = Instant::now();
     let mut events = Vec::new();
+    let mut last_id = None;
     let mut id = None;
     let mut event = None;
     let mut data = None;
@@ -164,8 +166,12 @@ fn read_until_kind(client: &mut Client, kind: &str) -> Vec<Received> {
         if line.is_empty() {
             if let Some(data) = data.take() {
                 let whole = event.as_deref() == Some(kind);
+                let id = id.take().expect("every event carries an id");
+                if let Some(previous) = last_id {
+                    assert_eq!(id, previous + 1, "the ids go up by one");
+                }
+                last_id = Some(id);
                 events.push(Received {
-                    id: id.take().expect("every event carries an id"),
                     event: event.take().unwrap_or_default(),
                     data,
                 });
@@ -201,6 +207,7 @@ fn read_until_kind(client: &mut Client, kind: &str) -> Vec<Received> {
 fn read_to_end(client: &mut Client) -> Vec<Received> {
     let started = Instant::now();
     let mut events = Vec::new();
+    let mut last_id = None;
     let mut id = None;
     let mut event = None;
     let mut data = None;
@@ -211,8 +218,12 @@ fn read_to_end(client: &mut Client) -> Vec<Received> {
         );
         if line.is_empty() {
             if let Some(data) = data.take() {
+                let id = id.take().expect("every event carries an id");
+                if let Some(previous) = last_id {
+                    assert_eq!(id, previous + 1, "the ids go up by one");
+                }
+                last_id = Some(id);
                 events.push(Received {
-                    id: id.take().expect("every event carries an id"),
                     event: event.take().unwrap_or_default(),
                     data,
                 });
@@ -248,13 +259,18 @@ fn start_run(client: &mut Client, token: Option<&str>, body: &str) -> omatik_ser
 /// Sends one answer to a run's question, on a connection of its own:
 /// the stream of the run holds its connection until the run is over,
 /// so the control request goes on another one.
-fn answer_run(address: SocketAddr, run: &str, body: &str) -> omatik_serve::tcp::Head {
+fn answer_run(
+    address: SocketAddr,
+    run: &str,
+    token: Option<&str>,
+    body: &str,
+) -> omatik_serve::tcp::Head {
     let mut client = connect_client(address);
     client
         .request(
             "POST",
             &format!("/v1/runs/{run}/answer"),
-            None,
+            token,
             Some(body),
             None,
         )
@@ -486,7 +502,7 @@ fn a_question_is_answered_over_its_own_connection() {
         "the call the person is asked about: {asked}"
     );
 
-    let head = answer_run(address, &run, r#"{"answer":"allow"}"#);
+    let head = answer_run(address, &run, None, r#"{"answer":"allow"}"#);
     assert_eq!(head.status(), 204, "the answer is taken, with no body");
 
     let rest = read_to_end(&mut client);
@@ -776,4 +792,106 @@ fn a_second_ctrl_c_ends_the_command_at_once() {
     // events are in its session file, and nothing more comes over the
     // socket. The client is dropped, its half-read stream with it.
     drop(client);
+}
+
+/// The server's own token is not in a run's world: the token came
+/// from `OMATIK_SERVE_TOKEN`, and a run's `shell` call finds no such
+/// variable (`printenv` prints nothing for it), and the token's plain
+/// value is nowhere in the stream and nowhere in any session file
+/// under the home directory (fix round three).
+#[test]
+fn the_serve_token_is_not_in_a_runs_environment_or_anything_it_writes() {
+    let world = World::start();
+    // A made-up value, long enough that the masking would take it.
+    let token = "serve-probe-token-0123456789abcdef";
+    world.model.script(harness::tool_call_stream(
+        "call_1",
+        "shell",
+        r#"{"command":"printenv OMATIK_SERVE_TOKEN; echo END"}"#,
+    ));
+    world.model.script(harness::text_stream("Done."));
+    let mut child = world.serve(&[], &[("OMATIK_SERVE_TOKEN".to_owned(), token.to_owned())]);
+    let lines = StderrLines::start(&mut child.child);
+    let address = listening_line(&lines);
+
+    let mut client = connect_client(address);
+    assert_eq!(
+        start_run(&mut client, Some(token), r#"{"prompt":"print it"}"#).status(),
+        200,
+        "the run starts with the token"
+    );
+    let events = read_until_kind(&mut client, "permission.asked");
+    let run = events
+        .first()
+        .expect("run.started is first")
+        .json()
+        .get("run")
+        .and_then(serde_json::Value::as_str)
+        .expect("run.started names the run")
+        .to_owned();
+    // The answer carries the token too: the server asks for it on
+    // every route.
+    let head = answer_run(address, &run, Some(token), r#"{"answer":"allow"}"#);
+    assert_eq!(head.status(), 204, "the answer is taken");
+    let rest = read_to_end(&mut client);
+
+    // The tool ran, and its output names no such variable: the
+    // variable was taken out of the environment the tools get.
+    let tool_result = rest
+        .iter()
+        .find(|event| event.event == "tool.result")
+        .expect("the shell call ran");
+    let result = tool_result.json();
+    let output = result
+        .get("output")
+        .and_then(serde_json::Value::as_str)
+        .expect("the tool's output is text");
+    assert!(
+        !output.contains("OMATIK_SERVE_TOKEN"),
+        "the variable is not in the environment of a tool: {output:?}"
+    );
+
+    // The token's plain value is nowhere in the stream.
+    let whole: String = events
+        .iter()
+        .chain(rest.iter())
+        .map(|event| event.data.as_str())
+        .collect();
+    assert!(
+        !whole.contains(token),
+        "the token's plain value is nowhere in the stream"
+    );
+
+    interrupt_and_wait(&mut child.child);
+
+    // And nowhere in any file the test's world holds: the home
+    // directory with its session files included.
+    let plain = find_the_plain_value(world.sandbox.root(), token);
+    assert!(
+        plain.is_empty(),
+        "the token's plain value is in {:?}",
+        plain
+    );
+}
+
+/// Every file under the directory whose text holds the value, the
+/// directories walked down from the root: the world of a test is
+/// small, so the walk is bounded by what a test made.
+fn find_the_plain_value(root: &Path, token: &str) -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(directory) = stack.pop() {
+        let entries = std::fs::read_dir(&directory).expect("the directory is read");
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if let Ok(text) = std::fs::read_to_string(&path) {
+                if text.contains(token) {
+                    found.push(path);
+                }
+            }
+        }
+    }
+    found
 }

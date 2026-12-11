@@ -62,12 +62,14 @@ pub struct Agent {
 
 /// Puts an agent together from the resolved settings, the policy file
 /// the settings read (when there is one), the sink the run's events go
-/// to, the environment `main` read at the edge, and the run's id,
-/// which the hooks' JSON carries. The sink is the caller's to give:
-/// `run` hands the one text or JSON mode hands today on the standard
-/// streams, and the chat session hands its own on its lines. Nothing
-/// is started before the provider's own settings are known to be
-/// usable.
+/// to, the environment `main` read at the edge, the run's id, which
+/// the hooks' JSON carries, and the extra values to mask everywhere
+/// the run writes. The sink is the caller's to give: `run` hands the
+/// one text or JSON mode hands today on the standard streams, and the
+/// chat session hands its own on its lines. The extra values are what
+/// the caller holds that no setting named — `serve` hands its own
+/// token, `run` and the chat hand none. Nothing is started before the
+/// provider's own settings are known to be usable.
 ///
 /// # Errors
 /// `AssembleError::Provider` when the provider's settings are not
@@ -81,6 +83,7 @@ pub fn assemble(
     sink: Box<dyn EventSink>,
     environment: Vec<(String, String)>,
     run: &RunId,
+    extra_secrets: &[String],
 ) -> Result<Agent, AssembleError> {
     // The provider's own settings, resolved once more for their checks:
     // the winners of the order are handed over as the flag level, so no
@@ -168,7 +171,9 @@ pub fn assemble(
     );
 
     // The secrets: each key variable that is set, whichever the order
-    // picked, and the values of the listed variables that are set.
+    // picked, the values of the listed variables that are set, and
+    // the caller's own — `serve` hands its token here, so it is
+    // masked in everything a run writes though no setting named it.
     // `Secrets` leaves out a value under 8 characters.
     let mut values = Vec::new();
     for name in KEY_VARIABLES {
@@ -181,6 +186,12 @@ pub fn assemble(
             values.push(value);
         }
     }
+    values.extend(
+        extra_secrets
+            .iter()
+            .filter(|value| !value.is_empty())
+            .cloned(),
+    );
     let secrets = Secrets::new(values);
 
     Ok(Agent {
@@ -382,6 +393,7 @@ mod tests {
             Box::new(JsonSink::new(Vec::new())),
             environment,
             &a_run_id(),
+            &[],
         )
         .expect("the agent is built");
         let tools = &agent.adapters.tools;
@@ -442,6 +454,7 @@ mod tests {
             Box::new(JsonSink::new(Vec::new())),
             environment,
             &a_run_id(),
+            &[],
         )
         .expect("the agent is built");
         assert_eq!(agent.secrets.mask("a-long-key-value"), "***", "the key");
@@ -470,6 +483,7 @@ mod tests {
             Box::new(JsonSink::new(Vec::new())),
             Vec::new(),
             &a_run_id(),
+            &[],
         )
         .expect("the agent is built");
         assert!(agent.adapters.policy.is_none(), "no policy adapter");
@@ -491,6 +505,7 @@ mod tests {
             Box::new(JsonSink::new(Vec::new())),
             Vec::new(),
             &a_run_id(),
+            &[],
         )
         .expect("the agent is built");
         let policy = agent
@@ -528,6 +543,7 @@ mod tests {
             Box::new(JsonSink::new(Vec::new())),
             Vec::new(),
             &a_run_id(),
+            &[],
         ) {
             Err(error) => error,
             Ok(_) => panic!("the provider refuses the base url"),
@@ -549,6 +565,7 @@ mod tests {
             Box::new(JsonSink::new(Vec::new())),
             environment,
             &a_run_id(),
+            &[],
         ) {
             Err(error) => error,
             Ok(_) => panic!("a mistake in a hook is an error"),

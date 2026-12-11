@@ -245,15 +245,6 @@ pub enum ServeError {
     },
 }
 
-/// Builds the server on a listener the caller already has and serves
-/// until the listener is done. The guard decides first, on the address
-/// the listener is on: a listener that is not loopback and was given
-/// no token is refused, and nothing is served.
-///
-/// # Errors
-/// [`ServeError::Refusal`] before anything is served, and
-/// [`ServeError::Io`] when the address cannot be read or serving
-/// stops.
 /// Applies the cancel-every-run request once: every run in progress
 /// is marked cancelled and its cancel handle set, the way `/cancel`
 /// marks and cancels one, and the question each waits on is refused.
@@ -278,6 +269,15 @@ async fn apply_cancel_all(state: &Arc<Inner>) {
     }
 }
 
+/// Builds the server on a listener the caller already has and serves
+/// until the listener is done. The guard decides first, on the address
+/// the listener is on: a listener that is not loopback and was given
+/// no token is refused, and nothing is served.
+///
+/// # Errors
+/// [`ServeError::Refusal`] before anything is served, and
+/// [`ServeError::Io`] when the address cannot be read or serving
+/// stops.
 pub async fn serve(listener: tokio::net::TcpListener, parts: ServeParts) -> Result<(), ServeError> {
     // The guard decides before anything is served: an address that is
     // not loopback and was given no token is a refusal.

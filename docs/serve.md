@@ -47,25 +47,30 @@ needs `Authorization: Bearer <text>`. Without one, the server is open
 to whatever reaches the address it listens on — which on the loopback
 address means the programs of one user only.
 
-A token given on the command line can be read by every other program
-of the same user while the server runs (it is in the list of
-processes), so setting the variable is the safer of the two:
+A token given on the command line is in the list of processes, where
+other programs can read it while the server runs (`ps` shows the
+arguments of a command), so setting the variable is the safer of the
+two: a token from the variable is handed to no tool and no hook of a
+run, and its value is masked in everything a run writes. The server
+and its runs are one user, so a run can still read what that user can
+read — the server's own environment and command line among them. The
+token stands between the network and the machine; it does not stand
+between the server and its own runs.
 
 ```
 OMATIK_SERVE_TOKEN=$(openssl rand -hex 32) omatik serve --addr 0.0.0.0:8931
 ```
 
-One command that makes a token is `openssl rand -hex 32`; run on the
-machine this page was written on, it printed:
+One command that makes a token is `openssl rand -hex 32`. The value
+below was made for this page, and it protects nothing:
 
 ```
 9f9b304be93f56df7576ddb81f91b1f195fc8a29da5277ba259e20b45edf89d7
 ```
 
-That value is a made-up sample, not a real secret. A short token can
-be guessed by trying, and what the server does is what its user could
-do — a client can point a run at any directory that user can reach —
-so the token should be long and random.
+A short token can be guessed by trying, and what the server does is
+what its user could do — a client can point a run at any directory
+that user can reach — so the token should be long and random.
 
 Without a token, a request whose `Host` header is not a loopback name
 (`127.0.0.1`, `localhost` or `[::1]`, each with or without a port) is

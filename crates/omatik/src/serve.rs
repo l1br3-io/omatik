@@ -60,6 +60,11 @@ impl EventSink for KeepNothingSink {
 /// environment is the one `main` read at its edge, held here.
 pub(crate) struct ServeBuilder {
     environment: Vec<(String, String)>,
+    /// The server's own token, when one was given: it is masked in
+    /// everything a run writes, though no setting named it (fix round
+    /// three). It was taken out of the environment before this
+    /// builder was made, so no tool or hook sees it.
+    token: Option<String>,
 }
 
 impl omatik_serve::AgentBuilder for ServeBuilder {
@@ -70,9 +75,10 @@ impl omatik_serve::AgentBuilder for ServeBuilder {
     ) -> BoxFut<'static, Result<omatik_serve::BuiltAgent, String>> {
         let run = run.clone();
         let environment = self.environment.clone();
+        let token = self.token.clone();
         let cwd = cwd.to_path_buf();
         Box::pin(async move {
-            let agent = put_together(run, cwd, environment).map_err(|error| {
+            let agent = put_together(run, cwd, environment, token.as_deref()).map_err(|error| {
                 // The error's own text, and not the chain: each error
                 // says the whole reason itself.
                 error.to_string()
@@ -109,6 +115,7 @@ fn put_together(
     run: RunId,
     cwd: PathBuf,
     environment: Vec<(String, String)>,
+    token: Option<&str>,
 ) -> Result<Agent, BuildError> {
     let flags = Flags {
         // The run's working directory is the body's: `paths` makes it
@@ -135,9 +142,21 @@ fn put_together(
     let settings = settings::resolve(&flags, &file_settings, &working_directory, lookup)?;
     // The run's id goes into `assemble`: the hooks' input names the
     // run by it. The sink is one that keeps nothing — the stream's
-    // sink is the server's, added to what `assemble` built.
+    // sink is the server's, added to what `assemble` built. The
+    // token, when there is one, goes with it as a value to mask: it
+    // is in nothing a run writes (fix round three).
     let sink = Box::new(KeepNothingSink);
-    let agent = assemble(&settings, policy_file.as_ref(), sink, environment, &run)?;
+    let extra_secrets: Vec<String> = token
+        .map(|token| vec![token.to_owned()])
+        .unwrap_or_default();
+    let agent = assemble(
+        &settings,
+        policy_file.as_ref(),
+        sink,
+        environment,
+        &run,
+        &extra_secrets,
+    )?;
     Ok(agent)
 }
 
@@ -200,6 +219,15 @@ pub fn command(
     let address: std::net::SocketAddr = address
         .parse()
         .map_err(|error| anyhow::anyhow!("not an address: {address}: {error}"))?;
+    // The token, when there is one, is not in the environment of any
+    // run: the tools and the hooks get the environment without
+    // OMATIK_SERVE_TOKEN, whichever way the token was given (fix
+    // round three).
+    let run_environment: Vec<(String, String)> = environment
+        .iter()
+        .filter(|(variable, _)| *variable != "OMATIK_SERVE_TOKEN")
+        .cloned()
+        .collect();
     // The guard decides before the bind: a refusal to start says why,
     // and nothing listens.
     omatik_serve::guard::guard(address, token.clone())
@@ -228,12 +256,14 @@ pub fn command(
     // line, nothing about a run is printed — a client reads the
     // stream.
     eprintln!("omatik serve listening on {bound}");
-    let environment = environment;
     runtime.block_on(omatik_serve::serve(
         listener,
         omatik_serve::ServeParts {
             store,
-            builder: Box::new(ServeBuilder { environment }),
+            builder: Box::new(ServeBuilder {
+                environment: run_environment,
+                token: token.clone(),
+            }),
             token,
             quiet_interval: Duration::from_secs(15),
             control,
