@@ -74,9 +74,9 @@ while IFS= read -r line; do
       printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"image","data":"aGk=","mimeType":"image/png"}]}}\n' "$id"
       ;;
     big)
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"' "$id"
-      awk 'BEGIN { for (i = 0; i < 30000; i++) printf "x" }'
-      printf '"}]}}\n'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"BEGIN' "$id"
+      awk 'BEGIN { for (i = 0; i < 29990; i++) printf "x" }'
+      printf 'END"}]}}\n'
       ;;
     *)
       printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"found"},{"type":"text","text":"also found"}]}}\n' "$id"
@@ -481,7 +481,11 @@ mod tests {
             .and_then(|part| part.get("text"))
             .and_then(serde_json::Value::as_str)
             .expect("one text part");
-        assert_eq!(text.chars().count(), 30_000, "far over the 20,000 bound");
+        // BEGIN, 29,990 x's, END: 29,998 characters, far over the
+        // 20,000 bound, and the two ends tell apart.
+        assert_eq!(text.chars().count(), 29_998, "far over the 20,000 bound");
+        assert!(text.starts_with("BEGIN"), "the payload has a first end");
+        assert!(text.ends_with("END"), "the payload has a last end");
         drop(guard);
     }
 

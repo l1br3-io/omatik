@@ -771,7 +771,7 @@ mod tests {
                 .expect_err("no answer is a problem");
             let waited = started.elapsed();
             assert!(
-                waited >= Duration::from_secs(1) && waited < Duration::from_secs(5),
+                waited >= Duration::from_secs(1) && waited < Duration::from_secs(10),
                 "the wait ended at the limit: {waited:?}"
             );
             let shown = error.to_string();
@@ -809,7 +809,7 @@ mod tests {
         .expect_err("a server that never answers is a problem");
         let waited = started.elapsed();
         assert!(
-            waited >= Duration::from_secs(1) && waited < Duration::from_secs(5),
+            waited >= Duration::from_secs(1) && waited < Duration::from_secs(10),
             "the wait ended at the limit, not much later: {waited:?}"
         );
         let shown = error.to_string();

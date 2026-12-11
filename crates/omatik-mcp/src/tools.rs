@@ -348,17 +348,35 @@ fn elapsed_ms(started: &std::time::Instant) -> u64 {
 
 /// One answer of the server to one outcome of the core: the text
 /// parts are joined with a line break between them, anything else is
-/// a short line in its place, the whole of it is kept within the caps,
-/// and a server that said its result is an error says so as the
+/// a short line in its place, and the whole of it is kept within the
+/// caps, an error as much as an answer, and the outcome says when the
+/// caps cut. A server that said its result is an error says so as the
 /// tool's error text, and not as output: the model gets one of the
-/// two.
+/// two. Structured content beside the parts (question 68 in
+/// `SPEC-mcp.md`) comes along only when there is no text part: then
+/// the model gets the JSON as one line of text.
 fn outcome_from_result(answer: rmcp::model::CallToolResult) -> omatik_core::adapter::ToolOutcome {
     let mut keeper = OutputKeeper::new();
+    let mut saw_text = false;
     for (position, part) in answer.content.iter().enumerate() {
+        if matches!(part, rmcp::model::ContentBlock::Text(_)) {
+            saw_text = true;
+        }
         if position > 0 {
             keeper.push_str("\n");
         }
         keeper.push_str(&part_text(part));
+    }
+    if let Some(structured) = &answer.structured_content
+        && !saw_text
+    {
+        // The JSON is one line, as serde_json writes it compactly.
+        // Beside short lines it follows them; with nothing before it,
+        // it is the whole answer.
+        if !answer.content.is_empty() {
+            keeper.push_str("\n");
+        }
+        keeper.push_str(&serde_json::to_string(structured).unwrap_or_default());
     }
     let (body, truncated) = keeper.finish();
     if answer.is_error == Some(true) {
@@ -366,7 +384,7 @@ fn outcome_from_result(answer: rmcp::model::CallToolResult) -> omatik_core::adap
             output: String::new(),
             error: Some(body),
             duration_ms: 0,
-            truncated: false,
+            truncated,
         }
     } else {
         omatik_core::adapter::ToolOutcome {
@@ -646,15 +664,9 @@ mod tests {
             outcome
         });
         assert_eq!(outcome.error, None, "an image is not an error: {outcome:?}");
-        assert!(
-            outcome.output.starts_with('[') && outcome.output.ends_with(']'),
-            "the image became a short line: {:?}",
-            outcome.output
-        );
-        assert!(
-            outcome.output.chars().count() < 80,
-            "the line is short: {:?}",
-            outcome.output
+        assert_eq!(
+            outcome.output, "[an image of image/png, not shown]",
+            "the image became its exact short line"
         );
     }
 
@@ -678,8 +690,10 @@ mod tests {
 
     /// With `big`, what comes back is the head, the line that says how
     /// many characters were cut, and the tail, and `truncated` is
-    /// true: the first ten thousand, the notice of the ten thousand
-    /// left out, and the last ten thousand.
+    /// true. The payload carries a marker at its start and another at
+    /// its end, so the head and the tail cannot be told apart wrongly:
+    /// the head starts with the first, and the output ends with the
+    /// last.
     #[test]
     fn a_big_result_is_kept_as_head_notice_and_tail() {
         let dir = TestDir::new();
@@ -699,10 +713,13 @@ mod tests {
             outcome
         });
         assert!(outcome.truncated, "the bound cut the result");
+        // BEGIN, then 9,995 x's to the head cap of 10,000 characters;
+        // 9,998 characters cut; then 9,997 x's and END to the tail
+        // cap.
         let expected = format!(
-            "{}\n[..., 10000 characters cut, ...]\n{}",
-            "x".repeat(super::OUTPUT_HEAD_CHARS),
-            "x".repeat(super::OUTPUT_TAIL_CHARS),
+            "BEGIN{}\n[..., 9998 characters cut, ...]\n{}END",
+            "x".repeat(9_995),
+            "x".repeat(9_997),
         );
         assert_eq!(outcome.output, expected, "head, notice, tail, exactly");
         assert_eq!(outcome.error, None);
@@ -735,6 +752,175 @@ mod tests {
         );
     }
 
+    /// An error from the server is kept the same way as an answer:
+    /// over the caps, it comes back as head, the notice, and tail,
+    /// and the outcome says it was cut (SPEC-mcp.md, "The tools").
+    #[test]
+    fn an_error_over_the_caps_is_cut_and_says_so() {
+        let mut result = rmcp::model::CallToolResult::default();
+        result.is_error = Some(true);
+        result.content = vec![rmcp::model::ContentBlock::text("x".repeat(25_000))];
+        let outcome = super::outcome_from_result(result);
+        let error = outcome.error.expect("an error is the error text");
+        assert_eq!(outcome.output, "", "an error carries no output");
+        assert!(outcome.truncated, "the caps cut the error text");
+        let expected = format!(
+            "{}\n[..., 5000 characters cut, ...]\n{}",
+            "x".repeat(super::OUTPUT_HEAD_CHARS),
+            "x".repeat(super::OUTPUT_TAIL_CHARS),
+        );
+        assert_eq!(error, expected, "head, notice, tail, exactly");
+    }
+
+    /// A result may carry structured content (question 68 in
+    /// `SPEC-mcp.md`): with no text part, the model gets the JSON as
+    /// one line of text, as serde_json writes it compactly.
+    #[test]
+    fn structured_content_alone_comes_back_as_one_line_of_json() {
+        let mut result = rmcp::model::CallToolResult::default();
+        result.structured_content = Some(serde_json::json!({ "answer": 42 }));
+        let outcome = super::outcome_from_result(result);
+        assert_eq!(outcome.error, None);
+        assert_eq!(outcome.output, r#"{"answer":42}"#);
+        assert!(!outcome.truncated);
+    }
+
+    /// With text parts beside the structured content, they are the
+    /// output, as before, and the JSON is not repeated.
+    #[test]
+    fn text_parts_beside_structured_content_are_the_output() {
+        let mut result = rmcp::model::CallToolResult::default();
+        result.structured_content = Some(serde_json::json!({ "answer": 42 }));
+        result.content = vec![rmcp::model::ContentBlock::text("found")];
+        let outcome = super::outcome_from_result(result);
+        assert_eq!(outcome.error, None);
+        assert_eq!(outcome.output, "found");
+    }
+
+    /// An image beside the structured content keeps its short line,
+    /// and the JSON line follows it.
+    #[test]
+    fn an_image_beside_structured_content_keeps_its_line_and_the_json_follows() {
+        let mut result = rmcp::model::CallToolResult::default();
+        result.structured_content = Some(serde_json::json!({ "answer": 42 }));
+        result.content = vec![rmcp::model::ContentBlock::image("aGk=", "image/png")];
+        let outcome = super::outcome_from_result(result);
+        assert_eq!(
+            outcome.output,
+            "[an image of image/png, not shown]\n{\"answer\":42}"
+        );
+    }
+
+    /// An error result follows the same rule into its error text: with
+    /// a text part, the text is the error; with only structured
+    /// content, the JSON is.
+    #[test]
+    fn an_error_with_text_takes_the_text_and_with_only_json_takes_the_json() {
+        let mut text_error = rmcp::model::CallToolResult::default();
+        text_error.is_error = Some(true);
+        text_error.structured_content = Some(serde_json::json!({ "answer": 42 }));
+        text_error.content = vec![rmcp::model::ContentBlock::text("no way")];
+        let outcome = super::outcome_from_result(text_error);
+        assert_eq!(
+            outcome.error.as_deref(),
+            Some("no way"),
+            "the text part is the error"
+        );
+
+        let mut json_error = rmcp::model::CallToolResult::default();
+        json_error.is_error = Some(true);
+        json_error.structured_content = Some(serde_json::json!({ "answer": 42 }));
+        let outcome = super::outcome_from_result(json_error);
+        assert_eq!(
+            outcome.error.as_deref(),
+            Some(r#"{"answer":42}"#),
+            "the JSON is the error"
+        );
+    }
+
+    /// Structured content over the caps is kept within them: head,
+    /// the notice, and the tail, and the outcome says it was cut.
+    #[test]
+    fn structured_content_over_the_caps_is_kept_as_head_notice_and_tail() {
+        let mut result = rmcp::model::CallToolResult::default();
+        result.structured_content = Some(serde_json::json!({ "x": "y".repeat(25_000) }));
+        let outcome = super::outcome_from_result(result);
+        assert!(outcome.truncated, "the caps cut the JSON");
+        assert!(
+            outcome.output.starts_with(r#"{"x":"#),
+            "the head is from the start: {:?}",
+            outcome.output.chars().take(20).collect::<String>()
+        );
+        assert!(
+            outcome.output.contains("characters cut"),
+            "the notice is in the middle"
+        );
+        assert!(
+            outcome.output.ends_with("\"}"),
+            "the tail keeps the end: {:?}",
+            outcome.output.chars().skip(40).take(10).collect::<String>()
+        );
+    }
+
+    /// The arguments the model gave reach the server: the fake logs
+    /// every request, and the tools/call line carries them.
+    #[test]
+    fn the_arguments_the_model_give_reach_the_server() {
+        let dir = TestDir::new();
+        let (log, outcome) = a_runtime().block_on(async {
+            let server = connected(&dir, "docs", "none").await;
+            let guard = EndByPid(server.pid().expect("the pid is known"));
+            let log = dir.file("requests-docs.log");
+            let mut arguments = serde_json::Map::new();
+            arguments.insert(
+                String::from("query"),
+                serde_json::Value::from("the exact words of the model"),
+            );
+            arguments.insert(String::from("limit"), serde_json::Value::from(7));
+            let outcome = super::call_tool(
+                &server,
+                "search",
+                arguments,
+                Duration::from_secs(120),
+                &omatik_core::adapter::Cancel::new(),
+            )
+            .await;
+            server.stop().await;
+            drop(guard);
+            (log, outcome)
+        });
+        assert_eq!(outcome.error, None, "{outcome:?}");
+        let written = std::fs::read_to_string(&log).expect("the log is written");
+        let asked = written
+            .lines()
+            .find(|line| line.contains("\"tools/call\""))
+            .expect("the call is in the log");
+        let asked: serde_json::Value =
+            serde_json::from_str(asked.trim()).expect("the request is one JSON object");
+        assert_eq!(
+            asked
+                .get("params")
+                .and_then(|params| params.get("name"))
+                .and_then(serde_json::Value::as_str),
+            Some("search"),
+            "the tool of the call: {asked}"
+        );
+        assert_eq!(
+            asked
+                .pointer("/params/arguments/query")
+                .map(|value| value.to_string()),
+            Some("\"the exact words of the model\"".to_owned()),
+            "the arguments the model gave: {asked}"
+        );
+        assert_eq!(
+            asked
+                .pointer("/params/arguments/limit")
+                .and_then(serde_json::Value::as_u64),
+            Some(7),
+            "the arguments the model gave: {asked}"
+        );
+    }
+
     /// The run's cancel flag set while the call waits: the call ends
     /// at once with an error that says the run was cancelled.
     #[test]
@@ -743,7 +929,7 @@ mod tests {
         let cancel = omatik_core::adapter::Cancel::new();
         let setter = cancel.clone();
         std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(200));
+            std::thread::sleep(Duration::from_millis(300));
             setter.cancel();
         });
         let started = std::time::Instant::now();
@@ -763,7 +949,7 @@ mod tests {
             outcome
         });
         assert!(
-            started.elapsed() < Duration::from_secs(5),
+            started.elapsed() < Duration::from_millis(1_500),
             "the cancel ended the call at once, not after the sleep: {:?}",
             started.elapsed()
         );
