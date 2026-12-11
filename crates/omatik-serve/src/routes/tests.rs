@@ -349,13 +349,25 @@ impl Received {
 /// Reads a stream to its end: one entry per server-sent event, in
 /// the order it went out, and how many comment lines the run was
 /// quiet for. The read is bounded by the client's own timeout.
+/// How long the reading of one stream may take in total. The
+/// client's own timeout bounds one read; without a total bound a
+/// stream that never ends (a keep-alive line every interval keeps
+/// the socket alive) hangs the test for ever — the tests reader
+/// measured that with the deny taken out of `/cancel`.
+const STREAM_BOUND: Duration = Duration::from_secs(30);
+
 fn read_stream(client: &mut Client) -> io::Result<(Vec<Received>, u64)> {
+    let started = std::time::Instant::now();
     let mut events = Vec::new();
     let mut comments: u64 = 0;
     let mut id = None;
     let mut event = None;
     let mut data = None;
     while let Some(line) = client.body_line()? {
+        assert!(
+            started.elapsed() < STREAM_BOUND,
+            "the stream did not end inside {STREAM_BOUND:?}"
+        );
         if line.is_empty() {
             // The blank line ends one server-sent event.
             if let Some(data) = data.take() {
@@ -703,12 +715,17 @@ fn tool_call_stream(call: &str, tool: &str, arguments: &str) -> ScriptedResponse
 /// far. The rest of the stream stays on the socket for the next
 /// read.
 fn read_stream_until_kind(client: &mut Client, kind: &str) -> io::Result<(Vec<Received>, u64)> {
+    let started = std::time::Instant::now();
     let mut events = Vec::new();
     let mut comments: u64 = 0;
     let mut id = None;
     let mut event = None;
     let mut data = None;
     while let Some(line) = client.body_line()? {
+        assert!(
+            started.elapsed() < STREAM_BOUND,
+            "the stream did not end inside {STREAM_BOUND:?}"
+        );
         if line.is_empty() {
             if let Some(data) = data.take() {
                 let received = Received {

@@ -1569,7 +1569,19 @@ mod tests {
         a_run_of_two_messages(&store, &run_a, 10, "one", "two", Some(&run_b));
         a_run_of_two_messages(&store, &run_b, 20, "three", "four", Some(&run_a));
 
-        let (_, conversation) = store.resume_from(&run_a).unwrap();
+        // A deadline: when the walk's stop at a run met twice is
+        // undone, the walk loops for ever, and this test fails at the
+        // bound instead of hanging.
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let walk_store = store.clone();
+        std::thread::spawn(move || {
+            let outcome = walk_store.resume_from(&run_a);
+            let _ = sender.send(outcome.map(|(_, conversation)| conversation));
+        });
+        let conversation = receiver
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the walk ends inside the bound")
+            .expect("the walk of two good runs answers");
         assert_eq!(
             conversation.len(),
             4,
