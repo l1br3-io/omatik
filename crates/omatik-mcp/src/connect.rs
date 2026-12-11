@@ -213,7 +213,9 @@ impl ConnectedServer {
 /// Waits for rmcp's own close of a server, within `bound`, and says
 /// whether the close ended. Only a close that ended well counts as
 /// ended: one that answers with an error does not, and neither does
-/// one that hangs, which is left to the bound. The group is killed
+/// one that hangs, which is left to the bound. An error counts as not
+/// ended so the pid stays on the group's guard, and its drop signals
+/// the group once more. The group is killed
 /// before the close is waited for, so the close returns at once as a
 /// rule: the bound is there so a cleanup that hangs cannot hold the
 /// end of a run.
@@ -454,6 +456,18 @@ mod tests {
             Duration::from_secs(2),
         ));
         assert!(ended, "the close ended");
+    }
+
+    /// The same wait, with a close that answers with an error: the
+    /// answer is no, so the pid stays on the group's guard and its drop
+    /// signals the group once more.
+    #[test]
+    fn a_close_that_answers_with_an_error_is_answered_no() {
+        let ended = crate::testdir::block_on(super::close_ended(
+            std::future::ready(Err::<(), _>("the close failed")),
+            Duration::from_secs(2),
+        ));
+        assert!(!ended, "a close that failed did not end well");
     }
 
     /// With `child`, the sleeper the server started is gone too when
