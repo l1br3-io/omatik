@@ -180,10 +180,7 @@ mod tests {
         /// bound. None when nothing came.
         fn ask(&mut self, request: &str, bound: Duration) -> Option<String> {
             self.send(request);
-            match self.answers.recv_timeout(bound) {
-                Ok(line) => Some(line),
-                Err(_) => None,
-            }
+            self.answers.recv_timeout(bound).ok()
         }
 
         /// The script's process id, for the guard that ends it.

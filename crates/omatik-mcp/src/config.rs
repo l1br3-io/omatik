@@ -298,6 +298,10 @@ fn server_from_table(mut table: toml::Table, index: u32) -> Result<Server, Serve
             }
         },
     };
+    // The `http` feature is the only reader of this flag: in the
+    // default build a server with a `url` is refused before it is
+    // asked.
+    #[cfg_attr(not(feature = "http"), allow(unused_variables))]
     let had_args = table.contains_key("args");
     let args = match table.remove("args") {
         None => Vec::new(),
@@ -335,7 +339,7 @@ fn server_from_table(mut table: toml::Table, index: u32) -> Result<Server, Serve
                 return Err(ServerError::UrlNeedsFullBuild { server: name });
             }
             #[cfg(feature = "http")]
-            if had_args && cfg!(feature = "http") {
+            if had_args {
                 return Err(ServerError::ArgsWithUrl { server: name });
             }
         }

@@ -411,9 +411,6 @@ mod tests {
     use omatik_core::adapter::ToolSpec;
     use std::time::Duration;
 
-    /// How long a test waits for anything at all.
-    const TEST_BOUND: Duration = Duration::from_secs(15);
-
     /// The runtime one test holds: the service a connect spawns lives
     /// only while the runtime that polled it lives, so every step of a
     /// test - connect, listings, calls, stops - runs on one runtime.
@@ -563,7 +560,8 @@ mod tests {
         let mut small = rmcp::model::Tool::default();
         small.name = "search".into();
         small.description = Some("small".into());
-        let (specs, problems) = super::tool_specs("docs", &[small]).expect("under the bound");
+        let (specs, problems): (Vec<ToolSpec>, Vec<String>) =
+            super::tool_specs("docs", &[small]).expect("under the bound");
         assert!(problems.is_empty(), "nothing is left out: {problems:?}");
         assert_eq!(specs.len(), 1);
         assert_eq!(

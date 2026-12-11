@@ -526,7 +526,6 @@ mod tests {
         use std::time::Duration;
 
         use crate::config::ServerList;
-        use crate::testdir::TestDir;
 
         /// The runtime one test holds: the service a connect spawns
         /// lives only while the runtime that polled it lives.
@@ -539,8 +538,11 @@ mod tests {
 
         /// The id a request body carries, as text.
         fn id_of(body: &str) -> Option<String> {
-            let start = body.find("\"id\":")? + 5;
-            let digits: String = body[start..]
+            let id_at = body.find("\"id\":")?;
+            let start = id_at.saturating_add("\"id\":".len());
+            let digits: String = body
+                .get(start..)
+                .unwrap_or_default()
                 .chars()
                 .take_while(|character| character.is_ascii_digit())
                 .collect();
@@ -591,9 +593,10 @@ mod tests {
                 if read == 0 {
                     return None;
                 }
-                raw.extend_from_slice(&buffer[..read]);
+                raw.extend_from_slice(buffer.get(..read).unwrap_or_default());
             };
-            let head = String::from_utf8_lossy(&raw[..head_end]).into_owned();
+            let head =
+                String::from_utf8_lossy(raw.get(..head_end).unwrap_or_default()).into_owned();
             let length = head
                 .lines()
                 .find_map(|line| {
@@ -603,13 +606,16 @@ mod tests {
                         .then(|| value.trim_ascii().parse::<usize>().ok())?
                 })
                 .unwrap_or(0);
-            let mut body = raw[head_end + 4..].to_vec();
+            let mut body = raw
+                .get(head_end.saturating_add(4)..)
+                .unwrap_or_default()
+                .to_vec();
             while body.len() < length {
                 let read = stream.read(&mut buffer).ok()?;
                 if read == 0 {
                     break;
                 }
-                body.extend_from_slice(&buffer[..read]);
+                body.extend_from_slice(buffer.get(..read).unwrap_or_default());
             }
             body.truncate(length);
             Some((head, String::from_utf8_lossy(&body).into_owned()))
