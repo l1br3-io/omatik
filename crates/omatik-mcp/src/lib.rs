@@ -168,41 +168,41 @@ impl omatik_core::adapter::Tools for Mcp {
                 }
                 ready = async {
                     let mut tools = Vec::new();
-            let mut problems = Vec::new();
-            let mut found = Vec::new();
-            for server in servers.servers() {
-                let name = server.name().to_owned();
-                match crate::connect::connect(server, &environment, connect_limit, &cwd).await {
-                    Err(error) => problems.push(error.to_string()),
-                    Ok(connected) => {
-                        match crate::connect::list_tools(&connected, &name, connect_limit).await {
-                            Err(error) => {
-                                problems.push(error.to_string());
-                                connected.stop().await;
-                            }
-                            Ok((specs_of_server, problems_of_server)) => {
-                                problems.extend(problems_of_server);
-                                tools.extend(specs_of_server.iter().cloned());
-                                found.push(Slot {
-                                    connected: Arc::new(connected),
-                                    server: name.clone(),
-                                    tools: specs_of_server
-                                        .iter()
-                                        .map(|spec| {
-                                            spec.name
-                                                .strip_prefix(&format!("mcp__{name}__"))
-                                                .map_or_else(
-                                                    || spec.name.clone(),
-                                                    |bare| bare.to_owned(),
-                                                )
-                                        })
-                                        .collect(),
-                                });
+                    let mut problems = Vec::new();
+                    let mut found = Vec::new();
+                    for server in servers.servers() {
+                        let name = server.name().to_owned();
+                        match crate::connect::connect(server, &environment, connect_limit, &cwd).await {
+                            Err(error) => problems.push(error.to_string()),
+                            Ok(connected) => {
+                                match crate::connect::list_tools(&connected, &name, connect_limit).await {
+                                    Err(error) => {
+                                        problems.push(error.to_string());
+                                        connected.stop().await;
+                                    }
+                                    Ok((specs_of_server, problems_of_server)) => {
+                                        problems.extend(problems_of_server);
+                                        tools.extend(specs_of_server.iter().cloned());
+                                        found.push(Slot {
+                                            connected: Arc::new(connected),
+                                            server: name.clone(),
+                                            tools: specs_of_server
+                                                .iter()
+                                                .map(|spec| {
+                                                    spec.name
+                                                        .strip_prefix(&format!("mcp__{name}__"))
+                                                        .map_or_else(
+                                                            || spec.name.clone(),
+                                                            |bare| bare.to_owned(),
+                                                        )
+                                                })
+                                                .collect(),
+                                        });
+                                    }
+                                }
                             }
                         }
                     }
-                }
-            }
                     if let Ok(mut taken) = slots.lock() {
                         *taken = found;
                     }
