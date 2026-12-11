@@ -173,7 +173,7 @@ async fn start() -> World {
         placeholder: TestDir::new(),
     };
     let asked_ids = std::sync::Arc::clone(&builder.asked);
-    start_with_parts(model, asked_ids, Box::new(builder)).await
+    start_with_parts(model, None, asked_ids, Box::new(builder)).await
 }
 
 /// Starts the server whose builder refuses every ask, with the
@@ -184,6 +184,7 @@ async fn start_refusing(message: &'static str) -> World {
         FakeModelServer::start(Duration::from_secs(30)).expect("the fake model server starts");
     start_with_parts(
         model,
+        None,
         std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
         Box::new(RefusingBuilder(message)),
     )
@@ -203,6 +204,7 @@ impl AgentBuilder for RefusingBuilder {
 /// test put together.
 async fn start_with_parts(
     model: FakeModelServer,
+    token: Option<String>,
     asked_ids: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     builder: Box<dyn AgentBuilder>,
 ) -> World {
@@ -219,7 +221,7 @@ async fn start_with_parts(
         ServeParts {
             store: store_open,
             builder,
-            token: None,
+            token,
             quiet_interval: QUIET,
         },
     ));
@@ -1548,4 +1550,130 @@ async fn a_client_gone_after_one_question_the_run_asks_again_and_ends() {
         Some("completed"),
         "the run went on to its end: {last}"
     );
+}
+
+/// A run with `max_turns` in its body ends at that limit, and the
+/// model was asked that many times: the body's number, not the
+/// builder's (the tests reader, item 12).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_with_max_turns_ends_at_that_limit() {
+    let world = start().await;
+    // One turn with a call: a read-only tool the default allows,
+    // so the run goes around again, and the body's limit stops it
+    // before a second turn.
+    world.model.script(tool_call_stream(
+        "call_1",
+        "read_file",
+        r#"{"path":"note.txt"}"#,
+    ));
+    let mut client = world.client();
+    let head = start_run(&mut client, r#"{"prompt":"turn me","max_turns":1}"#);
+    assert_eq!(head.status(), 200);
+    let (events, _comments) = read_stream(&mut client).expect("the stream is read");
+    let completed = events.last().expect("run.completed is last");
+    assert_eq!(
+        completed.json().get("status").and_then(Value::as_str),
+        Some("limit"),
+        "the run stopped at the body's limit: {completed:?}"
+    );
+    assert_eq!(
+        world.model.requests().len(),
+        1,
+        "the model was asked once, not again"
+    );
+}
+
+/// A run whose body names a `cwd` really runs there: a file in
+/// that directory is read back by the run's call (the tests
+/// reader, item 12).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_with_a_cwd_runs_in_that_directory() {
+    let world = start().await;
+    let cwd = TestDir::new();
+    std::fs::write(cwd.path().join("note.txt"), "the cwd is mine").expect("the note is written");
+    world.model.script(tool_call_stream(
+        "call_1",
+        "read_file",
+        r#"{"path":"note.txt"}"#,
+    ));
+    let mut client = world.client();
+    let body = format!(
+        r#"{{"prompt":"read the note","cwd":"{}"}}"#,
+        cwd.path().display()
+    );
+    let head = start_run(&mut client, &body);
+    assert_eq!(head.status(), 200);
+    let (events, _comments) = read_stream(&mut client).expect("the stream is read");
+    let result = events
+        .iter()
+        .find(|event| event.event == "tool.result")
+        .expect("the call ran");
+    assert!(
+        result.data.contains("the cwd is mine"),
+        "the file of the body's cwd was read: {result:?}"
+    );
+}
+
+/// `/cancel` with an id of another shape is 400, and with a
+/// well-shaped id that is not there is 404 (the tests reader,
+/// item 12): `/answer` and `/events` have both; `/cancel` has
+/// them too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancel_with_a_bad_shape_is_400_and_a_missing_one_is_404() {
+    let world = start().await;
+    let mut client = world.client();
+    let head = client
+        .request("POST", "/v1/runs/nope/cancel", None, None, None)
+        .expect("the head is read");
+    assert_eq!(head.status(), 400, "not a run id");
+    let missing = format!("{}22", "2".repeat(30));
+    let head = client
+        .request(
+            "POST",
+            &format!("/v1/runs/{missing}/cancel"),
+            None,
+            None,
+            None,
+        )
+        .expect("the head is read");
+    assert_eq!(head.status(), 404, "no such run");
+}
+
+/// The token is checked on a writing route too: `POST /v1/runs`
+/// is 401 without the token and 200 with it (the tests reader,
+/// item 13).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_writing_route_answers_401_without_the_token_and_200_with_it() {
+    let model =
+        FakeModelServer::start(Duration::from_secs(30)).expect("the fake model server starts");
+    let builder = TestBuilder {
+        address: model.address(),
+        steps: std::sync::atomic::AtomicU64::new(0),
+        asked: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+        placeholder: TestDir::new(),
+    };
+    let asked_ids = std::sync::Arc::clone(&builder.asked);
+    let world = start_with_parts(
+        model,
+        Some("a-long-token-value".to_owned()),
+        asked_ids,
+        Box::new(builder),
+    )
+    .await;
+
+    let mut client = world.client();
+    let head = client
+        .request("POST", "/v1/runs", None, Some(r#"{"prompt":"x"}"#), None)
+        .expect("the head is read");
+    assert_eq!(head.status(), 401, "no token, no run");
+    let head = client
+        .request(
+            "POST",
+            "/v1/runs",
+            Some("a-long-token-value"),
+            Some(r#"{"prompt":"x"}"#),
+            None,
+        )
+        .expect("the head is read");
+    assert_eq!(head.status(), 200, "the token, the run");
 }
