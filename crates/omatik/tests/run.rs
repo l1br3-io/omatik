@@ -2115,7 +2115,7 @@ fn an_mcp_tool_call_runs_and_a_read_only_one_is_allowed_by_the_default() {
         "[[rules]]\ntool = \"mcp__docs__search\"\ndecision = \"allow\"\n",
     )
     .expect("the sandbox's omatik.toml is written");
-    let log = write_mcp_server(&world, "none");
+    let _log = write_mcp_server(&world, "none");
     let server = start_server();
     server.script(tool_call_stream(
         "call_1",
@@ -2130,7 +2130,6 @@ fn an_mcp_tool_call_runs_and_a_read_only_one_is_allowed_by_the_default() {
     assert_eq!(outcome.code, 0, "the call ran: {:?}", outcome.stderr);
     let run_events = events(&String::from_utf8(outcome.stdout).expect("the events are text"));
     let result = event_of(&run_events, "tool.result").expect("the mcp call ran");
-    for event in &run_events {}
     assert_eq!(
         result.get("tool").and_then(serde_json::Value::as_str),
         Some("mcp__docs__search"),
