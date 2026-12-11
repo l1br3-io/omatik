@@ -190,6 +190,27 @@ zzz; touch POC-TEST' "$out" "$st" 0
         ok=1
     fi
 
+    # A failing command fails the run, and the real cargo never runs:
+    # the stand-in cargo succeeds for the first two commands of the
+    # plan and fails the third, and `run` ends with the third command's
+    # status. `run` is called here itself, in a subshell: the script
+    # with no argument would run the selftest again, and this case is
+    # in it.
+    mkdir -p "$tmp/bin-fail"
+    cat > "$tmp/bin-fail/cargo" <<'EOF'
+#!/bin/sh
+count=$(cat "$COUNT_FILE" 2>/dev/null || echo 0)
+count=$((count + 1))
+echo "$count" > "$COUNT_FILE"
+[ "$count" -ge 3 ] && exit 101
+exit 0
+EOF
+    chmod +x "$tmp/bin-fail/cargo"
+    : > "$tmp/count"
+    st=0
+    out=$(COUNT_FILE="$tmp/count" PATH="$tmp/bin-fail:$PATH" run 2>&1) || st=$?
+    check third-command-fails '' "$out" "$st" 101
+
     out=$("$self" --dry-run "$tmp/crates/nope.rs" 2>&1) && st=0 || st=$?
     check missing "test: no such path: $tmp/crates/nope.rs" "$out" "$st" 1
 
