@@ -214,14 +214,107 @@ async fn forward(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicUsize;
     use std::time::Duration;
 
+    use omatik_core::adapter::{BoxFut, Cancel};
     use omatik_core::event::{
         Answer, Event, Kind, MessageDelta, PermissionAnswered, RunCompleted, RunStarted, RunStatus,
         ToolCall,
     };
+    use omatik_store::SessionStore;
 
     use super::sse_text;
+    use crate::{ActiveRun, Inner, ServeControl};
+
+    /// A builder that is never asked: no test of this module builds
+    /// an agent.
+    struct NoBuilder;
+
+    impl crate::AgentBuilder for NoBuilder {
+        fn build(
+            &self,
+            _run: &omatik_core::run::RunId,
+            _cwd: &std::path::Path,
+        ) -> BoxFut<'static, Result<crate::BuiltAgent, String>> {
+            Box::pin(std::future::ready(Err(
+                "no test of this module builds an agent".to_owned(),
+            )))
+        }
+    }
+
+    /// The state of one pump test: the store in a directory of the
+    /// test's own, and the run's entry in it, the way the tests of
+    /// `lib.rs` make one.
+    fn a_state_with_run(run: &str, cancel: Cancel) -> Arc<Inner> {
+        let home = crate::testdir::TestDir::new();
+        let state = Arc::new(Inner {
+            store: SessionStore::open(home.path()).expect("the store opens"),
+            builder: Box::new(NoBuilder),
+            token: None,
+            quiet_interval: Duration::from_millis(50),
+            runs: Mutex::new(HashMap::new()),
+            runs_open: Arc::new(AtomicUsize::new(1)),
+            cancel_all: ServeControl::new().subscribe_cancel_all(),
+        });
+        let (answers, waiting) = tokio::sync::mpsc::channel(1);
+        drop(answers);
+        state.runs.lock().expect("the runs lock holds").insert(
+            run.to_owned(),
+            ActiveRun {
+                cancel,
+                questions: waiting,
+                listener_gone: false,
+                cancelled: false,
+            },
+        );
+        state
+    }
+
+    /// The send of a cancelled run ends even though nobody reads: the
+    /// channel holds its one line and nobody takes from it, the run's
+    /// cancel is set before the call — this test's choice, so the
+    /// send is already waiting on a full channel when the cancel
+    /// branch is looked at — and `forward` answers true inside three
+    /// send bounds, the entry marked `listener_gone` (question 74,
+    /// fix round three).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_send_of_a_cancelled_run_ends_at_its_bound_and_marks_the_listener_gone() {
+        let run = "3f9c1b7d2e5a4c6f8a0b1c2d3e4f5a6b";
+        let cancel = Cancel::new();
+        let state = a_state_with_run(run, cancel.clone());
+        let (lines, _nobody_reads) = tokio::sync::mpsc::channel(1);
+        lines
+            .send("the one line the channel holds".to_owned())
+            .await
+            .expect("the channel takes its one line");
+        cancel.cancel();
+
+        let over = tokio::time::timeout(
+            super::SEND_BOUND * 3,
+            super::forward(
+                "an event nobody will take".to_owned(),
+                &lines,
+                &cancel,
+                Arc::clone(&state),
+                run.to_owned(),
+            ),
+        )
+        .await
+        .expect("the send of a cancelled run ends inside three send bounds");
+        assert!(over, "the pump is over: the listener counts as gone");
+        let gone = state
+            .runs
+            .lock()
+            .expect("the runs lock holds")
+            .get(run)
+            .map(|entry| entry.listener_gone)
+            .unwrap_or(false);
+        assert!(gone, "the entry is marked listener_gone");
+    }
 
     /// Every kind a run writes, one event each: `id` is the `seq`, and
     /// `event` is the `kind` of the line in `data`, for every one of
