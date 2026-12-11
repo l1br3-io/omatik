@@ -45,6 +45,11 @@ struct TestBuilder {
     /// for the test that pins the ask. Shared with the world the
     /// test reads them from.
     asked: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    /// The directory of the placeholder store, beside the test
+    /// binary: the server puts its own store in, so the placeholder
+    /// is never used, and a run with no `cwd` must not leave folders
+    /// in the crate's directory (the tests reader, item 11).
+    placeholder: TestDir,
 }
 
 impl AgentBuilder for TestBuilder {
@@ -58,6 +63,9 @@ impl AgentBuilder for TestBuilder {
             .lock()
             .expect("the asked lock holds")
             .push(run.as_str().to_owned());
+        // The placeholder's path is cloned here, before the future:
+        // the future is 'static and holds no borrow of the builder.
+        let placeholder_dir = self.placeholder.path().to_path_buf();
         Box::pin(async move {
             let provider = OpenAiProvider::new(
                 Settings::resolve(
@@ -78,8 +86,8 @@ impl AgentBuilder for TestBuilder {
             )
             .map_err(|error| error.to_string())?
             .with_working_directory(cwd.display().to_string());
-            let placeholder = SessionStore::open(cwd.join("placeholder-store"))
-                .map_err(|error| error.to_string())?;
+            let placeholder =
+                SessionStore::open(placeholder_dir).map_err(|error| error.to_string())?;
             Ok(BuiltAgent {
                 adapters: Adapters {
                     provider: Box::new(provider),
@@ -162,6 +170,7 @@ async fn start() -> World {
         address: model.address(),
         steps: std::sync::atomic::AtomicU64::new(0),
         asked: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+        placeholder: TestDir::new(),
     };
     let asked_ids = std::sync::Arc::clone(&builder.asked);
     start_with_parts(model, asked_ids, Box::new(builder)).await
