@@ -176,6 +176,10 @@ impl omatik_core::adapter::Tools for Mcp {
                     let mut found = Vec::new();
                     for server in servers.servers() {
                         let name = server.name().to_owned();
+                        // The prefix of every tool's name on this
+                        // server, made once for the server, not once
+                        // for each tool.
+                        let prefix = format!("mcp__{name}__");
                         match crate::connect::connect(server, &environment, connect_limit, &cwd).await {
                             Err(error) => problems.push(error.to_string()),
                             Ok(connected) => {
@@ -193,8 +197,7 @@ impl omatik_core::adapter::Tools for Mcp {
                                             tools: specs_of_server
                                                 .iter()
                                                 .map(|spec| {
-                                                    spec.name
-                                                        .strip_prefix(&format!("mcp__{name}__"))
+                                                    spec.name.strip_prefix(&prefix)
                                                         .map_or_else(
                                                             || spec.name.clone(),
                                                             |bare| bare.to_owned(),
