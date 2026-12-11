@@ -231,6 +231,18 @@ pub fn paths(flags: &Flags, current_directory: &Path) -> (PathBuf, PolicyPath) {
     (working_directory, policy_path)
 }
 
+/// The two prices of the file's settings, both set or none: the input
+/// tokens' price and the output tokens', whole millionths of a dollar
+/// per million tokens. The sink of a run is the caller's to give
+/// (assemble's door takes one), and the caller finds the prices here,
+/// from the file it already read.
+pub fn prices(file: &FileSettings) -> Option<(u64, u64)> {
+    match (file.input_price, file.output_price) {
+        (Some(input), Some(output)) => Some((input, output)),
+        _ => None,
+    }
+}
+
 /// The first value that is there and not empty, or none.
 fn first_set<'a>(levels: &[Option<&'a str>]) -> Option<&'a str> {
     levels
