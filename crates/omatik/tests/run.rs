@@ -1117,8 +1117,6 @@ fn a_run_that_fails_still_asks_the_hook_at_its_end() {
         "[[hooks]]\nevent = \"run_finished\"\ncommand = \"echo finished >> seen.txt\"\n",
     )
     .expect("the file is written");
-    let server = start_server();
-    drop(server);
     let base_url = an_empty_address();
     let outcome = run_binary(
         &[
@@ -1179,8 +1177,6 @@ fn a_run_that_fails_still_asks_the_hook_at_its_end() {
 #[test]
 fn nothing_at_the_address_exits_one_and_the_last_event_says_failed() {
     let world = sandbox();
-    let server = start_server();
-    drop(server);
     let base_url = an_empty_address();
     let outcome = run_binary(
         &[
