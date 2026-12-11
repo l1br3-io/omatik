@@ -35,7 +35,7 @@ pub enum ServerError {
     /// Server `{server}`: the name is not letters, digits, `-` and `_`
     /// starting with a letter, or it holds `__`.
     #[error(
-        "server `{server}`: the name must be letters, digits, `-` and `_`, \
+        "server `{server}`: the name must be ASCII letters, digits, `-` and `_`, \
          start with a letter, and hold no `__`"
     )]
     BadName {
@@ -177,16 +177,17 @@ fn server_number(position: usize) -> u32 {
 }
 
 /// Whether the name can be read in a tool's name,
-/// `mcp__<server>__<tool>`: letters, digits, `-` and `_`, starting
-/// with a letter, and no `__` anywhere in it.
+/// `mcp__<server>__<tool>`: ASCII letters, digits, `-` and `_`,
+/// starting with an ASCII letter, and no `__` anywhere in it (the
+/// model's API takes ASCII in a name; SPEC-mcp.md, question 69).
 fn name_ok(name: &str) -> bool {
     let mut characters = name.chars();
     match characters.next() {
-        Some(first) if first.is_alphabetic() => {}
+        Some(first) if first.is_ascii_alphabetic() => {}
         _ => return false,
     }
     name.chars()
-        .all(|c| c.is_alphanumeric() || c == '-' || c == '_')
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
         && !name.contains("__")
 }
 
@@ -554,6 +555,26 @@ command = \"echo\"
             .expect_err("arguments go with a command");
             assert!(matches!(error, ServerError::ArgsWithUrl { .. }), "{error}");
         }
+    }
+
+    /// A name with a letter outside ASCII is refused, and the error
+    /// names it; an ASCII name with `-`, `_` and digits is taken
+    /// (question 69 in `SPEC-mcp.md`: the model's API takes ASCII in
+    /// a name).
+    #[test]
+    fn a_name_outside_ascii_is_refused_and_an_ascii_one_is_taken() {
+        let error =
+            ServerList::parse("[[mcp.servers]]\nname = \"caf\u{e9}\"\ncommand = \"echo\"\n")
+                .expect_err("a name outside ASCII is refused");
+        let shown = error.to_string();
+        assert!(shown.contains("caf"), "the name is named: {shown}");
+
+        let list = ServerList::parse("[[mcp.servers]]\nname = \"docs_2\"\ncommand = \"echo\"\n")
+            .expect("docs_2 is a name");
+        assert_eq!(
+            list.servers().first().expect("the one server").name(),
+            "docs_2"
+        );
     }
 
     /// The `mcp` key of the wrong shape is refused by its name, the

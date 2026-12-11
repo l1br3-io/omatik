@@ -329,7 +329,7 @@ pub(crate) async fn list_tools(
     connected: &ConnectedServer,
     server: &str,
     limit: Duration,
-) -> Result<Vec<omatik_core::adapter::ToolSpec>, crate::tools::ToolsError> {
+) -> Result<(Vec<omatik_core::adapter::ToolSpec>, Vec<String>), crate::tools::ToolsError> {
     let tools = match tokio::time::timeout(limit, connected.service.peer().list_all_tools()).await {
         Err(_limit_over) => {
             return Err(crate::tools::ToolsError::AskFailed {
@@ -711,9 +711,11 @@ mod tests {
         fn over_http_tools_are_listed_and_a_call_is_answered() {
             let outcome = a_runtime().block_on(async {
                 let server = connected("remote", "none").await;
-                let specs = crate::connect::list_tools(&server, "remote", Duration::from_secs(5))
-                    .await
-                    .expect("the listing");
+                let (specs, problems) =
+                    crate::connect::list_tools(&server, "remote", Duration::from_secs(5))
+                        .await
+                        .expect("the listing");
+                assert!(problems.is_empty(), "nothing is left out: {problems:?}");
                 let mut arguments = serde_json::Map::new();
                 arguments.insert(String::from("query"), serde_json::Value::from("docs"));
                 let outcome = crate::tools::call_tool(

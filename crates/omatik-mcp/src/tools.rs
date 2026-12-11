@@ -49,12 +49,18 @@ pub(crate) enum ToolsError {
 /// A tool of rmcp to a tool spec of the core: the name
 /// `mcp__<server>__<tool>`, the description and the JSON schema the
 /// server gave, and the read-only flag from `readOnlyHint` in the
-/// tool's annotations. A tool without the mark is not read-only.
+/// tool's annotations. A tool without the mark is not read-only. A
+/// tool whose name in omatik is one the model's API refuses is left
+/// out, and the problems name the server, the tool, and the rule
+/// (SPEC-mcp.md, question 69); the rest stay.
 ///
 /// # Errors
 /// When the listing as a whole is over the message bound: the whole
 /// listing is one message from the server, and it is refused.
-pub(crate) fn tool_specs(server: &str, tools: &[Tool]) -> Result<Vec<ToolSpec>, ToolsError> {
+pub(crate) fn tool_specs(
+    server: &str,
+    tools: &[Tool],
+) -> Result<(Vec<ToolSpec>, Vec<String>), ToolsError> {
     let mut bytes = 0_usize;
     for tool in tools {
         // One separator byte per tool, so the count of the message's
@@ -68,10 +74,20 @@ pub(crate) fn tool_specs(server: &str, tools: &[Tool]) -> Result<Vec<ToolSpec>, 
             max: MAX_MESSAGE_BYTES,
         });
     }
-    Ok(tools
-        .iter()
-        .map(|tool| ToolSpec {
-            name: format!("mcp__{server}__{}", tool.name),
+    let mut specs = Vec::new();
+    let mut problems = Vec::new();
+    for tool in tools {
+        let name = format!("mcp__{server}__{}", tool.name);
+        if let Some(rule) = name_rule_broken(&name) {
+            problems.push(format!(
+                "server `{server}`: the tool `{}` is left out: the name omatik gives it, \
+                 `{name}`, {rule}",
+                tool.name
+            ));
+            continue;
+        }
+        specs.push(ToolSpec {
+            name,
             description: tool
                 .description
                 .as_ref()
@@ -82,8 +98,30 @@ pub(crate) fn tool_specs(server: &str, tools: &[Tool]) -> Result<Vec<ToolSpec>, 
                 .as_ref()
                 .and_then(|annotations| annotations.read_only_hint)
                 .unwrap_or(false),
-        })
-        .collect())
+        });
+    }
+    Ok((specs, problems))
+}
+
+/// The rule of the model's API a tool's name in omatik breaks, if
+/// any: at most 64 characters, and only ASCII letters, digits, `-`
+/// and `_` (SPEC-mcp.md, question 69). One such tool would make every
+/// request of the run fail there, with an error that named neither
+/// the server nor the tool.
+fn name_rule_broken(name: &str) -> Option<&'static str> {
+    if name.chars().count() > 64 {
+        Some("is over the 64 characters the model's API takes in a name")
+    } else if !name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        Some(
+            "holds a character outside the ASCII letters, digits, `-` and `_` \
+             the model's API takes in a name",
+        )
+    } else {
+        None
+    }
 }
 
 /// How many characters of a result are kept from the start.
@@ -387,7 +425,7 @@ mod tests {
     #[test]
     fn two_servers_tools_are_listed_under_their_own_names() {
         let dir = TestDir::new();
-        let specs: Vec<ToolSpec> = a_runtime().block_on(async {
+        let (specs, problems) = a_runtime().block_on(async {
             let first = connected(&dir, "docs", "none").await;
             let first_guard = EndByPid(first.pid().expect("the pid is known"));
             let second = connected(&dir, "remote", "none").await;
@@ -395,10 +433,11 @@ mod tests {
             let mut all = crate::connect::list_tools(&first, "docs", Duration::from_secs(5))
                 .await
                 .expect("the first listing");
-            all.extend(
+            all.0.extend(
                 crate::connect::list_tools(&second, "remote", Duration::from_secs(5))
                     .await
-                    .expect("the second listing"),
+                    .expect("the second listing")
+                    .0,
             );
             first.stop().await;
             second.stop().await;
@@ -406,6 +445,7 @@ mod tests {
             drop(second_guard);
             all
         });
+        assert!(problems.is_empty(), "nothing is left out: {problems:?}");
         let mut names: Vec<&str> = specs.iter().map(|spec| spec.name.as_str()).collect();
         names.sort_unstable();
         assert_eq!(
@@ -441,7 +481,7 @@ mod tests {
     #[test]
     fn lookup_is_read_only_and_search_is_not() {
         let dir = TestDir::new();
-        let specs = a_runtime().block_on(async {
+        let (specs, problems) = a_runtime().block_on(async {
             let server = connected(&dir, "docs", "none").await;
             let guard = EndByPid(server.pid().expect("the pid is known"));
             let specs = crate::connect::list_tools(&server, "docs", Duration::from_secs(5))
@@ -451,6 +491,7 @@ mod tests {
             drop(guard);
             specs
         });
+        assert!(problems.is_empty(), "nothing is left out: {problems:?}");
         let lookup = specs
             .iter()
             .find(|spec| spec.name == "mcp__docs__lookup")
@@ -491,12 +532,66 @@ mod tests {
         let mut small = rmcp::model::Tool::default();
         small.name = "search".into();
         small.description = Some("small".into());
-        let specs: Vec<ToolSpec> = super::tool_specs("docs", &[small]).expect("under the bound");
+        let (specs, problems) = super::tool_specs("docs", &[small]).expect("under the bound");
+        assert!(problems.is_empty(), "nothing is left out: {problems:?}");
         assert_eq!(specs.len(), 1);
         assert_eq!(
             specs.first().expect("the one spec").name,
             "mcp__docs__search"
         );
+    }
+
+    /// A tool whose name in omatik is over the 64 characters the
+    /// model's API takes in a name is left out, and a problem names
+    /// the server, the tool, and the rule (question 69 in
+    /// `SPEC-mcp.md`).
+    #[test]
+    fn a_tool_whose_name_is_over_64_characters_is_left_out() {
+        let mut long = rmcp::model::Tool::default();
+        // mcp__docs__ is 11 characters; 70 more go over 64.
+        long.name = "a".repeat(70).into();
+        long.description = Some("small".into());
+        let (specs, problems) =
+            super::tool_specs("docs", &[long]).expect("the listing itself is taken");
+        assert!(specs.is_empty(), "the tool is left out: {specs:?}");
+        assert_eq!(problems.len(), 1, "one problem: {problems:?}");
+        let shown = problems.first().expect("the one problem");
+        assert!(shown.contains("docs"), "the server is named: {shown}");
+        assert!(
+            shown.contains(&"a".repeat(70)),
+            "the tool is named: {shown}"
+        );
+        assert!(shown.contains("64"), "the rule is named: {shown}");
+    }
+
+    /// A tool whose name in omatik holds a character outside ASCII
+    /// letters, digits, `-` and `_` is left out, with a problem that
+    /// names the rule.
+    #[test]
+    fn a_tool_whose_name_holds_a_character_outside_the_set_is_left_out() {
+        let mut odd = rmcp::model::Tool::default();
+        odd.name = "search engine".into();
+        let (specs, problems) =
+            super::tool_specs("docs", &[odd]).expect("the listing itself is taken");
+        assert!(specs.is_empty(), "the tool is left out: {specs:?}");
+        assert_eq!(problems.len(), 1, "one problem: {problems:?}");
+        assert!(
+            problems.first().expect("the one problem").contains("ASCII"),
+            "the rule is named: {problems:?}"
+        );
+    }
+
+    /// A name of exactly 64 characters stays: the bound is the most
+    /// the API takes, and 64 is within it.
+    #[test]
+    fn a_name_of_exactly_64_characters_stays() {
+        let mut exact = rmcp::model::Tool::default();
+        // mcp__docs__ is 11 characters; 53 more make 64.
+        exact.name = "a".repeat(53).into();
+        exact.description = Some("small".into());
+        let (specs, problems) = super::tool_specs("docs", &[exact]).expect("the listing is taken");
+        assert!(problems.is_empty(), "nothing is refused: {problems:?}");
+        assert_eq!(specs.len(), 1, "the tool stays");
     }
 
     /// A call of `search` goes to the server with the arguments the

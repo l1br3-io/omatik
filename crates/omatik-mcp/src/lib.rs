@@ -155,7 +155,8 @@ impl omatik_core::adapter::Tools for Mcp {
                                 problems.push(error.to_string());
                                 connected.stop().await;
                             }
-                            Ok(specs_of_server) => {
+                            Ok((specs_of_server, problems_of_server)) => {
+                                problems.extend(problems_of_server);
                                 tools.extend(specs_of_server.iter().cloned());
                                 found.push(Slot {
                                     connected: Arc::new(connected),
