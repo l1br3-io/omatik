@@ -1,10 +1,7 @@
 //! The routes. Every request is untrusted input: no handler indexes
 //! into a path parameter, and every body is read into a typed struct
 //! that refuses unknown fields, with a size the server caps before a
-//! handler sees any of it. (The two clippy warnings of `SPEC.md`,
-//! `clippy::indexing_slicing` and `clippy::arithmetic_side_effects`,
-//! stand on this file from sv-3 on, when a handler first reads a run
-//! id out of a path.)
+//! handler sees any of it.
 //!
 //! The five routes (SPEC-serve.md, "The routes"):
 //!
@@ -16,25 +13,39 @@
 //! | `GET /v1/runs` | the list of runs, newest first |
 //! | `GET /v1/runs/{run id}/events` | the stored events, one JSON per line |
 
+#![warn(clippy::indexing_slicing, clippy::arithmetic_side_effects)]
+
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Router;
-use axum::extract::{DefaultBodyLimit, FromRequest, Request, State};
+use axum::extract::{DefaultBodyLimit, FromRequest, Path, Request, State};
 use axum::http::{StatusCode, header};
 use axum::middleware;
 use axum::response::{IntoResponse, Json, Response};
-use omatik_core::event::RunStatus;
+use omatik_core::event::{Answer, RunStatus};
 use omatik_core::run::{RunId, RunInput};
 use omatik_store::prelude::{RunSummary, SummaryStatus};
 use serde::Deserialize;
+use tokio::sync::mpsc;
 
 use crate::stream::{StreamSink, stream_body};
-use crate::{ActiveRun, Inner, check_host, check_token, error_json, server_header};
+use crate::{
+    ActiveRun, Inner, ServerAsk, WaitingQuestion, check_host, check_token, error_json,
+    server_header,
+};
 
 /// The most bytes a request body may hold. The layer is put on in
 /// [`router`].
 const BODY_LIMIT: usize = 1024 * 1024;
+
+/// How long `/answer` waits for the question to arrive. The core
+/// hands the question over just after `permission.asked` goes out, so
+/// a client that answers at once can be here first; a run whose
+/// question does not come in this time is 409, and nothing waits
+/// without a bound.
+const ANSWER_WAIT: Duration = Duration::from_secs(1);
 
 /// The routes, with their layers: the body limit, the `Server:`
 /// header on every answer, the `Host` check, and the token check in
@@ -43,6 +54,7 @@ pub(crate) fn router(state: Arc<Inner>) -> Router {
     Router::new()
         .route("/v1/runs", axum::routing::get(list_runs))
         .route("/v1/runs", axum::routing::post(start_run))
+        .route("/v1/runs/{run_id}/answer", axum::routing::post(answer))
         .layer(middleware::from_fn_with_state(state.clone(), check_token))
         .layer(middleware::from_fn_with_state(state.clone(), check_host))
         .layer(middleware::from_fn(server_header))
@@ -157,21 +169,29 @@ async fn start_run(State(state): State<Arc<Inner>>, Body(body): Body<RunBody>) -
         Err(message) => return error_json(StatusCode::BAD_REQUEST, message),
     };
     let cancel = omatik_core::adapter::Cancel::new();
+    // The run's questions wait in its mailbox, and `/answer` takes
+    // them from there to answer them. One question at a time: the
+    // core asks about one call at a time, and the ask of the next
+    // call waits until the mailbox has room again.
+    let (questions, question_receiver) = mpsc::channel::<WaitingQuestion>(1);
     state.runs.lock().expect("the runs lock holds").insert(
         run.as_str().to_owned(),
         ActiveRun {
             cancel: cancel.clone(),
+            questions: question_receiver,
         },
     );
     // The stream's channel goes into the sink, so that a listener
     // that is slow holds the run to its pace, and a client that is
     // gone is nobody listening, never a failure (trap A). One store
     // serves every run and both reading routes: the server's own,
-    // whatever the builder built.
-    let (events, event_receiver) = tokio::sync::mpsc::channel::<String>(32);
+    // whatever the builder built. The questions are the server's own
+    // to ask: the server is the run's `Ask`.
+    let (events, event_receiver) = mpsc::channel::<String>(32);
     let mut adapters = built.adapters;
     adapters.sinks.push(Box::new(StreamSink::new(events)));
     adapters.store = Box::new(state.store.clone());
+    adapters.ask = Some(Box::new(ServerAsk::new(questions)));
     let input = RunInput {
         adapters,
         conversation,
@@ -204,6 +224,71 @@ async fn start_run(State(state): State<Arc<Inner>>, Body(body): Body<RunBody>) -
         stream_body(event_receiver, state.quiet_interval),
     )
         .into_response()
+}
+
+/// The body of `POST /v1/runs/{run id}/answer`: `allow` or `deny`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AnswerBody {
+    /// What the person answered.
+    answer: Answer,
+}
+
+/// `POST /v1/runs/{run id}/answer`: the answer to the question the
+/// run is waiting on. The run's `Ask` waits on it, and the tool runs
+/// or is denied with `by: "ask"`.
+async fn answer(
+    State(state): State<Arc<Inner>>,
+    Path(run_id): Path<String>,
+    Body(body): Body<AnswerBody>,
+) -> Response {
+    // A run id of another shape is 400.
+    let Some(run_id) = RunId::from_text(&run_id) else {
+        return error_json(StatusCode::BAD_REQUEST, "not a run id");
+    };
+    // A run that is not there, or is over, is 404, by the rule for a
+    // run id in a path.
+    let Some(mut questions) = take_mailbox(&state, run_id.as_str()) else {
+        return error_json(StatusCode::NOT_FOUND, "no such run in progress");
+    };
+    // The question itself may still be on its way: the core hands it
+    // over just after `permission.asked` goes out, so a client that
+    // answers at once can be here first. The wait is bounded, and a
+    // run whose question does not come is one with nothing waiting:
+    // 409.
+    let waiting = match tokio::time::timeout(ANSWER_WAIT, questions.recv()).await {
+        Ok(Some(waiting)) => waiting,
+        Ok(None) | Err(_) => {
+            put_mailbox_back(&state, run_id.as_str(), questions);
+            return error_json(StatusCode::CONFLICT, "no question is waiting");
+        }
+    };
+    // One answer, one way back. If the run's ask is gone already, the
+    // question is no longer waiting: 409, and the run has denied the
+    // call by itself.
+    let delivered = waiting.answer.send(body.answer).await;
+    put_mailbox_back(&state, run_id.as_str(), questions);
+    match delivered {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(_gone) => error_json(StatusCode::CONFLICT, "no question is waiting"),
+    }
+}
+
+/// Takes the run's question mailbox out of the registry, so the
+/// answer can wait for its question without holding the lock.
+fn take_mailbox(state: &Inner, run: &str) -> Option<mpsc::Receiver<WaitingQuestion>> {
+    let mut runs = state.runs.lock().expect("the runs lock holds");
+    let entry = runs.get_mut(run)?;
+    Some(std::mem::replace(&mut entry.questions, mpsc::channel(1).1))
+}
+
+/// Puts the run's question mailbox back, for the question that comes
+/// after this one. When the run is over, its entry is gone, and the
+/// mailbox drops with nothing waiting on it.
+fn put_mailbox_back(state: &Inner, run: &str, questions: mpsc::Receiver<WaitingQuestion>) {
+    if let Some(entry) = state.runs.lock().expect("the runs lock holds").get_mut(run) {
+        entry.questions = questions;
+    }
 }
 
 /// `GET /v1/runs`: the list of the store. Newest first from sv-5 on;
@@ -428,7 +513,7 @@ mod tests {
             "usage": {
                 "prompt_tokens": input,
                 "completion_tokens": output,
-                "total_tokens": input + output,
+                "total_tokens": input.saturating_add(output),
             },
         });
         format!("data: {payload}\n\n").into_bytes()
@@ -466,6 +551,13 @@ mod tests {
     /// the end mark. While the pause holds, the run is quiet, and
     /// its stream speaks the comment line.
     fn quiet_stream(first: &str, second: &str) -> ScriptedResponse {
+        slow_stream(first, second, PAUSE)
+    }
+
+    /// The same, with the pause a test names. A pause longer than
+    /// [`ANSWER_WAIT`] holds the run in a turn with no question in
+    /// it, so a test can answer while nothing waits, deterministically.
+    fn slow_stream(first: &str, second: &str, pause: Duration) -> ScriptedResponse {
         ScriptedResponse {
             before: Duration::ZERO,
             abort: false,
@@ -477,7 +569,7 @@ mod tests {
                     bytes: text_chunk(first),
                 },
                 Piece {
-                    delay: PAUSE,
+                    delay: pause,
                     bytes: text_chunk(second),
                 },
                 Piece {
@@ -531,7 +623,7 @@ mod tests {
     /// quiet for. The read is bounded by the client's own timeout.
     fn read_stream(client: &mut Client) -> io::Result<(Vec<Received>, u64)> {
         let mut events = Vec::new();
-        let mut comments = 0;
+        let mut comments: u64 = 0;
         let mut id = None;
         let mut event = None;
         let mut data = None;
@@ -551,7 +643,7 @@ mod tests {
                 continue;
             }
             if line.starts_with(':') {
-                comments += 1;
+                comments = comments.saturating_add(1);
                 continue;
             }
             if let Some(rest) = line.strip_prefix("id: ") {
@@ -761,7 +853,8 @@ mod tests {
 
         // The conversation the model was asked with holds the older
         // run's messages before the new prompt, oldest first.
-        let request = &world.model.requests()[0];
+        let requests = world.model.requests();
+        let request = requests.first().expect("the provider asked the model once");
         let asked = String::from_utf8_lossy(&request.body).into_owned();
         let older_position = asked
             .find("Fix the failing test")
@@ -835,5 +928,271 @@ mod tests {
             "the quiet line appeared while each run was quiet: \
              {comments_of_first} and {comments_of_second}"
         );
+    }
+
+    /// A streamed turn that asks for one tool call: the id and the
+    /// tool as the model spelled them, the arguments as the JSON text
+    /// the wire carries, and the usage of the turn. Shaped like the
+    /// harness of the `omatik` crate's own tests
+    /// (`tests/harness/mod.rs`, `tool_call_stream`), which is private
+    /// to that crate's tests.
+    fn tool_call_stream(call: &str, tool: &str, arguments: &str) -> ScriptedResponse {
+        let payload = serde_json::json!({
+            "choices": [{
+                "delta": {
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": call,
+                        "function": { "name": tool, "arguments": arguments },
+                    }],
+                },
+            }],
+        });
+        ScriptedResponse {
+            before: Duration::ZERO,
+            abort: false,
+            status: 200,
+            headers: vec![("content-type".to_owned(), "text/event-stream".to_owned())],
+            body: vec![
+                Piece {
+                    delay: Duration::ZERO,
+                    bytes: format!("data: {payload}\n\n").into_bytes(),
+                },
+                Piece {
+                    delay: Duration::ZERO,
+                    bytes: usage_chunk(1304, 150),
+                },
+                Piece {
+                    delay: Duration::ZERO,
+                    bytes: b"data: [DONE]\n\n".to_vec(),
+                },
+            ],
+        }
+    }
+
+    /// Reads events from the stream until one of the kind named has
+    /// been read whole, and hands them back with the comment count so
+    /// far. The rest of the stream stays on the socket for the next
+    /// read.
+    fn read_stream_until_kind(client: &mut Client, kind: &str) -> io::Result<(Vec<Received>, u64)> {
+        let mut events = Vec::new();
+        let mut comments: u64 = 0;
+        let mut id = None;
+        let mut event = None;
+        let mut data = None;
+        while let Some(line) = client.body_line()? {
+            if line.is_empty() {
+                if let Some(data) = data.take() {
+                    let received = Received {
+                        id: id.take().expect("every event carries an id"),
+                        event: event.take().unwrap_or_default(),
+                        data,
+                    };
+                    let whole = received.event == kind;
+                    events.push(received);
+                    if whole {
+                        return Ok((events, comments));
+                    }
+                } else {
+                    id = None;
+                    event = None;
+                }
+                continue;
+            }
+            if line.starts_with(':') {
+                comments = comments.saturating_add(1);
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("id: ") {
+                id = rest.parse::<u64>().ok();
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("event: ") {
+                event = Some(rest.to_owned());
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("data: ") {
+                data = Some(rest.to_owned());
+                continue;
+            }
+            panic!("a line the stream does not speak: {line}");
+        }
+        panic!("the stream ended before an event of kind {kind}");
+    }
+
+    /// Sends one answer to a run's question, and hands the head back.
+    /// The connection is one of the answer's own: the stream's
+    /// connection carries the stream until the run is over, and the
+    /// control requests go separately, the way a client that follows
+    /// the page drives the server.
+    fn answer_run(world: &World, run: &str, body: &str) -> crate::tcp::Head {
+        let mut client = world.client();
+        client
+            .request(
+                "POST",
+                &format!("/v1/runs/{run}/answer"),
+                None,
+                Some(body),
+                None,
+            )
+            .expect("the head is read")
+    }
+
+    /// The id of the run, from the first event of its stream.
+    fn run_of(events: &[Received]) -> String {
+        events.first().expect("run.started is first").run()
+    }
+
+    /// A question waits. `/answer` with `allow` is 204, and the tool
+    /// runs: `tool.result` is in the stream.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_question_waits_an_answer_with_allow_is_204_and_the_tool_runs() {
+        let world = start().await;
+        world.model.script(tool_call_stream(
+            "call_1",
+            "shell",
+            r#"{"command":"echo hi"}"#,
+        ));
+        world.model.script(text_stream("Done."));
+
+        let mut client = world.client();
+        assert_eq!(
+            start_run(&mut client, r#"{"prompt":"echo hi for me"}"#).status(),
+            200
+        );
+        let (events, _comments) =
+            read_stream_until_kind(&mut client, "permission.asked").expect("the question comes");
+        let run = run_of(&events);
+        let asked = events.last().expect("permission.asked is last").json();
+        assert_eq!(
+            asked.get("tool").and_then(Value::as_str),
+            Some("shell"),
+            "the call the person is asked about"
+        );
+
+        let head = answer_run(&world, &run, r#"{"answer":"allow"}"#);
+        assert_eq!(head.status(), 204, "the answer is taken, with no body");
+
+        // The tool ran, and the run went on to its end.
+        let (rest, _comments) = read_stream(&mut client).expect("the rest is read");
+        let names: Vec<&str> = rest.iter().map(|event| event.event.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "permission.answered",
+                "tool.result",
+                "usage",
+                "message.delta",
+                "message.completed",
+                "usage",
+                "run.completed"
+            ],
+            "the answer, the tool's output, the second turn, and the run's end"
+        );
+        let answered = rest.first().expect("permission.answered").json();
+        assert_eq!(
+            answered.get("answer").and_then(Value::as_str),
+            Some("allow")
+        );
+        let result = rest
+            .iter()
+            .find(|event| event.event == "tool.result")
+            .expect("the tool ran");
+        assert!(
+            result.data.contains("hi"),
+            "the output of `echo hi` is in the tool's result: {result:?}"
+        );
+        let completed = rest.last().expect("run.completed").json();
+        assert_eq!(
+            completed.get("status").and_then(Value::as_str),
+            Some("completed")
+        );
+    }
+
+    /// `/answer` with `deny` is 204, and the stream holds
+    /// `tool.denied` with `by: "ask"`. The run goes on.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_answer_with_deny_is_204_and_the_call_is_denied_by_ask() {
+        let world = start().await;
+        world.model.script(tool_call_stream(
+            "call_1",
+            "shell",
+            r#"{"command":"echo hi"}"#,
+        ));
+        world.model.script(text_stream("Done."));
+
+        let mut client = world.client();
+        assert_eq!(
+            start_run(&mut client, r#"{"prompt":"echo hi for me"}"#).status(),
+            200
+        );
+        let (events, _comments) =
+            read_stream_until_kind(&mut client, "permission.asked").expect("the question comes");
+        let run = run_of(&events);
+
+        let head = answer_run(&world, &run, r#"{"answer":"deny"}"#);
+        assert_eq!(head.status(), 204);
+
+        let (rest, _comments) = read_stream(&mut client).expect("the rest is read");
+        let denied = rest
+            .iter()
+            .find(|event| event.event == "tool.denied")
+            .expect("the call was denied");
+        assert_eq!(
+            denied.json().get("by").and_then(Value::as_str),
+            Some("ask"),
+            "the person denied it, through the ask"
+        );
+        let completed = rest.last().expect("run.completed").json();
+        assert_eq!(
+            completed.get("status").and_then(Value::as_str),
+            Some("completed"),
+            "the run goes on"
+        );
+    }
+
+    /// `/answer` when nothing waits is 409. Any other word is 400,
+    /// and so is a run id of another shape; a run that is over is
+    /// 404.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_answer_when_nothing_waits_is_409_and_any_other_word_is_400() {
+        let world = start().await;
+        // The pause is longer than the answer wait, so the run is
+        // alive and questionless for the whole of the 409's wait.
+        world
+            .model
+            .script(slow_stream("He", "llo.", Duration::from_secs(3)));
+        let mut client = world.client();
+        assert_eq!(
+            start_run(&mut client, r#"{"prompt":"no question yet"}"#).status(),
+            200
+        );
+
+        // A run id of another shape is 400.
+        let head = answer_run(&world, "nope", r#"{"answer":"allow"}"#);
+        assert_eq!(head.status(), 400, "not a run id");
+
+        // Any other word is 400.
+        let (events, _comments) =
+            read_stream_until_kind(&mut client, "message.delta").expect("the turn begins");
+        let run = run_of(&events);
+        let head = answer_run(&world, &run, r#"{"answer":"maybe"}"#);
+        assert_eq!(head.status(), 400, "no such word");
+
+        // Nothing waits: the run goes on without a question, and the
+        // answer is a conflict. The wait for the question is bounded,
+        // so this is answered inside the test's own bound.
+        let head = answer_run(&world, &run, r#"{"answer":"allow"}"#);
+        assert_eq!(head.status(), 409, "no question is waiting");
+        let (rest, _comments) = read_stream(&mut client).expect("the rest is read");
+        assert_eq!(
+            rest.last().expect("run.completed").json().get("status"),
+            Some(&Value::from("completed")),
+            "the run went on"
+        );
+
+        // A run that is over is 404, not 409.
+        let head = answer_run(&world, &run, r#"{"answer":"allow"}"#);
+        assert_eq!(head.status(), 404, "the run is over");
     }
 }

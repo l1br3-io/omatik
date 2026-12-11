@@ -43,10 +43,12 @@ use axum::extract::{Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Json, Response};
-use omatik_core::adapter::{BoxFut, Cancel, Clock};
+use omatik_core::adapter::{AdapterError, Ask, AskQuestion, BoxFut, Cancel, Clock};
+use omatik_core::event::Answer;
 use omatik_core::run::Adapters;
 use omatik_core::secrets::Secrets;
 use omatik_store::SessionStore;
+use tokio::sync::mpsc;
 
 pub mod prelude {
     //! The items a user of `omatik-serve` almost always names.
@@ -175,13 +177,66 @@ struct Inner {
 }
 
 /// One run in progress, held under its id from before its first event
-/// goes out to its end: the flag `/cancel` sets, and, from sv-3 on,
-/// the question a person is being asked.
+/// goes out to its end: the flag `/cancel` sets, and the mailbox the
+/// questions wait in.
 pub(crate) struct ActiveRun {
     /// The flag that ends the run `stopped` at its next step. Read by
     /// `/cancel`, from sv-4 on.
     #[expect(dead_code, reason = "/cancel reads it from sv-4 on")]
     pub(crate) cancel: Cancel,
+    /// The questions a person is being asked, one at a time: the
+    /// server is the run's `Ask`, a question waits until `/answer`
+    /// comes, and `/answer` takes the question from here to answer
+    /// it.
+    pub(crate) questions: mpsc::Receiver<WaitingQuestion>,
+}
+
+/// One question waiting for its answer. The question itself is not
+/// carried here: it went out as `permission.asked` before the ask
+/// came, and the client reads it from the stream. The mailbox carries
+/// the one way the answer goes back.
+pub(crate) struct WaitingQuestion {
+    /// The answer `/answer` sends; dropping it without a send denies
+    /// the call, which is how a question whose nobody is gone is
+    /// answered.
+    pub(crate) answer: mpsc::Sender<Answer>,
+}
+
+/// The server's own `Ask`, one per run: the question goes to the
+/// run's mailbox, and the ask waits on the answer until `/answer`
+/// sends one. The core hands `Ask` no cancel flag, and owns neither
+/// the question nor the answer: the server owns both, and ends the
+/// wait itself when it must (a client gone, a cancel).
+struct ServerAsk {
+    questions: mpsc::Sender<WaitingQuestion>,
+}
+
+impl ServerAsk {
+    /// The ask of one run, on the mailbox its `/answer` reads.
+    fn new(questions: mpsc::Sender<WaitingQuestion>) -> Self {
+        Self { questions }
+    }
+}
+
+impl Ask for ServerAsk {
+    fn ask(&self, _question: &AskQuestion) -> BoxFut<'static, Result<Answer, AdapterError>> {
+        // One answer, one way back: `/answer` sends it through this
+        // channel, and a channel dropped with no send is nobody
+        // answering, which the core treats as a deny.
+        let (answer, mut answer_receiver) = mpsc::channel(1);
+        let waiting = WaitingQuestion { answer };
+        let questions = self.questions.clone();
+        Box::pin(async move {
+            if questions.send(waiting).await.is_err() {
+                // The mailbox is gone: nobody is there to answer.
+                return Err(AdapterError::new("nobody is there to answer"));
+            }
+            match answer_receiver.recv().await {
+                Some(answer) => Ok(answer),
+                None => Err(AdapterError::new("nobody is there to answer")),
+            }
+        })
+    }
 }
 
 /// The one answer every handler makes of something that went wrong: a
