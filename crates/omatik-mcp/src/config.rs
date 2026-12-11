@@ -14,12 +14,47 @@
 
 use serde::Deserialize;
 
+/// What a reader of `omatik.toml` says for text that is not valid
+/// TOML: the first line of the TOML reader's own display, which names
+/// the line and the column, and the reason, with the line of the file
+/// left out, and the value of a wrong type cut to its kind. The full
+/// words are in the doc comment of the first copy,
+/// `not_valid_toml_message` in `crates/omatik-policy/src/file.rs`;
+/// this crate may not depend on that one (the adapters stand alone),
+/// so the shape is repeated here.
+fn not_valid_toml_message(error: &toml::de::Error) -> String {
+    let whole = error.to_string();
+    let header = whole.lines().next().unwrap_or("TOML parse error");
+    format!("{header}: {}", without_value(error.message()))
+}
+
+/// The reason of a TOML error, with the value of a wrong type cut. The
+/// first copy is beside the one above.
+fn without_value(reason: &str) -> String {
+    let Some(rest) = reason.strip_prefix("invalid type: ") else {
+        return reason.to_owned();
+    };
+    let Some(at) = rest.rfind(", expected") else {
+        return reason.to_owned();
+    };
+    let kind = rest
+        .get(..at)
+        .unwrap_or(rest)
+        .split(['`', '"'])
+        .next()
+        .unwrap_or_default()
+        .trim_end();
+    let expected = rest.get(at..).unwrap_or(rest);
+    format!("invalid type: {kind}{expected}")
+}
+
 /// What went wrong while reading the servers.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum ServerError {
-    /// The text is not valid TOML.
-    #[error("omatik.toml is not valid TOML: {0}")]
+    /// The text is not valid TOML. The message names the line, the
+    /// column and the reason, and shows no line of the file.
+    #[error("omatik.toml is not valid TOML: {}", not_valid_toml_message(.0))]
     Toml(#[from] toml::de::Error),
     /// The `mcp.servers` key is not a list of tables, as
     /// `[[mcp.servers]]` writes it.
@@ -365,6 +400,32 @@ fn unnamed(table: &toml::Table, index: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::{ServerError, ServerList};
+
+    /// A parse error says where and why, and shows no line of the
+    /// file: the broken line is an `args` of a server, and a token a
+    /// test made up rides on it, and neither is shown. A server is
+    /// started with the arguments of its table, so a slip on that line
+    /// must not print it, to a terminal, a log or a client.
+    #[test]
+    fn a_parse_error_says_where_and_why_and_no_line_of_the_file() {
+        let error = ServerList::parse(
+            "[[mcp.servers]]\nname = \"docs\"\nargs = [\"--token=FAKE-0123456789\"\n",
+        )
+        .expect_err("a line that does not parse is an error");
+        let shown = error.to_string();
+        assert!(
+            shown.contains("TOML parse error at line 3, column"),
+            "the line and the column are named: {shown}"
+        );
+        assert!(
+            !shown.contains("FAKE-0123456789"),
+            "the made-up token is not shown: {shown}"
+        );
+        assert!(
+            !shown.contains("args ="),
+            "the file's own line is not shown: {shown}"
+        );
+    }
 
     /// A server with a command and its arguments is read, in both
     /// builds; and a server with a url is read with the `http`

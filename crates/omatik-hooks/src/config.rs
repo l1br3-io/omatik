@@ -18,12 +18,47 @@ pub const DEFAULT_TIMEOUT_SECS: u64 = 30;
 /// of the `shell` tool (SPEC-hooks.md, question 53).
 pub const MAX_TIMEOUT_SECS: u64 = 3_600;
 
+/// What a reader of `omatik.toml` says for text that is not valid
+/// TOML: the first line of the TOML reader's own display, which names
+/// the line and the column, and the reason, with the line of the file
+/// left out, and the value of a wrong type cut to its kind. The full
+/// words are in the doc comment of the first copy,
+/// `not_valid_toml_message` in `crates/omatik-policy/src/file.rs`;
+/// this crate may not depend on that one (the adapters stand alone),
+/// so the shape is repeated here.
+fn not_valid_toml_message(error: &toml::de::Error) -> String {
+    let whole = error.to_string();
+    let header = whole.lines().next().unwrap_or("TOML parse error");
+    format!("{header}: {}", without_value(error.message()))
+}
+
+/// The reason of a TOML error, with the value of a wrong type cut. The
+/// first copy is beside the one above.
+fn without_value(reason: &str) -> String {
+    let Some(rest) = reason.strip_prefix("invalid type: ") else {
+        return reason.to_owned();
+    };
+    let Some(at) = rest.rfind(", expected") else {
+        return reason.to_owned();
+    };
+    let kind = rest
+        .get(..at)
+        .unwrap_or(rest)
+        .split(['`', '"'])
+        .next()
+        .unwrap_or_default()
+        .trim_end();
+    let expected = rest.get(at..).unwrap_or(rest);
+    format!("invalid type: {kind}{expected}")
+}
+
 /// What went wrong while reading the hooks.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum HooksError {
-    /// The text is not valid TOML.
-    #[error("omatik.toml is not valid TOML: {0}")]
+    /// The text is not valid TOML. The message names the line, the
+    /// column and the reason, and shows no line of the file.
+    #[error("omatik.toml is not valid TOML: {}", not_valid_toml_message(.0))]
     Toml(#[from] toml::de::Error),
     /// The `hooks` key is not a list of tables, as `[[hooks]]` writes
     /// it.
@@ -255,6 +290,31 @@ fn hook_from_table(mut table: toml::Table, number: u32) -> Result<Hook, HooksErr
 mod tests {
     use super::{DEFAULT_TIMEOUT_SECS, HookList, HooksError};
     use omatik_core::adapter::Moment;
+
+    /// A parse error says where and why, and shows no line of the file:
+    /// the broken line holds a command a test made up, and it is not
+    /// shown. A slip on a line that holds a key must not print the
+    /// line, to a terminal, a log or a client.
+    #[test]
+    fn a_parse_error_says_where_and_why_and_no_line_of_the_file() {
+        let error = HookList::parse(
+            "[[hooks]]\nevent = \"run_started\"\ncommand = \"helper FAKE-0123456789\n",
+        )
+        .expect_err("a line that does not parse is an error");
+        let shown = error.to_string();
+        assert!(
+            shown.contains("TOML parse error at line 3, column"),
+            "the line and the column are named: {shown}"
+        );
+        assert!(
+            !shown.contains("FAKE-0123456789"),
+            "the made-up text is not shown: {shown}"
+        );
+        assert!(
+            !shown.contains("command ="),
+            "the file's own line is not shown: {shown}"
+        );
+    }
 
     /// Three hooks are read with their moment, their command and their
     /// limit; one without `timeout_s` is built with 30.

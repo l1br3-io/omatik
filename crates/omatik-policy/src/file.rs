@@ -10,12 +10,61 @@
 
 use serde::Deserialize;
 
+/// What a reader of `omatik.toml` says for text that is not valid
+/// TOML: the first line of the TOML reader's own display, which names
+/// the line and the column, and the reason, with the line of the file
+/// left out. A slip on a line that holds a key must not print the
+/// line, to a terminal, a log or a client; and a reason of a wrong
+/// type carries the value that was read, so the kind is kept and the
+/// value is cut: an argument of a server may hold a token. The other
+/// kinds of reason name a value where a value of its kind belongs, and
+/// a key by its name; they stand.
+///
+/// The first copy of this function is this one. `crates/omatik/src/
+/// settings.rs` calls it from here; `omatik-hooks` and `omatik-mcp`
+/// carry their own, because neither may depend on this crate, and
+/// `omatik-core` could not hold one copy without a dependency of its
+/// own on the TOML reader.
+pub fn not_valid_toml_message(error: &toml::de::Error) -> String {
+    let whole = error.to_string();
+    let header = whole.lines().next().unwrap_or("TOML parse error");
+    format!("{header}: {}", without_value(error.message()))
+}
+
+/// The reason of a TOML error, with the value of a wrong type cut:
+/// `invalid type: integer \`3\`, expected a sequence` is answered
+/// `invalid type: integer, expected a sequence`. Any other reason
+/// stands as the reader wrote it.
+fn without_value(reason: &str) -> String {
+    let Some(rest) = reason.strip_prefix("invalid type: ") else {
+        return reason.to_owned();
+    };
+    // The separator is the last ", expected": the value the reader
+    // echoes sits before it, and what follows it holds no such words.
+    let Some(at) = rest.rfind(", expected") else {
+        return reason.to_owned();
+    };
+    // The kind is what stands before the value the reader quotes: a
+    // kind that carries no quoted value (`sequence`, `unit value`)
+    // stands whole.
+    let kind = rest
+        .get(..at)
+        .unwrap_or(rest)
+        .split(['`', '"'])
+        .next()
+        .unwrap_or_default()
+        .trim_end();
+    let expected = rest.get(at..).unwrap_or(rest);
+    format!("invalid type: {kind}{expected}")
+}
+
 /// What went wrong while reading the policy text.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum PolicyError {
-    /// The text is not valid TOML.
-    #[error("omatik.toml is not valid TOML: {0}")]
+    /// The text is not valid TOML. The message names the line, the
+    /// column and the reason, and shows no line of the file.
+    #[error("omatik.toml is not valid TOML: {}", not_valid_toml_message(.0))]
     Toml(#[from] toml::de::Error),
     /// Rule `index`: the rule has no `tool`.
     #[error("rule {index}: the rule has no `tool`")]
@@ -341,6 +390,34 @@ fn pattern_from_table(
 #[cfg(test)]
 mod tests {
     use super::{Policy, PolicyError};
+
+    /// A parse error says where and why, and shows no line of the file:
+    /// the wrong-typed value of `rules` is in the reason, and it is on
+    /// the file's line too, and neither is shown. A slip on a line that
+    /// holds a key must not print the line, to a terminal, a log or a
+    /// client.
+    #[test]
+    fn a_parse_error_says_where_and_why_and_no_line_of_the_file() {
+        let error = Policy::parse("rules = \"FAKE-0123456789\"")
+            .expect_err("a wrong-typed key is an error");
+        let shown = error.to_string();
+        assert!(
+            shown.contains("TOML parse error at line 1, column"),
+            "the line and the column are named: {shown}"
+        );
+        assert!(
+            shown.contains("invalid type"),
+            "the reason is named: {shown}"
+        );
+        assert!(
+            !shown.contains("FAKE-0123456789"),
+            "the value is not shown, from the line or the reason: {shown}"
+        );
+        assert!(
+            !shown.contains("rules ="),
+            "the file's own line is not shown: {shown}"
+        );
+    }
 
     /// The head of a file with three good rules; every break test
     /// appends the rule under test as the fourth.

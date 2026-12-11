@@ -443,6 +443,105 @@ fn a_file_that_does_not_parse_prints_the_parsers_message_once() {
     assert!(stderr.contains("modle"), "names the key: {stderr}");
 }
 
+/// A file whose one line does not parse, and the line holds a key
+/// (`api_key` is refused in this file, so a slip on it must not print
+/// it): exit 2, nothing on standard output, and a standard error that
+/// says where and why, and shows neither the key's name nor the line
+/// of the file. The base URL is an address nothing answers at, so the
+/// test can never reach a model server, whoever listens on the default
+/// address.
+#[test]
+fn a_key_on_a_line_that_does_not_parse_is_not_printed() {
+    let world = sandbox();
+    std::fs::write(
+        world.work.join("omatik.toml"),
+        "api_key = \"fake-key-with-no-end\n",
+    )
+    .expect("the test's omatik.toml is written");
+    let base_url = an_empty_address();
+    let outcome = run_binary(
+        &[
+            "run",
+            "--model",
+            "test-model",
+            "--base-url",
+            &base_url,
+            "Say hello.",
+        ],
+        &[],
+        &world.work,
+        &world.home,
+        b"",
+    );
+    assert_eq!(
+        outcome.code, 2,
+        "a file that does not parse is a usage error"
+    );
+    assert!(
+        outcome.stdout.is_empty(),
+        "nothing on standard output: {:?}",
+        outcome.stdout
+    );
+    let stderr = String::from_utf8(outcome.stderr).expect("the reason is text");
+    assert!(
+        stderr.contains("TOML parse error at line 1, column"),
+        "the line and the column are named: {stderr}"
+    );
+    assert!(
+        !stderr.contains("api_key") && !stderr.contains("fake-key-with-no-end"),
+        "neither the key's name nor its value is shown: {stderr}"
+    );
+}
+
+/// A file whose wrong-typed value is a string a test made up
+/// (`max_turns` wants a whole number): exit 2, nothing on standard
+/// output, and a standard error that keeps the kind of the value and
+/// drops the value itself, so a token that rode on the line is not
+/// printed. The base URL is an address nothing answers at.
+#[test]
+fn a_wrong_typed_value_is_not_printed() {
+    let world = sandbox();
+    std::fs::write(
+        world.work.join("omatik.toml"),
+        "max_turns = \"FAKE-0123456789\"\n",
+    )
+    .expect("the test's omatik.toml is written");
+    let base_url = an_empty_address();
+    let outcome = run_binary(
+        &[
+            "run",
+            "--model",
+            "test-model",
+            "--base-url",
+            &base_url,
+            "Say hello.",
+        ],
+        &[],
+        &world.work,
+        &world.home,
+        b"",
+    );
+    assert_eq!(outcome.code, 2, "a wrong type is a usage error");
+    assert!(
+        outcome.stdout.is_empty(),
+        "nothing on standard output: {:?}",
+        outcome.stdout
+    );
+    let stderr = String::from_utf8(outcome.stderr).expect("the reason is text");
+    assert!(
+        stderr.contains("TOML parse error at line 1, column"),
+        "the line and the column are named: {stderr}"
+    );
+    assert!(
+        stderr.contains("invalid type"),
+        "the reason is named: {stderr}"
+    );
+    assert!(
+        !stderr.contains("FAKE-0123456789") && !stderr.contains("max_turns ="),
+        "neither the value nor the file's line is shown: {stderr}"
+    );
+}
+
 /// A `--resume` text that is not a run id, with `..` in it, is refused
 /// before the store opens anything: exit 2, one line on standard
 /// error, and it says the text is not a run id, in the store's own
