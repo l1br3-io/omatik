@@ -835,8 +835,9 @@ fn the_serve_token_is_not_in_a_runs_environment_or_anything_it_writes() {
     assert_eq!(head.status(), 204, "the answer is taken");
     let rest = read_to_end(&mut client);
 
-    // The tool ran, and its output names no such variable: the
-    // variable was taken out of the environment the tools get.
+    // The tool ran, and its output is the echo line and nothing
+    // else: the variable was taken out of the environment the tools
+    // get, so `printenv` printed nothing (fix round three).
     let tool_result = rest
         .iter()
         .find(|event| event.event == "tool.result")
@@ -846,9 +847,13 @@ fn the_serve_token_is_not_in_a_runs_environment_or_anything_it_writes() {
         .get("output")
         .and_then(serde_json::Value::as_str)
         .expect("the tool's output is text");
-    assert!(
-        !output.contains("OMATIK_SERVE_TOKEN"),
-        "the variable is not in the environment of a tool: {output:?}"
+    let first_line = output
+        .lines()
+        .next()
+        .expect("the tool's output holds its lines");
+    assert_eq!(
+        first_line, "END",
+        "printenv printed nothing: the variable is not in the environment of a tool: {output:?}"
     );
 
     // The token's plain value is nowhere in the stream.
