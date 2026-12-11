@@ -72,17 +72,20 @@ impl omatik_serve::AgentBuilder for ServeBuilder {
         &self,
         run: &RunId,
         cwd: &Path,
+        cancel: &omatik_core::adapter::Cancel,
     ) -> BoxFut<'static, Result<omatik_serve::BuiltAgent, String>> {
         let run = run.clone();
         let environment = self.environment.clone();
         let token = self.token.clone();
         let cwd = cwd.to_path_buf();
+        let cancel = cancel.clone();
         Box::pin(async move {
-            let agent = put_together(run, cwd, environment, token.as_deref()).map_err(|error| {
-                // The error's own text, and not the chain: each error
-                // says the whole reason itself.
-                error.to_string()
-            })?;
+            let agent =
+                put_together(run, cwd, environment, token.as_deref(), cancel).map_err(|error| {
+                    // The error's own text, and not the chain: each error
+                    // says the whole reason itself.
+                    error.to_string()
+                })?;
             Ok(omatik_serve::BuiltAgent {
                 adapters: agent.adapters,
                 model: agent.model,
@@ -116,6 +119,7 @@ fn put_together(
     cwd: PathBuf,
     environment: Vec<(String, String)>,
     token: Option<&str>,
+    cancel: omatik_core::adapter::Cancel,
 ) -> Result<Agent, BuildError> {
     let flags = Flags {
         // The run's working directory is the body's: `paths` makes it
@@ -156,6 +160,7 @@ fn put_together(
         environment,
         &run,
         &extra_secrets,
+        cancel,
     )?;
     Ok(agent)
 }

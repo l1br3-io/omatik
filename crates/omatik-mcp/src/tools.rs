@@ -354,7 +354,7 @@ pub(crate) async fn call_tool(
 /// waits. The core's `Cancel` is a flag, not a signal, so the watching
 /// is a poll; the slice is short enough that a cancel lands at once,
 /// and long enough that the wait costs nothing.
-async fn watch_cancel(cancel: &omatik_core::adapter::Cancel) {
+pub(crate) async fn watch_cancel(cancel: &omatik_core::adapter::Cancel) {
     loop {
         if cancel.is_cancelled() {
             return;

@@ -69,6 +69,12 @@ pub struct Mcp {
     /// as a hook and a `shell` call run in it (SPEC-mcp.md, question
     /// 70).
     cwd: std::path::PathBuf,
+    /// The run's cancel flag. A call watches it while it waits
+    /// (`watch_cancel` in `tools.rs`), and getting ready does too
+    /// (question 78): a cancel while a server is still starting ends
+    /// the wait at once, and the piece hands back no tool and no
+    /// problem — the run ends stopped, as after any cancel.
+    cancel: Cancel,
     /// What getting ready found: one slot per server that came up.
     slots: Arc<Mutex<Vec<Slot>>>,
     /// The tools of every server that came up, under their
@@ -78,14 +84,16 @@ pub struct Mcp {
 
 impl Mcp {
     /// Builds the piece from the tables the file parsed, the filtered
-    /// environment a server is started with, the two limits, and the
-    /// run's working directory a server starts in.
+    /// environment a server is started with, the two limits, the run's
+    /// working directory a server starts in, and the run's cancel
+    /// flag, which getting ready and every call watch.
     pub fn new(
         servers: ServerList,
         environment: Vec<(String, String)>,
         connect_limit: Duration,
         call_limit: Duration,
         cwd: impl Into<std::path::PathBuf>,
+        cancel: Cancel,
     ) -> Self {
         Self {
             servers,
@@ -93,6 +101,7 @@ impl Mcp {
             connect_limit,
             call_limit,
             cwd: cwd.into(),
+            cancel,
             slots: Arc::new(Mutex::new(Vec::new())),
             specs: Arc::new(Mutex::new(Vec::new())),
         }
@@ -265,6 +274,7 @@ mod tests {
             CONNECT_LIMIT,
             Duration::from_secs(120),
             dir.path(),
+            Cancel::new(),
         )
     }
 
@@ -359,6 +369,7 @@ mod tests {
             CONNECT_LIMIT,
             Duration::from_secs(120),
             dir.path(),
+            Cancel::new(),
         ));
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -428,6 +439,7 @@ mod tests {
             CONNECT_LIMIT,
             Duration::from_secs(120),
             dir.path(),
+            Cancel::new(),
         );
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -470,6 +482,7 @@ mod tests {
             CONNECT_LIMIT,
             Duration::from_secs(120),
             dir.path(),
+            Cancel::new(),
         ));
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -526,6 +539,7 @@ mod tests {
             CONNECT_LIMIT,
             Duration::from_secs(120),
             dir.path(),
+            Cancel::new(),
         ));
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -573,6 +587,7 @@ mod tests {
             CONNECT_LIMIT,
             Duration::from_secs(120),
             dir.path(),
+            Cancel::new(),
         );
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()

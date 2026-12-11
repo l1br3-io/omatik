@@ -14,7 +14,9 @@
 //! seconds. `big`: a call answers with a text far over the bound of
 //! question 62 in `SPEC-mcp.md`. `child`: before it answers anything,
 //! it starts a `sleep` that would run for a long time, and writes that
-//! process's id to the log file on a line of its own. `where`: it
+//! process's id to the log file on a line of its own. `hang`: like
+//! `child`, with the script's own process id written beside the
+//! sleeper's, and then it never answers, as `silent` does. `where`: it
 //! writes the directory it runs in first in the log. `env`: it writes
 //! the names of its variables first in the log. `die`: it answers the
 //! handshake and leaves at the call.
@@ -28,8 +30,8 @@ pub fn script_text() -> String {
         r#"#!/bin/sh
 # The fake MCP server of the omatik-mcp tests. The first argument is
 # the log file, where every request is appended; the second chooses how
-# it behaves: nothing, exit, silent, image, slow, big, child, where,
-# env, die.
+# it behaves: nothing, exit, silent, image, slow, big, child, hang,
+# where, env, die.
 log="$1"
 mode="${2:-}"
 
@@ -41,6 +43,14 @@ child)
   # A sleep that would run for a long time, and its process id on a
   # line of its own, first in the log.
   /bin/sleep 3000 &
+  echo $! >> "$log"
+  ;;
+hang)
+  # A sleep that would run for a long time, the script's own process
+  # id and the sleeper's on lines of their own, first in the log; then
+  # no answer, ever.
+  /bin/sleep 3000 &
+  echo $$ >> "$log"
   echo $! >> "$log"
   ;;
 where)

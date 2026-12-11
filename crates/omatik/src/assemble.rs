@@ -19,7 +19,7 @@
 //! working directory, and one `Tools` piece carries the built-in
 //! tools and the servers' together.
 
-use omatik_core::adapter::{EventSink, Policy};
+use omatik_core::adapter::{Cancel, EventSink, Policy};
 use omatik_core::run::{Adapters, RunId};
 use omatik_core::secrets::Secrets;
 use omatik_provider_openai::ProviderError;
@@ -139,12 +139,15 @@ impl omatik_core::adapter::Tools for CombinedTools {
 /// Puts an agent together from the resolved settings, the policy file
 /// the settings read (when there is one), the sink the run's events go
 /// to, the environment `main` read at the edge, the run's id, which
-/// the hooks' JSON carries, and the extra values to mask everywhere
-/// the run writes. The sink is the caller's to give: `run` hands the
+/// the hooks' JSON carries, the extra values to mask everywhere
+/// the run writes, and the run's cancel flag, which the servers' piece
+/// holds so a cancel reaches it before the servers start (question 78
+/// of the mcp spec). The sink is the caller's to give: `run` hands the
 /// one text or JSON mode hands today on the standard streams, and the
 /// chat session hands its own on its lines. The extra values are what
 /// the caller holds that no setting named — `serve` hands its own
-/// token, `run` and the chat hand none. Nothing is started before the
+/// token, `run` and the chat hand none. One flag for one run, from
+/// before the servers start to the end. Nothing is started before the
 /// provider's own settings are known to be usable.
 ///
 /// # Errors
@@ -160,6 +163,7 @@ pub fn assemble(
     environment: Vec<(String, String)>,
     run: &RunId,
     extra_secrets: &[String],
+    cancel: Cancel,
 ) -> Result<Agent, AssembleError> {
     // The provider's own settings, resolved once more for their checks:
     // the winners of the order are handed over as the flag level, so no
@@ -250,7 +254,9 @@ pub fn assemble(
     // built-in tools get and the run's working directory (question 70
     // of the mcp spec). The bounds are the spec's: 30 seconds for a
     // server's handshake and for its listing, 120 seconds for one
-    // call, as a `shell` call has.
+    // call, as a `shell` call has. The run's cancel flag goes with
+    // them: a cancel while a server is still starting ends the wait at
+    // once (question 78).
     #[cfg(feature = "mcp")]
     let mcp = omatik_mcp::Mcp::new(
         server_list,
@@ -258,6 +264,7 @@ pub fn assemble(
         std::time::Duration::from_secs(30),
         std::time::Duration::from_secs(120),
         settings.working_directory.clone(),
+        cancel.clone(),
     );
 
     // One `Tools` for both lists: the built-in tools and the servers'.
@@ -467,6 +474,7 @@ mod tests {
                 std::time::Duration::from_secs(10),
                 std::time::Duration::from_secs(10),
                 dir.path(),
+                omatik_core::adapter::Cancel::new(),
             ),
         }
     }
@@ -606,6 +614,7 @@ mod tests {
             environment,
             &a_run_id(),
             &[],
+            omatik_core::adapter::Cancel::new(),
         )
         .expect("the agent is built");
         let tools = &agent.adapters.tools;
@@ -667,6 +676,7 @@ mod tests {
             environment,
             &a_run_id(),
             &[],
+            omatik_core::adapter::Cancel::new(),
         )
         .expect("the agent is built");
         assert_eq!(agent.secrets.mask("a-long-key-value"), "***", "the key");
@@ -696,6 +706,7 @@ mod tests {
             Vec::new(),
             &a_run_id(),
             &[],
+            omatik_core::adapter::Cancel::new(),
         )
         .expect("the agent is built");
         assert!(agent.adapters.policy.is_none(), "no policy adapter");
@@ -718,6 +729,7 @@ mod tests {
             Vec::new(),
             &a_run_id(),
             &[],
+            omatik_core::adapter::Cancel::new(),
         )
         .expect("the agent is built");
         let policy = agent
@@ -756,6 +768,7 @@ mod tests {
             Vec::new(),
             &a_run_id(),
             &[],
+            omatik_core::adapter::Cancel::new(),
         ) {
             Err(error) => error,
             Ok(_) => panic!("the provider refuses the base url"),
@@ -778,6 +791,7 @@ mod tests {
             environment,
             &a_run_id(),
             &[],
+            omatik_core::adapter::Cancel::new(),
         ) {
             Err(error) => error,
             Ok(_) => panic!("a mistake in a hook is an error"),
@@ -809,6 +823,7 @@ mod tests {
             environment,
             &a_run_id(),
             std::slice::from_ref(&serve_token),
+            omatik_core::adapter::Cancel::new(),
         )
         .expect("the agent is built");
         assert_eq!(
