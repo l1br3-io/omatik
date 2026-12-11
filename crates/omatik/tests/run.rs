@@ -478,6 +478,67 @@ fn a_resume_text_that_is_not_a_run_id_is_refused_before_the_store() {
     );
 }
 
+/// A `--resume` of a run whose file is there and holds no
+/// conversation: exit 2, nothing on standard output, and one line on
+/// standard error that names the run and says why, in the store's and
+/// the core's own words. The session file is written by hand, in the
+/// shape the store's own test of the same error uses: one line, a tool
+/// call with no message of the model before it. The base URL is an
+/// address nothing answers at, so the test can never reach a model
+/// server, whoever listens on the default address.
+#[test]
+fn a_resume_of_a_run_that_holds_no_conversation_is_one_line() {
+    let world = sandbox();
+    let run = "9".repeat(32);
+    let line = format!(
+        "{{\"v\":1,\"run\":\"{run}\",\"seq\":1,\"at\":10,\
+         \"kind\":\"tool.call\",\"call\":\"call_1\",\"tool\":\"shell\",\
+         \"arguments\":{{\"command\":\"ls\"}}}}\n"
+    );
+    std::fs::create_dir_all(world.home.join("sessions")).expect("the sessions directory is made");
+    std::fs::write(
+        world.home.join("sessions").join(format!("{run}.jsonl")),
+        line,
+    )
+    .expect("the session file is written");
+    let base_url = an_empty_address();
+    let outcome = run_binary(
+        &[
+            "run",
+            "--model",
+            "test-model",
+            "--base-url",
+            &base_url,
+            "--resume",
+            &run,
+            "Say hello.",
+        ],
+        &[],
+        &world.work,
+        &world.home,
+        b"",
+    );
+
+    assert_eq!(
+        outcome.code, 2,
+        "a run that cannot be read back is a usage error"
+    );
+    assert!(
+        outcome.stdout.is_empty(),
+        "nothing on standard output: {:?}",
+        outcome.stdout
+    );
+    let stderr = String::from_utf8(outcome.stderr).expect("the reason is text");
+    assert_eq!(
+        stderr,
+        format!(
+            "omatik: this run cannot be resumed: {run}: the events do not hold a conversation: \
+             a tool call came before any message of the model\n"
+        ),
+        "one line, the store's words for the run and the core's for why"
+    );
+}
+
 /// `--policy` names a file in another directory, with a rule that
 /// allows a call the defaults would ask for: the call runs, the exit
 /// code is 0, and the `tool.result` says a rule allowed it. The
