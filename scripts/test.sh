@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # test: the tests of what a change touched, and nothing wider (owner
 # ruling, 2026-12-06). The path table:
-#   nothing                        cargo test --workspace, then --all-features
+#   nothing                        cargo test --workspace, then --all-features,
+#                                  then -p omatik --no-default-features
 #   crates/<c>/src/lib.rs|main.rs  cargo test -p <c>
 #   crates/<c>/src/a/b.rs          cargo test -p <c> --lib a::b
 #   crates/<c>/src/a.rs            cargo test -p <c> --lib a
@@ -19,7 +20,7 @@ tmp="" # the selftest's throwaway tree; cleaned by the EXIT trap
 # one fills CMD with the argv of the single cargo command the given
 # arguments select. A plain word is one argument, whatever it holds.
 # Errors print to stderr and return 1, naming the path. With no argument
-# the first of the two workspace commands is selected.
+# the first of the three workspace commands is selected.
 one() {
     CMD=()
     if [ "$#" -eq 0 ] || [ -z "${1:-}" ]; then
@@ -90,10 +91,12 @@ one() {
 }
 
 # plan prints the commands the given arguments select, one per line, the
-# same text as ever. With no argument it prints both workspace commands.
+# same text as ever. With no argument it prints the three workspace
+# commands: the whole workspace, then with --all-features, then the light
+# build of `omatik`, which has no default feature and so no MCP.
 plan() {
     if [ "$#" -eq 0 ] || [ -z "${1:-}" ]; then
-        printf 'cargo test --workspace\ncargo test --workspace --all-features\n'
+        printf 'cargo test --workspace\ncargo test --workspace --all-features\ncargo test -p omatik --no-default-features\n'
         return 0
     fi
     one "$@" || return 1
@@ -106,6 +109,9 @@ run() {
         CMD=(cargo test --workspace)
         "${CMD[@]}" || { st=$?; return "$st"; }
         CMD=(cargo test --workspace --all-features)
+        "${CMD[@]}" || st=$?
+        # The light build is in neither command above.
+        CMD=(cargo test -p omatik --no-default-features)
         "${CMD[@]}" || st=$?
         return "$st"
     fi
@@ -131,7 +137,8 @@ selftest() {
 
     out=$("$self" --dry-run 2>&1) && st=0 || st=$?
     check no-arg 'cargo test --workspace
-cargo test --workspace --all-features' "$out" "$st" 0
+cargo test --workspace --all-features
+cargo test -p omatik --no-default-features' "$out" "$st" 0
 
     : > "$tmp/crates/fake/src/lib.rs"
     out=$("$self" --dry-run "$tmp/crates/fake/src/lib.rs" 2>&1) && st=0 || st=$?

@@ -44,7 +44,8 @@ clippy:
 
 # The tests of what a change touched, and nothing wider (owner ruling,
 # 2026-12-06). With no path: the whole workspace, then --all-features,
-# and the scripts' self-tests.
+# then the light build of `omatik` with no default features, and the
+# scripts' self-tests.
 test path='':
     @scripts/test.sh "{{path}}"
 
