@@ -102,9 +102,11 @@ pub struct ChatRequest {
     /// which `main` finds out once, at the edge: the care for a
     /// terminal on the model's text is the text sink's own.
     pub out_is_terminal: bool,
-    /// Whether the stream of the session's own lines is a terminal,
-    /// which `main` finds out once, at the edge: those lines get the
-    /// same care the lines of text mode get.
+    /// Whether standard error is a terminal, which `main` finds out
+    /// once, at the edge. The session writes one thing there, the
+    /// warnings of the policy file, and they get that care; every
+    /// line of the session itself goes to the one stream of `Lines`,
+    /// whose own flag decides the care for it.
     pub err_is_terminal: bool,
     /// Whether the session's own colors are on, which `main` decides
     /// once, at the edge: no `NO_COLOR`, and standard output a
@@ -149,17 +151,18 @@ const YELLOW: &str = "33";
 /// line break is not lost. The lines of the session's own are whole
 /// when they are written.
 ///
-/// The care for a terminal: the model's text is escaped by the text
-/// sink, with the flag of the stream the model's text goes to; the
-/// lines of the session's own are escaped here, with the flag of the
-/// stream of the session's own lines. Both are
+/// The care for a terminal: everything the session writes goes to the
+/// one stream of `Lines`, so one flag decides it — the flag of that
+/// stream. The text sink escapes the model's text and the activity
+/// lines with it ([`session_sink`]), and the lines of the session's
+/// own are escaped here with it. Both are
 /// [`crate::output::for_stream`], and no second copy of the care is
 /// written.
 pub(crate) struct Router {
     /// Where finished text goes: to the lines' one thread.
     out: std::sync::mpsc::Sender<Out>,
-    /// Whether the stream of the session's own lines is a terminal.
-    err_is_terminal: bool,
+    /// Whether the stream the lines go to is a terminal.
+    out_is_terminal: bool,
     /// Whether the session's own colors are on.
     colors: bool,
     /// The model's text that is not a whole line yet.
@@ -215,7 +218,7 @@ impl Router {
     /// around it, so a control of direction outside cannot ride in on
     /// the color.
     fn write_own(&mut self, line: &str, color: Option<&'static str>) {
-        let body = crate::output::for_stream(line, self.err_is_terminal);
+        let body = crate::output::for_stream(line, self.out_is_terminal);
         let line = match (self.colors, color) {
             (true, Some(code)) => format!("\u{1b}[{code}m{body}\u{1b}[0m"),
             _ => body.into_owned(),
@@ -425,9 +428,9 @@ struct Session {
     settings: Settings,
     file_text: Option<FileText>,
     environment: Vec<(String, String)>,
-    /// The flags of the two streams, found once at the edge.
+    /// Whether the stream the lines go to is a terminal, found once
+    /// at the edge.
     out_is_terminal: bool,
-    err_is_terminal: bool,
     /// The prices of the policy file, both set or none: the cost on a
     /// run's last line.
     prices: Option<(u64, u64)>,
@@ -456,24 +459,35 @@ struct Session {
     begin_chain: Result<Option<(RunId, Vec<Message>)>, String>,
 }
 
+/// The sink of one run of the session: a text sink on the session's
+/// two writers, with the prices of the policy file. Every stream it
+/// writes is the one stream the lines go to, so the flag of that
+/// stream decides the care for a terminal on the model's text and on
+/// the activity lines alike; standard error is not in it. The sinks
+/// are the caller's to give (design A of the chunk), and a session
+/// gives its own.
+pub(crate) fn session_sink(
+    router: &Arc<Mutex<Router>>,
+    out_is_terminal: bool,
+    prices: Option<(u64, u64)>,
+) -> TextSink<ModelText, ActivityLines> {
+    TextSink::new(
+        ModelText {
+            router: Arc::clone(router),
+        },
+        ActivityLines {
+            router: Arc::clone(router),
+        },
+        out_is_terminal,
+        out_is_terminal,
+        prices,
+    )
+}
+
 impl Session {
-    /// The sink of one run: a text sink on the session's two writers,
-    /// with the prices of the policy file. The sinks are the caller's
-    /// to give (design A of the chunk), and a session gives its own:
-    /// `run` hands what it has always handed on the standard streams,
-    /// and `serve` will use this same door.
+    /// The sink of one run.
     fn sink(&self) -> TextSink<ModelText, ActivityLines> {
-        TextSink::new(
-            ModelText {
-                router: Arc::clone(&self.router),
-            },
-            ActivityLines {
-                router: Arc::clone(&self.router),
-            },
-            self.out_is_terminal,
-            self.err_is_terminal,
-            self.prices,
-        )
+        session_sink(&self.router, self.out_is_terminal, self.prices)
     }
 
     /// One prompt, one run. The run writes through the session's sink
@@ -733,7 +747,7 @@ pub fn serve(
     spawn_lines_owner(request.lines, inbox, reads);
     let router = Arc::new(Mutex::new(Router {
         out: outbox.clone(),
-        err_is_terminal: request.err_is_terminal,
+        out_is_terminal: request.out_is_terminal,
         colors: request.colors,
         model_partial: String::new(),
         activity_partial: String::new(),
@@ -765,17 +779,7 @@ pub fn serve(
     // and its run id is the first prompt's.
     let prices = settings::prices(&file_settings);
     let run_id = RunId::random();
-    let sink = Box::new(TextSink::new(
-        ModelText {
-            router: Arc::clone(&router),
-        },
-        ActivityLines {
-            router: Arc::clone(&router),
-        },
-        request.out_is_terminal,
-        request.err_is_terminal,
-        prices,
-    ));
+    let sink = Box::new(session_sink(&router, request.out_is_terminal, prices));
     let agent = assemble(
         &resolved,
         file_text.as_ref(),
@@ -831,7 +835,6 @@ pub fn serve(
         file_text,
         environment,
         out_is_terminal: request.out_is_terminal,
-        err_is_terminal: request.err_is_terminal,
         prices,
         router: Arc::clone(&router),
         shared,
@@ -855,16 +858,56 @@ pub fn serve(
 
 #[cfg(test)]
 mod tests {
-    use super::{Out, Router};
+    use super::{ActivityLines, ModelText, Out, Router};
+    use omatik_core::adapter::EventSink as _;
+    use omatik_core::event::{Event, Kind, ToolCall};
+    use std::future::Future;
+    use std::sync::{Arc, Mutex};
+
+    /// Runs one future of a test that brings no runtime of its own.
+    fn wait<T>(future: impl Future<Output = T>) -> T {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("the test runtime builds")
+            .block_on(future)
+    }
+
+    /// A tool call of the shell, with the command as the model wrote it.
+    fn a_shell_call(command: &str) -> Event {
+        let mut arguments = serde_json::Map::new();
+        arguments.insert(
+            "command".to_owned(),
+            serde_json::Value::String(command.to_owned()),
+        );
+        Event::new(
+            "3f9c1b7d2e5a4c6f8a0b1c2d3e4f5a6b",
+            1,
+            1_765_300_000_123,
+            Kind::ToolCall(ToolCall {
+                call: "call_1".to_owned(),
+                tool: "shell".to_owned(),
+                arguments,
+            }),
+        )
+    }
+
+    /// The sink of the session, as the session builds it: the flag of
+    /// the lines' stream on every stream it writes.
+    fn the_session_s_sink(
+        router: &Arc<std::sync::Mutex<Router>>,
+    ) -> crate::output::TextSink<ModelText, ActivityLines> {
+        super::session_sink(router, true, None)
+    }
 
     /// A router with the receiver of its own thread, and what came
     /// through as one text.
-    fn a_router(err_is_terminal: bool, colors: bool) -> (Router, std::sync::mpsc::Receiver<Out>) {
+    fn a_router(out_is_terminal: bool, colors: bool) -> (Router, std::sync::mpsc::Receiver<Out>) {
         let (out, inbox) = std::sync::mpsc::channel();
         (
             Router {
                 out,
-                err_is_terminal,
+                out_is_terminal,
                 colors,
                 model_partial: String::new(),
                 activity_partial: String::new(),
@@ -958,6 +1001,35 @@ mod tests {
         let (mut router, inbox) = a_router(false, true);
         router.write_prompt();
         assert_eq!(taken(&inbox), ["\u{1b}[1m> \u{1b}[0m"]);
+    }
+
+    /// The sink of the session escapes an activity line by the flag of
+    /// the stream the lines go to: with the model's stream a terminal
+    /// and standard error something else, the escape is still written
+    /// as JSON writes it (one stream, one flag).
+    #[test]
+    fn the_session_s_sink_escapes_by_the_stream_of_the_lines() {
+        let (mut router, inbox) = a_router(true, false);
+        let sink = the_session_s_sink(&Arc::new(Mutex::new(router)));
+        wait(sink.sink(&a_shell_call("echo \u{1b}m\r"))).expect("the sink takes the call");
+        assert_eq!(
+            taken(&inbox),
+            ["> shell: echo \\u001bm\\u000d\n"],
+            "the escape is written as JSON writes it, on the lines' flag alone"
+        );
+    }
+
+    /// A line of the session's own is escaped by the flag of the
+    /// stream the lines go to, whatever standard error is.
+    #[test]
+    fn a_line_of_the_session_is_escaped_by_the_stream_of_the_lines() {
+        let (mut router, inbox) = a_router(true, false);
+        router.write_own("the line: \u{202e}reversed", Some(super::RED));
+        assert_eq!(
+            taken(&inbox),
+            ["the line: \\u202ereversed\n"],
+            "the flag of the lines' stream decides"
+        );
     }
 }
 

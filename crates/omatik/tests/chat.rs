@@ -1322,7 +1322,9 @@ fn with_colors_on_every_escape_sequence_is_one_of_the_session_s_own() {
         headers: vec![("content-type".to_owned(), "text/event-stream".to_owned())],
         body: Vec::new(),
     });
-    server.script(text_stream("after the failure."));
+    // The model's own escape comes too: with the flag of the stream
+    // the lines go to off, it reaches the transcript as it came.
+    server.script(text_stream("after the failure. a\u{1b}9b"));
     let lines = TestLines::new();
     let request = ChatRequest {
         lines: Box::new(lines.clone()),
@@ -1345,34 +1347,56 @@ fn with_colors_on_every_escape_sequence_is_one_of_the_session_s_own() {
     assert_eq!(the_code(done), 0, "the session ends");
     let transcript = lines.transcript();
     assert!(
-        transcript.contains('\u{1b}'),
-        "colors are on, and the session writes some: {transcript:?}"
+        transcript.contains("a\u{1b}9b"),
+        "the model's escape reaches the lines as it came: {transcript:?}"
     );
-    // Every escape sequence in what is written is one of the
-    // session's own.
+    // Every color escape in what is written is one of the session's
+    // own: the walk takes only the well-formed ones, so the model's
+    // raw escape is not mistaken for one.
     let mut escapes = Vec::new();
     let mut rest = transcript.as_str();
     while let Some(position) = rest.find('\u{1b}') {
         let tail = &rest[position..];
-        let end = tail
-            .find('m')
-            .expect("every escape the session writes is a color");
-        escapes.push(&tail[..=end]);
-        rest = &tail[end + 1..];
+        let well_formed = tail[1..]
+            .strip_prefix('[')
+            .and_then(|after_bracket| {
+                let digits = after_bracket
+                    .bytes()
+                    .take_while(|byte| byte.is_ascii_digit())
+                    .count();
+                if digits > 0 && after_bracket[digits..].starts_with('m') {
+                    Some(1 + 1 + digits + 1)
+                } else {
+                    None
+                }
+            })
+            .map(|length| &tail[..length]);
+        match well_formed {
+            Some(escape) => {
+                escapes.push(escape.to_owned());
+                rest = &tail[escape.len()..];
+            }
+            // The model's own: it passes as it came.
+            None => rest = &tail[1..],
+        }
     }
     for escape in &escapes {
         assert!(
-            SESSION_S_ESCAPES.contains(escape),
+            SESSION_S_ESCAPES.contains(&escape.as_str()),
             "an escape sequence the session does not own: {escape:?} in {transcript:?}"
         );
     }
     assert!(
-        escapes.contains(&"\u{1b}[1m"),
+        escapes.contains(&"\u{1b}[1m".to_owned()),
         "the prompt is bold: {transcript:?}"
     );
     assert!(
-        escapes.contains(&"\u{1b}[31m"),
+        escapes.contains(&"\u{1b}[31m".to_owned()),
         "the failure line is red: {transcript:?}"
+    );
+    assert!(
+        escapes.contains(&"\u{1b}[0m".to_owned()),
+        "every color is reset: {transcript:?}"
     );
 }
 
