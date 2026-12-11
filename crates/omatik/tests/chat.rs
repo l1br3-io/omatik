@@ -9,7 +9,9 @@
 #[allow(dead_code)]
 mod harness;
 
-use harness::{FakeModelServer, Sandbox, ScriptedResponse, sandbox, start_server, text_stream};
+use harness::{
+    FakeModelServer, Piece, Sandbox, ScriptedResponse, sandbox, start_server, text_stream,
+};
 use omatik::chat::{ChatError, ChatRequest, Lines, serve};
 use omatik::settings::Flags;
 use std::collections::VecDeque;
@@ -1042,5 +1044,141 @@ fn new_forgets_the_calls_a_remembered() {
     assert!(
         third.contains(r#""kind":"permission.asked""#),
         "after /new the same call is asked: {third}"
+    );
+}
+
+/// A stop asked while the model holds its answer: the run ends
+/// `stopped`, the session says so in one line, and the next line is
+/// read at the prompt line.
+#[test]
+fn a_stop_while_the_model_holds_its_answer_ends_the_run_stopped() {
+    let world = sandbox();
+    let server = start_server();
+    // The model holds its answer: nothing is written until long after
+    // the test has stopped the run.
+    server.script(ScriptedResponse {
+        before: Duration::from_secs(60),
+        abort: false,
+        status: 200,
+        headers: vec![("content-type".to_owned(), "text/event-stream".to_owned())],
+        body: vec![Piece {
+            delay: Duration::ZERO,
+            bytes: b"data: {\"choices\":[{\"delta\":{\"content\":\"late\"}}]}\n\n".to_vec(),
+        }],
+    });
+    let lines = TestLines::new();
+    let (stop, stop_in) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let request = a_request(
+        lines.clone(),
+        Some(stop_in),
+        Some("test-model".to_owned()),
+        None,
+    );
+    let done = serve_soon(request, world.work.clone(), environment(&world, &server));
+    lines.feed("say something");
+    // The stop goes when the server has the request, so the run is
+    // waiting on the model when it comes.
+    let deadline = Instant::now() + BOUND;
+    while server.requests().is_empty() {
+        assert!(Instant::now() < deadline, "the model never got the request");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    stop.send(()).expect("the stop feed is open");
+    lines.wait_for("the run was stopped.");
+    lines.feed("/quit");
+    assert_eq!(the_code(done), 0, "the session ends");
+    let files = session_files(&world);
+    let stopped = std::fs::read_to_string(&files[0]).expect("the session is readable");
+    assert!(
+        stopped.contains(r#""status":"stopped""#),
+        "the run ended stopped: {stopped}"
+    );
+}
+
+/// A stop with no run going ends the session with 130.
+#[test]
+fn a_stop_with_no_run_going_ends_the_session_with_130() {
+    let world = sandbox();
+    let server = start_server();
+    let lines = TestLines::new();
+    let (stop, stop_in) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let request = a_request(
+        lines.clone(),
+        Some(stop_in),
+        Some("test-model".to_owned()),
+        None,
+    );
+    let done = serve_soon(request, world.work.clone(), environment(&world, &server));
+    // The session is at its prompt line: the banner and the prompt
+    // are written.
+    lines.wait_for("> ");
+    stop.send(()).expect("the stop feed is open");
+    assert_eq!(
+        the_code(done),
+        130,
+        "a stop at the prompt line ends the session"
+    );
+}
+
+/// The prompt after a stopped run starts a run resumed from it.
+#[test]
+fn the_prompt_after_a_stopped_run_starts_a_run_resumed_from_it() {
+    let world = sandbox();
+    let server = start_server();
+    server.script(ScriptedResponse {
+        before: Duration::from_secs(60),
+        abort: false,
+        status: 200,
+        headers: vec![("content-type".to_owned(), "text/event-stream".to_owned())],
+        body: vec![Piece {
+            delay: Duration::ZERO,
+            bytes: b"data: {\"choices\":[{\"delta\":{\"content\":\"late\"}}]}\n\n".to_vec(),
+        }],
+    });
+    server.script(text_stream("the answer after the stop."));
+    let lines = TestLines::new();
+    let (stop, stop_in) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let request = a_request(
+        lines.clone(),
+        Some(stop_in),
+        Some("test-model".to_owned()),
+        None,
+    );
+    let done = serve_soon(request, world.work.clone(), environment(&world, &server));
+    lines.feed("say something");
+    let deadline = Instant::now() + BOUND;
+    while server.requests().is_empty() {
+        assert!(Instant::now() < deadline, "the model never got the request");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    stop.send(()).expect("the stop feed is open");
+    lines.wait_for("the run was stopped.");
+    // The next prompt goes on from the stopped run.
+    lines.feed("say something else");
+    lines.wait_for("the answer after the stop.");
+    lines.feed("/quit");
+    assert_eq!(the_code(done), 0, "the session ends");
+    let files = session_files(&world);
+    assert_eq!(files.len(), 2, "the stopped run and the one after it");
+    // The run after the stop names the stopped one in its `resumed`.
+    let chain: Vec<Option<String>> = files
+        .iter()
+        .map(|path| resumed_of(path).expect("every run starts"))
+        .collect();
+    assert_eq!(
+        chain.iter().filter(|one| one.is_none()).count(),
+        1,
+        "one run begins from nothing: {chain:?}"
+    );
+    assert_eq!(
+        chain.iter().filter(|one| one.is_some()).count(),
+        1,
+        "the run after the stop resumes: {chain:?}"
+    );
+    // The model is asked with what the stopped run had.
+    let second = request_body(&server, 1);
+    assert!(
+        second.contains("say something"),
+        "the conversation of the stopped run is in the request: {second}"
     );
 }

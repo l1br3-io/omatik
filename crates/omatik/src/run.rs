@@ -7,6 +7,7 @@
 
 use std::path::Path;
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use omatik_core::adapter::{Cancel, Clock};
@@ -299,9 +300,10 @@ fn run_agent(
         .map_err(RunError::Runtime)?;
     // The interrupt: the first Ctrl-C sets the cancel flag, so the run
     // ends stopped at its next step; a second one ends the process at
-    // once. The watcher lives on the run's runtime and goes with it.
+    // once. The watcher lives on the run's runtime and goes with it,
+    // and this command's run is the target it is handed.
     let cancel = Cancel::new();
-    watch_interrupt(&runtime, cancel.clone());
+    watch_interrupt(&runtime, Arc::new(RunTarget(cancel.clone())));
     let output = runtime.block_on(omatik_core::run::run(RunInput {
         adapters: agent.adapters,
         conversation,
@@ -324,13 +326,36 @@ fn run_agent(
     Ok(ExitCode::from(exit_code(&output)))
 }
 
-/// Watches the interrupt signal on the runtime while a run goes on:
-/// the first Ctrl-C sets the cancel flag, so the run ends stopped at
-/// its next step, and a second one ends the process at once. The
-/// watcher lives until the runtime does. When the signal cannot be
-/// watched, the run goes on without this one: nothing else is here to
-/// stop it.
-fn watch_interrupt(runtime: &tokio::runtime::Runtime, cancel: Cancel) {
+/// What the first Ctrl-C drives: the piece that watches the signal is
+/// one, and the target is what changes (design B of the chunk). `run`
+/// hands the watcher its own run, and the chat session hands itself.
+pub(crate) trait InterruptTarget: Send + Sync + 'static {
+    /// The first interrupt: stop what is going on — the run in
+    /// progress, its open question included — or, with nothing going,
+    /// end what is watching.
+    fn interrupt(&self);
+}
+
+/// The run of `omatik run`, as the watcher's target: the first Ctrl-C
+/// sets the run's cancel flag, so the run ends stopped at its next
+/// step.
+struct RunTarget(Cancel);
+
+impl InterruptTarget for RunTarget {
+    fn interrupt(&self) {
+        self.0.cancel();
+    }
+}
+
+/// Watches the interrupt signal on the runtime while its target has
+/// work: the first Ctrl-C stops what is going on through the target,
+/// and a second one ends the process at once. The watcher lives until
+/// the runtime does. When the signal cannot be watched, the work goes
+/// on without this one: nothing else is here to stop it.
+pub(crate) fn watch_interrupt(
+    runtime: &tokio::runtime::Runtime,
+    target: std::sync::Arc<dyn InterruptTarget>,
+) {
     runtime.spawn(async move {
         let Ok(mut interrupt) =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
@@ -338,7 +363,7 @@ fn watch_interrupt(runtime: &tokio::runtime::Runtime, cancel: Cancel) {
             return;
         };
         interrupt.recv().await;
-        cancel.cancel();
+        target.interrupt();
         // The second Ctrl-C ends the process at once, with the exit
         // code of an interrupted run. It has no test: nothing in this
         // build ignores a cancel for long, so the path cannot be

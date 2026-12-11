@@ -368,6 +368,17 @@ impl Shared {
     }
 }
 
+/// The session, as the watcher of `run.rs` sees it: the first Ctrl-C
+/// stops what is going on — the run in progress, its open question
+/// included — and with no run going, ends the session.
+struct SessionTarget(Arc<Shared>);
+
+impl crate::run::InterruptTarget for SessionTarget {
+    fn interrupt(&self) {
+        self.0.stop();
+    }
+}
+
 /// One chat session: the parts that stay the same for every prompt,
 /// and the chain the prompts build.
 struct Session {
@@ -734,9 +745,14 @@ pub fn serve(
         Ok(None)
     };
 
+    // The real signal watches for the whole session, the way it
+    // watches for `omatik run`, and the session is the target it is
+    // handed (design B of the chunk): the first Ctrl-C stops what is
+    // going on, a second ends the process at once.
+    crate::run::watch_interrupt(&runtime, Arc::new(SessionTarget(Arc::clone(&shared))));
+
     // A stop the caller feeds is a stop, the way the signal watcher's
-    // one is: each arrival does what a stop does. The real signal
-    // gets its watcher where `run` gets one.
+    // one is: each arrival does what a stop does.
     if let Some(mut feed) = request.stop {
         let shared_for_feed = Arc::clone(&shared);
         runtime.spawn(async move {
