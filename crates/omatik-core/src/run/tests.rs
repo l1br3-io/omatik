@@ -374,7 +374,8 @@ fn case_6_two_calls_in_one_turn_in_order() {
 }
 
 /// Case 18, a tool source that would not start: an `error` event with
-/// `fatal: false`, and the run goes on.
+/// `fatal: false`, and the run goes on. The problem is no failure of the
+/// run: nothing is handed back as the failure.
 #[test]
 fn case_18_a_tool_problem_is_reported_and_the_run_goes_on() {
     let store = FakeStore::new();
@@ -403,6 +404,10 @@ fn case_18_a_tool_problem_is_reported_and_the_run_goes_on() {
 
     assert_events_match(&store, include_str!("golden/tool-problem.jsonl"));
     assert_eq!(output.status, RunStatus::Completed);
+    assert!(
+        output.failure.is_none(),
+        "an error of a tool the run goes on from is no failure of the run"
+    );
 }
 
 /// A read-only tool with no rule at all runs with `allowed_by: "default"`:
