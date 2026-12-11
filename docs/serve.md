@@ -231,8 +231,10 @@ answer, open a new connection all the same.
 
 A run started over HTTP is a run whole, as `omatik run` starts one:
 the hooks in the `omatik.toml` of its working directory run,
-`run_started` included. A hook's input names the run by the id of
-`run.started` — the same id the run is saved under.
+`run_started` included, and the [MCP servers](mcp.md) it names start
+with the run, no question asked for the start. A hook's input names
+the run by the id of `run.started` — the same id the run is saved
+under.
 
 ## Every status, and what to do
 
