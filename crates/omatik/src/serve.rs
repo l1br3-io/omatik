@@ -207,7 +207,7 @@ pub fn command(
     // token is the flag's when it is given, else OMATIK_SERVE_TOKEN.
     // An empty token, or one of blanks only, is no token (question 75)
     // from either place — refused here, before the server is built.
-    let token = match token.or_else(|| lookup("OMATIK_SERVE_TOKEN")) {
+    let token = match token.or_else(|| lookup(omatik_serve::guard::TOKEN_VARIABLE)) {
         Some(token) if token.trim().is_empty() => {
             anyhow::bail!(
                 "the token is empty or blanks only, which is no token: \
@@ -225,7 +225,7 @@ pub fn command(
     // round three).
     let run_environment: Vec<(String, String)> = environment
         .iter()
-        .filter(|(variable, _)| *variable != "OMATIK_SERVE_TOKEN")
+        .filter(|(variable, _)| *variable != omatik_serve::guard::TOKEN_VARIABLE)
         .cloned()
         .collect();
     // The guard decides before the bind: a refusal to start says why,
@@ -246,10 +246,6 @@ pub fn command(
     let listener = runtime
         .block_on(tokio::net::TcpListener::bind(address))
         .map_err(|error| anyhow::anyhow!("the address {address} could not be bound: {error}"))?;
-    // The one line about the server itself: the address as it was
-    // bound, the port the system picked when it was 0. After this
-    // line, nothing about a run is printed — a client reads the
-    // stream.
     let bound = listener.local_addr()?;
     // The one line about the server itself: the address as it was
     // bound, the port the system picked when it was 0. After this

@@ -48,14 +48,17 @@ to whatever reaches the address it listens on — which on the loopback
 address means the programs of one user only.
 
 A token given on the command line is in the list of processes, where
-other programs can read it while the server runs (`ps` shows the
-arguments of a command), so setting the variable is the safer of the
-two: a token from the variable is handed to no tool and no hook of a
-run, and its value is masked in everything a run writes. The server
-and its runs are one user, so a run can still read what that user can
-read — the server's own environment and command line among them. The
-token stands between the network and the machine; it does not stand
-between the server and its own runs.
+other programs can read it while the server runs: measured on macOS,
+`ps -o args=` shows a command's arguments, and neither `ps -E` nor
+the kernel's process arguments hand out a process's environment. So
+setting the variable is the safer of the two: a token from the
+variable is handed to no tool and no hook of a run, and its value is
+masked in everything a run writes. On Linux nothing was measured; the
+reading is that the same user can read a process's environment
+through `/proc/<pid>/environ`, and any user its command line through
+`/proc/<pid>/cmdline`, unless the mount hides it. The token stands
+between the network and the machine; on macOS as measured it does not
+reach a run from the process list, and on Linux, as read, it can.
 
 ```
 OMATIK_SERVE_TOKEN=$(openssl rand -hex 32) omatik serve --addr 0.0.0.0:8931
@@ -68,9 +71,10 @@ below was made for this page, and it protects nothing:
 9f9b304be93f56df7576ddb81f91b1f195fc8a29da5277ba259e20b45edf89d7
 ```
 
-A short token can be guessed by trying, and what the server does is
-what its user could do — a client can point a run at any directory
-that user can reach — so the token should be long and random.
+A short token can be guessed by trying, and one under 8 characters is
+not masked in what a run writes either. What the server does is what
+its user could do — a client can point a run at any directory that
+user can reach — so the token should be long and random.
 
 Without a token, a request whose `Host` header is not a loopback name
 (`127.0.0.1`, `localhost` or `[::1]`, each with or without a port) is

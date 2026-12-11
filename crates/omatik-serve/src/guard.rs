@@ -14,6 +14,12 @@ use std::net::SocketAddr;
 
 use subtle::ConstantTimeEq;
 
+/// The variable a token is read from when the flag does not carry
+/// one. The one spelling of the name: the command reads its value
+/// here and takes the variable out of the environment of runs, so a
+/// typo cannot put the token back into a run's world.
+pub const TOKEN_VARIABLE: &str = "OMATIK_SERVE_TOKEN";
+
 /// What the guard says about an address the server is about to listen
 /// on. Its `Debug` shows which kind it is and not the token: a guard
 /// printed in a log or a panic must not carry the one thing it exists
