@@ -5,6 +5,8 @@
 //! this build has never seen survives a round trip unchanged, byte for byte.
 #![warn(clippy::indexing_slicing, clippy::arithmetic_side_effects)]
 
+use std::ops::RangeInclusive;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -426,10 +428,11 @@ const RUN_COMPLETED_FIELDS: &[&str] = &[
 
 /// Everything that can go wrong while reading or writing an event line.
 ///
-/// The text an error shows holds no control character and is at most 240
-/// characters: the value a reading error repeats comes from the line, and
-/// a program that prints the text should not be fed fake log lines or
-/// terminal escapes.
+/// The text an error shows holds no control character and no format
+/// character and is at most 240 characters: the value a reading error
+/// repeats comes from the line, and a program that prints the text should
+/// not be fed fake log lines, terminal escapes or a line that reads
+/// reversed.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum EventError {
@@ -454,13 +457,57 @@ const ERROR_TEXT_LIMIT: usize = 240;
 /// The characters an error keeps before the `...` it ends with when cut.
 const ERROR_TEXT_KEPT: usize = 237;
 
-/// The text an error shows: its control characters written as their escape,
-/// nothing else changed, and the whole cut to [`ERROR_TEXT_LIMIT`]
-/// characters with a `...` at the end when it was cut.
+/// The format characters, the general category `Cf` of Unicode 18.0.0, as
+/// the ranges of code points that hold them: 170 characters in 21 ranges,
+/// from U+00AD to U+E007F.
+///
+/// The table is written out because the toolchain keeps its own where a
+/// crate cannot read it: `char::escape_debug_ext` is not public, and the
+/// public `char::escape_debug` writes a combining mark as an escape too,
+/// so it cannot tell the two apart. A toolchain of a later Unicode needs
+/// this table read again.
+const FORMAT_CHARACTERS: &[RangeInclusive<char>] = &[
+    '\u{ad}'..='\u{ad}',
+    '\u{600}'..='\u{605}',
+    '\u{61c}'..='\u{61c}',
+    '\u{6dd}'..='\u{6dd}',
+    '\u{70f}'..='\u{70f}',
+    '\u{890}'..='\u{891}',
+    '\u{8e2}'..='\u{8e2}',
+    '\u{180e}'..='\u{180e}',
+    '\u{200b}'..='\u{200f}',
+    '\u{202a}'..='\u{202e}',
+    '\u{2060}'..='\u{2064}',
+    '\u{2066}'..='\u{206f}',
+    '\u{feff}'..='\u{feff}',
+    '\u{fff9}'..='\u{fffb}',
+    '\u{110bd}'..='\u{110bd}',
+    '\u{110cd}'..='\u{110cd}',
+    '\u{13430}'..='\u{1343f}',
+    '\u{1bca0}'..='\u{1bca3}',
+    '\u{1d173}'..='\u{1d17a}',
+    '\u{e0001}'..='\u{e0001}',
+    '\u{e0020}'..='\u{e007f}',
+];
+
+/// Whether the text of an error writes this character as its escape: a
+/// control character, which is the general category `Cc` to
+/// [`char::is_control`], or a format character of [`FORMAT_CHARACTERS`].
+fn is_escaped(character: char) -> bool {
+    character.is_control()
+        || FORMAT_CHARACTERS
+            .iter()
+            .any(|range| range.contains(&character))
+}
+
+/// The text an error shows: its control characters and its format
+/// characters written as their escape ([`is_escaped`] says which), nothing
+/// else changed, and the whole cut to [`ERROR_TEXT_LIMIT`] characters with
+/// a `...` at the end when it was cut.
 fn sanitized(text: &str) -> String {
     let mut escaped = String::with_capacity(text.len());
     for character in text.chars() {
-        if character.is_control() {
+        if is_escaped(character) {
             escaped.extend(character.escape_debug());
         } else {
             escaped.push(character);

@@ -560,6 +560,56 @@ fn an_error_text_holds_no_control_character() {
     assert!(message.contains("\\u{1b}"), "{message:?}");
 }
 
+/// The text an error shows holds no format character either: U+202E would
+/// read the rest of the line reversed on a terminal, and U+200B and U+FEFF
+/// are characters a reader does not see. Each comes out as its escape, the
+/// way a control character does.
+#[test]
+fn an_error_text_holds_no_format_character() {
+    let line = "{\"v\":1,\"kind\":\"pro\\u202em\\u200bp\\ufefft\"}";
+    assert_eq!(
+        Event::read(line).unwrap_err().to_string(),
+        "event line of kind `pro\\u{202e}m\\u{200b}p\\u{feff}t` has no usable `run`"
+    );
+}
+
+/// A combining mark, a quote and a backslash are no format character and
+/// stay as they are: they are part of honest text, and none of them
+/// changes how a line reads.
+#[test]
+fn a_combining_mark_quotes_and_a_backslash_stay_as_they_are() {
+    let line = "{\"v\":1,\"kind\":\"caf\\u0301 \\\"x\\\" \\\\ y\"}";
+    assert_eq!(
+        Event::read(line).unwrap_err().to_string(),
+        "event line of kind `caf\u{301} \"x\" \\ y` has no usable `run`"
+    );
+}
+
+/// The table of format characters is whole, by what the toolchain says of
+/// its own: `unicode_data.rs` names 170 code points in 21 ranges, from
+/// U+00AD to the one before U+E0080, and `char::escape_debug` writes each
+/// of them as an escape. A range taken out of the table, or one put in,
+/// turns this red on the counts, and a character put in that the toolchain
+/// prints as it is turns it red on the escape.
+#[test]
+fn the_table_of_format_characters_is_whole() {
+    let characters: Vec<char> = FORMAT_CHARACTERS
+        .iter()
+        .flat_map(|range| range.clone())
+        .collect();
+    assert_eq!(FORMAT_CHARACTERS.len(), 21, "ranges");
+    assert_eq!(characters.len(), 170, "characters");
+    assert_eq!(characters.first(), Some(&'\u{ad}'));
+    assert_eq!(characters.last(), Some(&'\u{e007f}'));
+    for character in &characters {
+        assert_ne!(
+            character.escape_debug().collect::<String>(),
+            character.to_string(),
+            "{character:?} is written as it is"
+        );
+    }
+}
+
 /// A value an error repeats does not set the text's length: 50,000
 /// characters come back as at most 240, ending with the `...` of a cut.
 #[test]
