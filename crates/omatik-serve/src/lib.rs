@@ -188,11 +188,11 @@ struct Inner {
 
 /// One run in progress, held under its id from before its first event
 /// goes out to its end: the flag `/cancel` sets, the mailbox the
-/// questions wait in, and whether the stream's listener is still
-/// there.
+/// questions wait in, whether the stream's listener is still there,
+/// and whether the run was cancelled.
 pub(crate) struct ActiveRun {
     /// The flag that ends the run `stopped` at its next step, set by
-    /// `/cancel`.
+    /// `cancel_run`.
     pub(crate) cancel: Cancel,
     /// The questions a person is being asked, one at a time: the
     /// server is the run's `Ask`, a question waits until `/answer`
@@ -204,6 +204,12 @@ pub(crate) struct ActiveRun {
     /// for a person who is not there; the stream's pump sets it when
     /// the listener is gone.
     pub(crate) listener_gone: bool,
+    /// Whether the run was cancelled. The ask reads it as it reads
+    /// `listener_gone`: a cancelled run asks no more, so a question
+    /// that comes late is refused instead of waiting in the mailbox
+    /// for an answer nobody will give (the readers' round, question
+    /// 74's other half). `cancel_run` sets it under the runs lock.
+    pub(crate) cancelled: bool,
 }
 
 /// One question waiting for its answer. The question itself is not
@@ -222,7 +228,7 @@ pub(crate) struct WaitingQuestion {
 /// sends one. The core hands `Ask` no cancel flag, and owns neither
 /// the question nor the answer: the server owns both, and ends the
 /// wait itself when it must (a client gone, a cancel).
-struct ServerAsk {
+pub(crate) struct ServerAsk {
     /// The server, for the one look at the run's listener flag that
     /// goes with the send of the question.
     state: Arc<Inner>,
@@ -236,7 +242,11 @@ struct ServerAsk {
 
 impl ServerAsk {
     /// The ask of one run, on the mailbox its `/answer` reads.
-    fn new(state: Arc<Inner>, run: String, questions: mpsc::Sender<WaitingQuestion>) -> Self {
+    pub(crate) fn new(
+        state: Arc<Inner>,
+        run: String,
+        questions: mpsc::Sender<WaitingQuestion>,
+    ) -> Self {
         Self {
             state,
             run,
@@ -257,23 +267,26 @@ impl Ask for ServerAsk {
         let run = self.run.clone();
         Box::pin(async move {
             // The question goes into the mailbox only while the run's
-            // listener is there, and the flag and the send happen
-            // under one hold of the lock: a listener that goes at the
-            // same moment either finds the question in the mailbox
-            // and denies it, or is marked gone first and the ask is
-            // refused here. Nothing waits without one of the two.
+            // listener is there and the run is not cancelled, and the
+            // flags and the send happen under one hold of the lock: a
+            // listener that goes, or a cancel that lands, at the same
+            // moment either finds the question in the mailbox and
+            // denies it, or is marked first and the ask is refused
+            // here. Nothing waits without one of the three.
             let accepted = {
                 let mut runs = state.runs.lock().expect("the runs lock holds");
                 match runs.get_mut(run.as_str()) {
                     // The mailbox holds at most one question, and the
                     // core asks one call at a time.
-                    Some(entry) if !entry.listener_gone => questions.try_send(waiting).is_ok(),
+                    Some(entry) if !entry.listener_gone && !entry.cancelled => {
+                        questions.try_send(waiting).is_ok()
+                    }
                     Some(_) | None => false,
                 }
             };
             if !accepted {
-                // The listener is gone, or the run is over: nobody is
-                // there to answer.
+                // The listener is gone, the run is cancelled, or the
+                // run is over: nobody is there to answer.
                 return Err(AdapterError::new("nobody is there to answer"));
             }
             match answer_receiver.recv().await {
@@ -303,6 +316,28 @@ impl Inner {
         }
     }
 
+    /// Cancels one run: the mark goes on its entry under the runs
+    /// lock (so a question that comes after this is refused by the
+    /// ask itself), the run's cancel flag goes up, and a question
+    /// already in the mailbox is denied at the first look. One
+    /// function, because `/cancel` and the first Ctrl-C of part two
+    /// cancel runs this way. Answers whether the run was there.
+    pub(crate) async fn cancel_run(&self, run: &str) -> bool {
+        let cancel = {
+            let mut runs = self.runs.lock().expect("the runs lock holds");
+            let Some(entry) = runs.get_mut(run) else {
+                return false;
+            };
+            entry.cancelled = true;
+            Some(entry.cancel.clone())
+        };
+        if let Some(cancel) = cancel {
+            cancel.cancel();
+        }
+        let _denied = self.deny_waiting_question(run).await;
+        true
+    }
+
     /// Takes the question the run waits on, waiting a bounded time
     /// for one still on its way. The mailbox's receiver stays in the
     /// run's entry, and the lock is held only for the one look, so a
@@ -325,11 +360,22 @@ impl Inner {
         }
     }
 
-    /// Denies the question the run waits on, if one is there: the
-    /// answer `Deny` goes back through the mailbox, the core denies
-    /// the call with `by: "ask"`, and the run goes on.
+    /// Denies the question the run waits on, if one is there at the
+    /// first look: the answer `Deny` goes back through the mailbox,
+    /// the core denies the call with `by: "ask"`, and the run goes
+    /// on. A question that comes later is refused by the mark the
+    /// caller set (`listener_gone` or `cancelled`), so one look is
+    /// the whole of it.
     pub(crate) async fn deny_waiting_question(&self, run: &str) -> bool {
-        match self.take_question(run).await {
+        let taken = {
+            let mut runs = self.runs.lock().expect("the runs lock holds");
+            runs.get_mut(run)
+                .and_then(|entry| entry.questions.try_recv().ok())
+        };
+        match taken {
+            // The ask of a marked run never lands, so the asker of
+            // this question is gone with the run; a send that fails
+            // means nothing waits on the answer.
             Some(waiting) => waiting.answer.send(Answer::Deny).await.is_ok(),
             None => false,
         }
@@ -404,14 +450,20 @@ pub(crate) async fn server_header(request: Request, next: Next) -> Response {
 #[cfg(test)]
 mod tests {
     use std::net::SocketAddr;
+    use std::sync::Arc;
     use std::time::Duration;
 
-    use omatik_core::adapter::BoxFut;
+    use tokio::sync::mpsc;
+
+    use omatik_core::adapter::{Ask as _, AskQuestion, BoxFut};
+    use omatik_core::event::Rule;
     use omatik_store::SessionStore;
 
     use crate::tcp::Client;
     use crate::testdir::TestDir;
-    use crate::{AgentBuilder, BuiltAgent, ServeParts, serve};
+    use crate::{AgentBuilder, BuiltAgent, Inner, ServeParts, ServerAsk, WaitingQuestion, serve};
+
+    use super::{ActiveRun, Cancel};
 
     /// The quiet interval a test hands in: short, so a stream test
     /// never waits near its own bound.
@@ -555,5 +607,91 @@ mod tests {
             )
             .expect("the head is read");
         assert_eq!(head.status(), 200);
+    }
+
+    /// A run whose ask is refused, whatever marks its entry carries:
+    /// the entry of these tests, with a listener there and no cancel.
+    fn a_run_entry(run: &str, state: &Arc<Inner>, questions: mpsc::Receiver<WaitingQuestion>) {
+        state.runs.lock().expect("the runs lock holds").insert(
+            run.to_owned(),
+            ActiveRun {
+                cancel: Cancel::new(),
+                questions,
+                listener_gone: false,
+                cancelled: false,
+            },
+        );
+    }
+
+    /// The state of one ask test: an empty registry, built beside the
+    /// test binary.
+    fn a_state() -> Arc<Inner> {
+        let home = TestDir::new();
+        Arc::new(Inner {
+            store: SessionStore::open(home.path()).expect("the store opens"),
+            builder: Box::new(NoBuilder),
+            token: None,
+            quiet_interval: QUIET,
+            runs: std::sync::Mutex::new(std::collections::HashMap::new()),
+        })
+    }
+
+    /// After a cancel, a question that comes late is refused by the
+    /// ask: the mark `cancel_run` set under the lock answers it, and
+    /// the question never sits in the mailbox for an answer nobody
+    /// will give (the readers' round, question 74's other half).
+    #[tokio::test]
+    async fn a_cancelled_run_asks_no_more() {
+        let state = a_state();
+        let run = "a".repeat(32);
+        let (questions, question_receiver) = mpsc::channel(1);
+        a_run_entry(&run, &state, question_receiver);
+        let ask = ServerAsk::new(Arc::clone(&state), run.clone(), questions);
+
+        assert!(state.cancel_run(&run).await, "the run is there");
+        // A bound on the ask: on a run without the mark it never
+        // returns, and a wrong design fails instead of hanging.
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            ask.ask(&AskQuestion {
+                request: omatik_core::adapter::CallRequest {
+                    call: "call_1".to_owned(),
+                    tool: "shell".to_owned(),
+                    arguments: Default::default(),
+                },
+                rule: Rule::Default,
+            }),
+        )
+        .await
+        .expect("the ask answers inside the bound");
+        assert!(
+            outcome.is_err(),
+            "a cancelled run asks no more: {outcome:?}"
+        );
+    }
+
+    /// A question already in the mailbox when the cancel comes is
+    /// denied at the first look: the answer `Deny` goes back through
+    /// the channel the question carried.
+    #[tokio::test]
+    async fn a_question_already_in_the_mailbox_is_denied_by_the_cancel() {
+        let state = a_state();
+        let run = "b".repeat(32);
+        let (questions, question_receiver) = mpsc::channel(1);
+        a_run_entry(&run, &state, question_receiver);
+        // A question in the mailbox, with a way to see its answer.
+        let (answer, mut answer_receiver) = mpsc::channel(1);
+        questions
+            .send(crate::WaitingQuestion { answer })
+            .await
+            .expect("the mailbox is empty");
+
+        assert!(state.cancel_run(&run).await);
+        let answered = answer_receiver.recv().await;
+        assert_eq!(
+            answered,
+            Some(omatik_core::event::Answer::Deny),
+            "the question in the mailbox is denied"
+        );
     }
 }

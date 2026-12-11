@@ -174,6 +174,7 @@ async fn start_run(State(state): State<Arc<Inner>>, Body(body): Body<RunBody>) -
             cancel: cancel.clone(),
             questions: question_receiver,
             listener_gone: false,
+            cancelled: false,
         },
     );
     // The stream's channel goes into the sink, so that a listener
@@ -293,20 +294,12 @@ async fn cancel(State(state): State<Arc<Inner>>, Path(run_id): Path<String>) -> 
     let Some(run_id) = RunId::from_text(&run_id) else {
         return error_json(StatusCode::BAD_REQUEST, "not a run id");
     };
-    let cancel = {
-        let runs = state.runs.lock().expect("the runs lock holds");
-        runs.get(run_id.as_str()).map(|entry| entry.cancel.clone())
-    };
-    // A run that is not there, or is over, is 404, by the rule for a
-    // run id in a path.
-    let Some(cancel) = cancel else {
+    // One cancel: the mark, the flag, and the deny of a question
+    // already in the mailbox. A run that is not there, or is over,
+    // is 404, by the rule for a run id in a path.
+    if !state.cancel_run(run_id.as_str()).await {
         return error_json(StatusCode::NOT_FOUND, "no such run in progress");
-    };
-    cancel.cancel();
-    // The question that waits is denied, so that the run is not left
-    // in an ask while it stops. The wait for a question still on its
-    // way is bounded.
-    let _denied = state.deny_waiting_question(run_id.as_str()).await;
+    }
     StatusCode::ACCEPTED.into_response()
 }
 
