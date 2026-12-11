@@ -855,9 +855,13 @@ dependencies = [
 name = "omatik-mcp"
 version = "0.1.0"
 dependencies = [
+ "libc",
+ "omatik-mcp",
  "rmcp",
  "serde",
+ "serde_json",
  "thiserror",
+ "tokio",
  "toml",
 ]
 

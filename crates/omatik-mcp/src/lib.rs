@@ -4,6 +4,12 @@
 
 mod config;
 
+#[cfg(test)]
+mod testdir;
+
+#[cfg(feature = "testing")]
+pub mod testing;
+
 pub mod prelude {
     //! The items a user of `omatik-mcp` almost always names.
 
