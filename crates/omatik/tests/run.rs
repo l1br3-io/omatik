@@ -7,8 +7,9 @@
 mod harness;
 
 use harness::{
-    FakeModelServer, Piece, RunOutcome, ScriptedResponse, run_binary, run_binary_with_environment,
-    sandbox, spawn_binary, start_server, text_stream, tool_call_stream,
+    FakeModelServer, Piece, RunOutcome, ScriptedResponse, cleared_command, run_binary,
+    run_binary_with_environment, sandbox, spawn_binary, start_server, text_stream,
+    tool_call_stream,
 };
 // The two helpers of the mcp shape's tests: used by `mcp_end_to_end`
 // alone, so they are imported only where that module exists.
@@ -72,6 +73,39 @@ fn an_unknown_flag_exits_two_printing_nothing_on_standard_output() {
         outcome.stdout.is_empty(),
         "nothing is printed on standard output: {:?}",
         outcome.stdout
+    );
+}
+
+/// A child the harness starts gets an environment of the test's own,
+/// and nothing of the machine's. The one function that builds a cleared
+/// command starts `env` here, with no argument, so it prints what it
+/// was given. Each line is split at its first `=`, and only the name is
+/// kept: the message of the assertion prints names, never a value.
+#[test]
+fn a_child_gets_the_environment_of_the_test_and_nothing_of_the_machine() {
+    let world = sandbox();
+    let environment = [
+        ("OMATIK_HOME".to_owned(), world.home.display().to_string()),
+        ("OMATIK_TEST_EXTRA".to_owned(), String::from("one")),
+    ];
+    let output = cleared_command("/usr/bin/env", &[], &world.work, &environment)
+        .output()
+        .expect("`env` runs and ends");
+    assert!(
+        output.status.success(),
+        "`env` ends well: {}",
+        output.status
+    );
+    let stdout = String::from_utf8(output.stdout).expect("`env` prints text");
+    let mut names: Vec<&str> = stdout
+        .lines()
+        .filter_map(|line| line.split_once('=').map(|(name, _)| name))
+        .collect();
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        ["OMATIK_HOME", "OMATIK_TEST_EXTRA", "PATH"],
+        "the names of the child's environment, and no others: {names:?}"
     );
 }
 

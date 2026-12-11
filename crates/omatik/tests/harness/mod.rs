@@ -247,6 +247,29 @@ pub fn a_process_is_alive(pid: i32) -> bool {
         .is_ok_and(|status| status.success())
 }
 
+/// The command that starts `program`, any program, with an environment
+/// of its own: the working directory `work`, a literal `PATH`, and the
+/// pairs the test passes, in their order. No variable of the machine
+/// reaches the child, and none is read. The standard streams are left
+/// to the caller, which pipes them or takes the output.
+pub fn cleared_command(
+    program: impl AsRef<std::ffi::OsStr>,
+    args: &[&str],
+    work: &Path,
+    environment: &[(String, String)],
+) -> Command {
+    let mut command = Command::new(program);
+    command.args(args).current_dir(work);
+    command.env_clear();
+    // A literal, not a variable of the machine: a shell command a later
+    // task runs through the `shell` tool finds /bin/sh by it.
+    command.env("PATH", "/bin:/usr/bin");
+    for (name, value) in environment {
+        command.env(name, value);
+    }
+    command
+}
+
 /// Starts the binary and hands it back running, with the environment
 /// run_binary builds and the bytes of standard input written and
 /// closed. A test that signals the child takes this one, waits for it
@@ -258,14 +281,9 @@ pub fn spawn_binary(
     home: &Path,
     stdin: &[u8],
 ) -> std::process::Child {
-    let mut command = Command::new(omatik_bin());
-    command.args(args).current_dir(work);
-    command.env_clear();
-    command.env("OMATIK_HOME", home);
-    command.env("PATH", "/bin:/usr/bin");
-    for (name, value) in env {
-        command.env(name, value);
-    }
+    let mut environment = vec![("OMATIK_HOME".to_owned(), home.display().to_string())];
+    environment.extend(env.iter().cloned());
+    let mut command = cleared_command(omatik_bin(), args, work, &environment);
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -292,15 +310,7 @@ pub fn run_binary_with_environment(
     work: &Path,
     stdin: &[u8],
 ) -> RunOutcome {
-    let mut command = Command::new(omatik_bin());
-    command.args(args).current_dir(work);
-    command.env_clear();
-    // A literal, not a variable of the machine: a shell command a later
-    // task runs through the `shell` tool finds /bin/sh by it.
-    command.env("PATH", "/bin:/usr/bin");
-    for (name, value) in environment {
-        command.env(name, value);
-    }
+    let mut command = cleared_command(omatik_bin(), args, work, environment);
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
