@@ -1,0 +1,201 @@
+//! The token, and the refusal to listen without one.
+//!
+//! A server on a loopback address is reachable by the programs of one
+//! user only, and needs no token. An address that is not loopback (`0.0.0.0`,
+//! a name on the network) is reachable by others, and what the server does
+//! is what its user could do: it runs commands through a model, with
+//! whatever the policy allows, and a client can point a run at any
+//! directory that user can reach. So an address that is not loopback
+//! needs a token, and without one the server refuses to start and says
+//! why. With one, every request needs `Authorization: Bearer <text>`,
+//! compared in constant time.
+
+use std::net::SocketAddr;
+
+use subtle::ConstantTimeEq;
+
+/// What the guard says about an address the server is about to listen
+/// on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Guard {
+    /// A loopback address: the programs of one user are the only ones
+    /// that reach it, and no request is checked.
+    Loopback,
+    /// An address others can reach: every request needs
+    /// `Authorization: Bearer <token>`, and the token is compared in
+    /// constant time.
+    Bearer(String),
+}
+
+/// The refusal to listen: the address is not loopback and no token was
+/// given. Its text says why.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "no token was given: the address {address} is not loopback, and an address \
+     others can reach needs a token (--token <text> or OMATIK_SERVE_TOKEN)"
+)]
+pub struct Refusal {
+    /// The address the server was asked to listen on.
+    pub address: SocketAddr,
+}
+
+/// What the guard says about listening on `address` with `token`. A
+/// loopback address needs no token, whatever was given; an address that
+/// is not loopback needs one, and without it the answer is a refusal.
+pub fn guard(address: SocketAddr, token: Option<String>) -> Result<Guard, Refusal> {
+    if address.ip().is_loopback() {
+        return Ok(Guard::Loopback);
+    }
+    match token {
+        Some(token) => Ok(Guard::Bearer(token)),
+        None => Err(Refusal { address }),
+    }
+}
+
+/// Whether what a request carried in its `Authorization` header answers
+/// the expected token. The header's value is read by hand from the
+/// header map; `None` is a request without the header. The scheme is
+/// spelled as the page tells a client's author to spell it, `Bearer`,
+/// and the tokens are compared in constant time: an answer that came
+/// early or late for a wrong token of the same shape would tell an
+/// attacker how much of it was right.
+pub fn authorizes(expected: &str, header: Option<&str>) -> bool {
+    let Some(header) = header else {
+        return false;
+    };
+    let Some(presented) = header.strip_prefix("Bearer ") else {
+        return false;
+    };
+    // `ct_eq` answers not-equal for slices of different lengths, so a
+    // shorter or a longer token is refused like a wrong one, and the
+    // compare takes the same time for every token of one length.
+    expected.as_bytes().ct_eq(presented.as_bytes()).into()
+}
+
+/// Whether what a request named in its `Host` header is a loopback
+/// name: `127.0.0.1`, `localhost` or `[::1]`, each with or without a
+/// port, in either letter case. A missing `Host` is a name that is
+/// not loopback. One comparison and nothing secret: no constant time
+/// is needed.
+pub fn host_is_loopback(host: Option<&str>) -> bool {
+    let Some(host) = host else {
+        return false;
+    };
+    // An IPv6 name arrives bracketed, with the port behind the right
+    // bracket. A colon elsewhere is a port of a name, so it comes off;
+    // an unbracketed IPv6 name has no loopback spelling here.
+    let name = if let Some(bracketed) = host.strip_prefix('[') {
+        match bracketed.split_once(']') {
+            Some((name, _)) => name,
+            None => return false,
+        }
+    } else if let Some((name, port)) = host.rsplit_once(':')
+        && !port.is_empty()
+        && port.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        name
+    } else {
+        host
+    };
+    name == "127.0.0.1" || name == "::1" || name.eq_ignore_ascii_case("localhost")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{IpAddr, SocketAddr};
+
+    use super::{Refusal, authorizes, guard};
+
+    /// A loopback address with no port taken.
+    fn loopback() -> SocketAddr {
+        SocketAddr::new(IpAddr::from([127, 0, 0, 1]), 8931)
+    }
+
+    /// An address others can reach.
+    fn on_the_network() -> SocketAddr {
+        SocketAddr::new(IpAddr::from([0, 0, 0, 0]), 8931)
+    }
+
+    /// Asked about loopback, the guard asks for no token.
+    #[test]
+    fn a_loopback_address_needs_no_token() {
+        let decided = guard(loopback(), None).expect("loopback is not refused");
+        assert_eq!(decided, super::Guard::Loopback);
+        // A token handed in all the same changes nothing: none is asked.
+        let decided =
+            guard(loopback(), Some("a-token".to_owned())).expect("loopback is not refused");
+        assert_eq!(decided, super::Guard::Loopback);
+    }
+
+    /// A non-loopback address with a token gives the token to check.
+    #[test]
+    fn a_non_loopback_address_with_a_token_gives_the_token_to_check() {
+        let decided =
+            guard(on_the_network(), Some("a-token".to_owned())).expect("a token was given");
+        assert_eq!(decided, super::Guard::Bearer("a-token".to_owned()));
+    }
+
+    /// A non-loopback address with no token is refused, and the reason
+    /// says a token is needed.
+    #[test]
+    fn a_non_loopback_address_without_a_token_is_refused_and_says_why() {
+        let error = guard(on_the_network(), None).expect_err("no token was given");
+        assert_eq!(
+            error,
+            Refusal {
+                address: on_the_network(),
+            }
+        );
+        let shown = error.to_string();
+        assert!(
+            shown.contains("token"),
+            "the reason names the token: {shown}"
+        );
+        assert!(
+            shown.contains(&on_the_network().to_string()),
+            "the reason names the address: {shown}"
+        );
+    }
+
+    /// The right token in the `Bearer` form is taken; anything else,
+    /// with or without the header, is not.
+    #[test]
+    fn the_bearer_form_with_the_right_token_is_taken_and_anything_else_is_not() {
+        assert!(authorizes("a-token", Some("Bearer a-token")));
+        assert!(!authorizes("a-token", None), "no header at all");
+        assert!(!authorizes("a-token", Some("a-token")), "no scheme");
+        assert!(!authorizes("a-token", Some("bearer a-token")));
+        assert!(!authorizes("a-token", Some("Bearer other")));
+    }
+
+    /// The loopback `Host` names are known, with or without a port and
+    /// in either letter case; anything else, and no `Host` at all, is
+    /// not loopback.
+    #[test]
+    fn a_loopback_host_is_known_and_anything_else_is_not() {
+        for host in [
+            "127.0.0.1",
+            "127.0.0.1:8931",
+            "localhost",
+            "LocalHost:8931",
+            "[::1]",
+            "[::1]:8931",
+        ] {
+            assert!(super::host_is_loopback(Some(host)), "{host} is loopback");
+        }
+        for host in [
+            None,
+            Some("evil.example"),
+            Some("evil.example:80"),
+            Some("0.0.0.0"),
+            Some("127.0.0.2"),
+            Some("[::2]:1"),
+            Some("not even a name"),
+        ] {
+            assert!(
+                !super::host_is_loopback(host),
+                "{host:?} is not a loopback name"
+            );
+        }
+    }
+}

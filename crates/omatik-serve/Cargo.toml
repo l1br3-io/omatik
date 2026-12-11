@@ -4,3 +4,65 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+
+[dependencies]
+# The server and its streaming responses. Its default features bring
+# parts this build does not need (`form`, `query`, `tracing`, ...):
+# `http1`, `tokio` and `json` are the only ones the five routes use
+# (SPEC-serve.md, "Tech stack"; the size probe of 2026-12-09).
+axum = { version = "0.8.9", default-features = false, features = [
+    "http1",
+    "tokio",
+    "json",
+] }
+# The runtime, and the channels between a run and its stream
+# (SPEC-serve.md, "Tech stack"). `macros` is for the tests' attribute;
+# it belongs to the dev-dependency, where the workspace's feature
+# unification cannot hide the lack of it in a build that has no tests.
+tokio = { version = "1.54.1", default-features = false, features = [
+    "rt-multi-thread",
+    "net",
+    "time",
+    "sync",
+    "io-util",
+] }
+# The constant-time compare of the token (SPEC-serve.md, "Tech stack").
+subtle = "2.6.1"
+# The bodies and the errors.
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[dependencies.omatik-core]
+path = "../omatik-core"
+
+[dependencies.omatik-store]
+path = "../omatik-store"
+
+[dev-dependencies]
+# The crate itself, with the `testing` feature on, so this crate's own
+# tests compile and run the TCP client of `tcp.rs`. The normal build
+# keeps the feature off.
+omatik-serve = { path = ".", features = ["testing"] }
+# The fake model server of `testing.rs`, and the provider the tests'
+# builder hands in. The feature is on for the tests and off in a
+# release build (measured 2026-12-09, SPEC-serve.md).
+omatik-provider-openai = { path = "../omatik-provider-openai", features = [
+    "testing",
+] }
+# The built-in tools of the tests' builder.
+omatik-tools = { path = "../omatik-tools" }
+# The policy of the tests' builder, from `omatik.toml` text.
+omatik-policy = { path = "../omatik-policy" }
+# The test attribute builds a runtime for the tests that hold the
+# server and a run at once.
+tokio = { version = "1.54.1", default-features = false, features = [
+    "macros",
+] }
+
+[features]
+# The TCP client of `tcp.rs`. Off by default, never on in a release
+# build; the tests of this crate turn it on through the self
+# dev-dependency above, and the `omatik` crate does the same through
+# its own dev-dependency (task sv-7).
+testing = []
