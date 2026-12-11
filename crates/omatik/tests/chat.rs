@@ -1244,12 +1244,11 @@ fn a_stop_while_a_server_is_starting_ends_the_run_stopped() {
     let done = serve_soon(request, world.work.clone(), environment(&world, &server));
     lines.feed("say something");
 
-    // The wait is for the script's own id and the sleeper's, as
-    // `hang` writes them: the stop goes once they are there. The ids
-    // themselves are of no use here — the session ends its servers by
-    // its own kill — so the binding is not read.
+    // The script's own id and the sleeper's, as `hang` writes them:
+    // the stop goes once they are there, and the two are what the
+    // gone check below looks at.
     let started_log = Instant::now();
-    let _pids = loop {
+    let pids = loop {
         if let Ok(written) = std::fs::read_to_string(&log) {
             let log_lines: Vec<&str> = written.lines().collect();
             if log_lines.len() >= 2 {
@@ -1264,6 +1263,20 @@ fn a_stop_while_a_server_is_starting_ends_the_run_stopped() {
         );
         std::thread::sleep(Duration::from_millis(20));
     };
+    // Guards on both, so a red run leaves nothing behind.
+    struct KillOnDrop(Vec<i32>);
+
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            for pid in &self.0 {
+                let _ = std::process::Command::new("/bin/kill")
+                    .args(["-s", "KILL", &pid.to_string()])
+                    .status();
+            }
+        }
+    }
+
+    let _cleanup = KillOnDrop(vec![pids.0, pids.1]);
 
     // The stop, one and a half seconds after the ids are in the log.
     std::thread::sleep(Duration::from_millis(1500));
@@ -1285,6 +1298,33 @@ fn a_stop_while_a_server_is_starting_ends_the_run_stopped() {
             "the session did not say the run was stopped within the bound: {:?}; {:?}",
             started.elapsed(),
             lines.transcript()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // Both processes are gone: the run's end killed the group. The
+    // session's own runtime lives while the session is at its
+    // prompt, so the child the piece spawned is reaped there.
+    let started = Instant::now();
+    loop {
+        let script_alive = std::process::Command::new("/bin/kill")
+            .args(["-0", &pids.0.to_string()])
+            .status()
+            .is_ok_and(|status| status.success());
+        let sleeper_alive = std::process::Command::new("/bin/kill")
+            .args(["-0", &pids.1.to_string()])
+            .status()
+            .is_ok_and(|status| status.success());
+        if !script_alive && !sleeper_alive {
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "a process is still there: script {} alive: {}, sleeper {} alive: {}, after {:?}",
+            pids.0,
+            script_alive,
+            pids.1,
+            sleeper_alive,
+            started.elapsed()
         );
         std::thread::sleep(Duration::from_millis(20));
     }
