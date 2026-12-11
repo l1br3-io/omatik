@@ -1,0 +1,299 @@
+//! A run's events to server-sent events.
+//!
+//! One server-sent event per omatik event, and the event line
+//! unchanged in `data`, so one format serves a script, a session
+//! file, and a client on the network:
+//!
+//! ```text
+//! id: 4
+//! event: tool.call
+//! data: {"v":1,"run":"…","seq":4,"at":…,"kind":"tool.call",…}
+//! ```
+//!
+//! The `event:` field is taken from the line's own `kind` field, so
+//! `data` and `event` can never disagree. A comment line goes out
+//! while a run is quiet, so a proxy does not close the stream. And a
+//! client that is slow or gone must not fail the run: the sink hands
+//! each event to that run's stream, and takes a receiver that is gone
+//! as "nobody is listening", never as an error. The store keeps the
+//! run, and `/events` has the rest.
+
+use std::time::Duration;
+
+use axum::body::Body;
+use omatik_core::adapter::{AdapterError, BoxFut, EventSink};
+use omatik_core::event::{Event, EventError};
+use tokio::sync::mpsc;
+use tokio_stream::StreamExt;
+use tokio_stream::wrappers::ReceiverStream;
+
+/// One server-sent event: the event's number as `id`, the kind as the
+/// line itself spells it as `event`, and the line unchanged as `data`.
+///
+/// # Errors
+/// When the event cannot be written as its line. No event of a known
+/// kind today cannot; the shape keeps writing and reading uniform.
+pub(crate) fn sse_text(event: &Event) -> Result<String, EventError> {
+    let line = event.to_line()?;
+    // The kind comes from the line itself, not from the event's type:
+    // the core has no function that gives a kind its name, and this
+    // way `data` and `event` can never disagree.
+    let kind = serde_json::from_str::<serde_json::Value>(&line)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("kind")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        })
+        .unwrap_or_default();
+    Ok(format!(
+        "id: {}\nevent: {}\ndata: {}\n\n",
+        event.seq(),
+        kind,
+        line
+    ))
+}
+
+/// The stream's sink of one run: it hands each event to that run's
+/// stream. When the client is gone, the receiver is gone, and the
+/// sink takes that as "nobody is listening" and answers `Ok`, never
+/// an error: the run goes on to its end, and `/events` has the rest.
+pub(crate) struct StreamSink {
+    /// The events of that run's stream, one server-sent event of
+    /// text each.
+    events: mpsc::Sender<String>,
+}
+
+impl StreamSink {
+    /// The sink of one stream, on the channel the stream reads from.
+    pub(crate) fn new(events: mpsc::Sender<String>) -> Self {
+        Self { events }
+    }
+}
+
+impl EventSink for StreamSink {
+    fn sink(&self, event: &Event) -> BoxFut<'static, Result<(), AdapterError>> {
+        // The text is built before the future, and the sender goes
+        // along by its clone: the future is 'static, and holds no
+        // borrow of the sink or of the event.
+        let text = sse_text(event).map_err(|error| AdapterError::new(error.to_string()));
+        let events = self.events.clone();
+        Box::pin(async move {
+            let text = text?;
+            // A receiver that is gone is nobody listening: `Ok`. A
+            // send to a listener that is slow waits until it reads,
+            // which holds the run to the pace of its reader.
+            let _ = events.send(text).await;
+            Ok(())
+        })
+    }
+}
+
+/// The body of one run's stream: what its sink hands over, with a
+/// comment line every `quiet_interval` while the run is quiet. The
+/// body ends when the run's task drops its sender, after
+/// `run.completed`, and it ends early when the client is gone, whose
+/// going never reaches the run.
+pub(crate) fn stream_body(events: mpsc::Receiver<String>, quiet_interval: Duration) -> Body {
+    let (lines, lines_receiver) = mpsc::channel::<String>(32);
+    tokio::spawn(pump(events, lines, quiet_interval));
+    Body::from_stream(ReceiverStream::new(lines_receiver).map(Ok::<_, std::io::Error>))
+}
+
+/// Carries the events of one run to its stream, one comment line each
+/// time the run is quiet for the interval, and stops when the run's
+/// sender is gone or the stream's client is: either way the run is
+/// not reached from here.
+pub(crate) async fn pump(
+    mut events: mpsc::Receiver<String>,
+    lines: mpsc::Sender<String>,
+    quiet_interval: Duration,
+) {
+    loop {
+        match tokio::time::timeout(quiet_interval, events.recv()).await {
+            Ok(Some(text)) => {
+                if lines.send(text).await.is_err() {
+                    // The client is gone: the stream ends, the events'
+                    // receiver is dropped with it, and the run's sink
+                    // takes that as nobody listening.
+                    break;
+                }
+            }
+            // The run is over: its last event, `run.completed`, went
+            // out, and the stream ends after it.
+            Ok(None) => break,
+            Err(_quiet) => {
+                if lines.send(": keep-alive\n\n".to_owned()).await.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use omatik_core::event::{
+        Answer, Event, Kind, MessageDelta, PermissionAnswered, RunCompleted, RunStarted, RunStatus,
+        ToolCall,
+    };
+
+    use super::sse_text;
+
+    /// Every kind a run writes, one event each: `id` is the `seq`, and
+    /// `event` is the `kind` of the line in `data`, for every one of
+    /// them. The two agree because both are taken from the same line.
+    #[test]
+    fn id_is_the_seq_and_event_is_the_kind_of_the_line_itself() {
+        let run = "3f9c1b7d2e5a4c6f8a0b1c2d3e4f5a6b";
+        let arguments = [("command".to_owned(), serde_json::Value::from("cargo test"))]
+            .into_iter()
+            .collect();
+        let events = vec![
+            Event::new(
+                run,
+                1,
+                1_765_300_000_000,
+                Kind::RunStarted(RunStarted {
+                    cwd: "/home/me/app".to_owned(),
+                    model: "qwen3:8b".to_owned(),
+                    resumed: None,
+                }),
+            ),
+            Event::new(
+                run,
+                2,
+                1_765_300_000_001,
+                Kind::MessageDelta(MessageDelta {
+                    text: "All done.".to_owned(),
+                }),
+            ),
+            Event::new(
+                run,
+                3,
+                1_765_300_000_002,
+                Kind::ToolCall(ToolCall {
+                    call: "call_1".to_owned(),
+                    tool: "shell".to_owned(),
+                    arguments,
+                }),
+            ),
+            Event::new(
+                run,
+                4,
+                1_765_300_000_003,
+                Kind::PermissionAnswered(PermissionAnswered {
+                    call: "call_1".to_owned(),
+                    answer: Answer::Allow,
+                }),
+            ),
+            Event::new(
+                run,
+                5,
+                1_765_300_000_004,
+                Kind::RunCompleted(RunCompleted {
+                    status: RunStatus::Completed,
+                    reason: None,
+                    turns: 1,
+                    calls: 1,
+                    denied: 0,
+                    input: 10,
+                    output: 5,
+                    cost_micros: None,
+                }),
+            ),
+        ];
+        for event in &events {
+            let text = sse_text(event).expect("the event is written");
+            let id = text
+                .lines()
+                .find_map(|line| line.strip_prefix("id: "))
+                .expect("the text holds an id");
+            assert_eq!(id, event.seq().to_string(), "the id is the seq");
+            let name = text
+                .lines()
+                .find_map(|line| line.strip_prefix("event: "))
+                .expect("the text holds an event");
+            let data = text
+                .lines()
+                .find_map(|line| line.strip_prefix("data: "))
+                .expect("the text holds data");
+            let line = event.to_line().expect("the line is written");
+            assert_eq!(data, line, "data is the event line, unchanged");
+            let kind = serde_json::from_str::<serde_json::Value>(data)
+                .expect("the data is JSON")
+                .get("kind")
+                .and_then(serde_json::Value::as_str)
+                .expect("the data names its kind")
+                .to_owned();
+            assert_eq!(name, kind, "the event field is the kind of the line");
+        }
+    }
+
+    /// A kind this build does not know: the `event` field is the name
+    /// as the line spells it, the same words `data` holds, whatever
+    /// the kind.
+    #[test]
+    fn an_unknown_kind_names_itself_in_the_event_field() {
+        let run = "3f9c1b7d2e5a4c6f8a0b1c2d3e4f5a6b";
+        let line = format!(
+            "{{\"v\":1,\"run\":\"{run}\",\"seq\":7,\"at\":9,\
+             \"kind\":\"from.a.newer.omatik\",\"whatever\":1}}"
+        );
+        let event = Event::read(&line).expect("the line is read");
+        let text = sse_text(&event).expect("the event is written");
+        let name = text
+            .lines()
+            .find_map(|line| line.strip_prefix("event: "))
+            .expect("the text holds an event");
+        assert_eq!(name, "from.a.newer.omatik");
+        let data = text
+            .lines()
+            .find_map(|line| line.strip_prefix("data: "))
+            .expect("the text holds data");
+        assert_eq!(data, line, "the whole object, unchanged");
+    }
+
+    /// While a run is quiet, a comment line goes out; the events go
+    /// through in order; and when the run's sender is gone, the body
+    /// ends after `run.completed`. Every wait has a bound: a wrong
+    /// design fails instead of hanging.
+    #[tokio::test]
+    async fn a_quiet_run_gets_comment_lines_and_the_body_ends_with_its_run() {
+        let (events, event_receiver) = tokio::sync::mpsc::channel::<String>(8);
+        let (lines, mut lines_receiver) = tokio::sync::mpsc::channel::<String>(8);
+        let pump = tokio::spawn(super::pump(
+            event_receiver,
+            lines,
+            Duration::from_millis(30),
+        ));
+        // Nothing sent yet: the quiet line comes, inside the bound.
+        let first = tokio::time::timeout(Duration::from_secs(2), lines_receiver.recv())
+            .await
+            .expect("a line comes in time")
+            .expect("the channel holds");
+        assert!(first.starts_with(':'), "a comment line: {first}");
+
+        events
+            .send("id: 1\nevent: run.started\ndata: {}\n\n".to_owned())
+            .await
+            .expect("the event goes in");
+        let second = tokio::time::timeout(Duration::from_secs(2), lines_receiver.recv())
+            .await
+            .expect("a line comes in time")
+            .expect("the channel holds");
+        assert!(second.starts_with("id: 1"), "the event itself: {second}");
+
+        // The run's sender is gone: the body ends, and the pump with
+        // it.
+        drop(events);
+        let end = tokio::time::timeout(Duration::from_secs(2), lines_receiver.recv())
+            .await
+            .expect("the end comes in time");
+        assert_eq!(end, None, "the stream is over");
+        pump.await.expect("the pump ends");
+    }
+}

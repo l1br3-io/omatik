@@ -26,6 +26,11 @@ tokio = { version = "1.54.1", default-features = false, features = [
     "sync",
     "io-util",
 ] }
+# Turns a channel into the stream `axum` needs (SPEC-serve.md,
+# "Tech stack").
+tokio-stream = { version = "0.1.19", default-features = false, features = [
+    "sync",
+] }
 # The constant-time compare of the token (SPEC-serve.md, "Tech stack").
 subtle = "2.6.1"
 # The bodies and the errors.

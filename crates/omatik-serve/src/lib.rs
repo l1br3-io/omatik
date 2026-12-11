@@ -26,26 +26,27 @@
 
 pub mod guard;
 
+mod routes;
+mod stream;
+
 #[cfg(feature = "testing")]
 pub mod tcp;
 
 #[cfg(test)]
 mod testdir;
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use axum::Router;
-use axum::extract::{DefaultBodyLimit, Request, State};
+use axum::extract::{Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
-use axum::middleware::{self, Next};
+use axum::middleware::Next;
 use axum::response::{IntoResponse, Json, Response};
-use omatik_core::adapter::{BoxFut, Clock};
-use omatik_core::event::RunStatus;
+use omatik_core::adapter::{BoxFut, Cancel, Clock};
 use omatik_core::run::Adapters;
 use omatik_core::secrets::Secrets;
 use omatik_store::SessionStore;
-use omatik_store::prelude::{RunSummary, SummaryStatus};
 
 pub mod prelude {
     //! The items a user of `omatik-serve` almost always names.
@@ -53,10 +54,6 @@ pub mod prelude {
     pub use crate::guard::{self, Guard};
     pub use crate::{AgentBuilder, BuiltAgent, ServeError, ServeParts, serve};
 }
-
-/// The most bytes a request body may hold (SPEC-serve.md, "Requests
-/// are untrusted"): 1 MiB. A body over it is answered 413.
-const BODY_LIMIT: usize = 1024 * 1024;
 
 /// What the server reports about itself in `Server:`, and nothing else
 /// about the machine.
@@ -150,8 +147,9 @@ pub async fn serve(listener: tokio::net::TcpListener, parts: ServeParts) -> Resu
         builder: parts.builder,
         token: parts.token,
         quiet_interval: parts.quiet_interval,
+        runs: Mutex::new(HashMap::new()),
     });
-    axum::serve(listener, router(state)).await?;
+    axum::serve(listener, routes::router(state)).await?;
     Ok(())
 }
 
@@ -160,32 +158,30 @@ pub async fn serve(listener: tokio::net::TcpListener, parts: ServeParts) -> Resu
 /// own cancel handle and its own stream, and stands alone.
 struct Inner {
     store: SessionStore,
-    /// Read by the route that starts a run, from sv-2 on.
-    #[expect(
-        dead_code,
-        reason = "the route that starts a run reads it from sv-2 on"
-    )]
+    /// Puts the agent of a run together; the route that starts a run
+    /// asks it before the run's first byte goes out.
     builder: Box<dyn AgentBuilder>,
     /// The token every request answers to, when one was handed in. The
     /// guard refuses a non-loopback start without one; a token handed
     /// in on loopback is checked all the same, because the one who
     /// handed it in asked for it, and it is what a test can reach.
     token: Option<String>,
-    /// Read by the stream of a run, from sv-2 on.
-    #[expect(dead_code, reason = "the stream of a run reads it from sv-2 on")]
+    /// How long a stream may stay quiet before the comment line goes
+    /// out.
     quiet_interval: Duration,
+    /// Every run in progress, held under the id the server made for
+    /// it, from before its first event to its end.
+    runs: Mutex<HashMap<String, ActiveRun>>,
 }
 
-/// The routes, with their layers: the body limit, the `Server:` header
-/// on every answer, and the token check in front of every handler.
-fn router(state: Arc<Inner>) -> Router {
-    Router::new()
-        .route("/v1/runs", axum::routing::get(list_runs))
-        .layer(middleware::from_fn_with_state(state.clone(), check_token))
-        .layer(middleware::from_fn_with_state(state.clone(), check_host))
-        .layer(middleware::from_fn(server_header))
-        .layer(DefaultBodyLimit::max(BODY_LIMIT))
-        .with_state(state)
+/// One run in progress, held under its id from before its first event
+/// goes out to its end: the flag `/cancel` sets, and, from sv-3 on,
+/// the question a person is being asked.
+pub(crate) struct ActiveRun {
+    /// The flag that ends the run `stopped` at its next step. Read by
+    /// `/cancel`, from sv-4 on.
+    #[expect(dead_code, reason = "/cancel reads it from sv-4 on")]
+    pub(crate) cancel: Cancel,
 }
 
 /// The one answer every handler makes of something that went wrong: a
@@ -198,7 +194,11 @@ pub(crate) fn error_json(status: StatusCode, message: impl Into<String>) -> Resp
 /// `Authorization: Bearer <token>`, compared in constant time. With
 /// none handed in, nothing is checked: a loopback server needs no
 /// token, and a non-loopback one was refused at the start.
-async fn check_token(State(state): State<Arc<Inner>>, request: Request, next: Next) -> Response {
+pub(crate) async fn check_token(
+    State(state): State<Arc<Inner>>,
+    request: Request,
+    next: Next,
+) -> Response {
     if let Some(expected) = &state.token {
         let presented = request
             .headers()
@@ -219,7 +219,11 @@ async fn check_token(State(state): State<Arc<Inner>>, request: Request, next: Ne
 /// owner makes it land on 127.0.0.1 (question 73). With a token, any
 /// `Host` is answered: the token is the protection. A missing `Host`
 /// counts as a name that is not loopback.
-async fn check_host(State(state): State<Arc<Inner>>, request: Request, next: Next) -> Response {
+pub(crate) async fn check_host(
+    State(state): State<Arc<Inner>>,
+    request: Request,
+    next: Next,
+) -> Response {
     if state.token.is_none() {
         let host = request
             .headers()
@@ -237,50 +241,12 @@ async fn check_host(State(state): State<Arc<Inner>>, request: Request, next: Nex
 
 /// The `Server:` header on every answer: the omatik version, and
 /// nothing else about the machine.
-async fn server_header(request: Request, next: Next) -> Response {
+pub(crate) async fn server_header(request: Request, next: Next) -> Response {
     let mut response = next.run(request).await;
     response
         .headers_mut()
         .insert(header::SERVER, HeaderValue::from_static(SERVER_HEADER));
     response
-}
-
-/// `GET /v1/runs`: the list of the store. Newest first from sv-5 on;
-/// the order is that task's to settle, with its test.
-async fn list_runs(State(state): State<Arc<Inner>>) -> Response {
-    match state.store.list() {
-        Ok(runs) => Json(runs_json(&runs)).into_response(),
-        Err(error) => error_json(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
-    }
-}
-
-/// The list of runs, as the client reads it: what the store's list
-/// gives, one object per run, and the status as its word.
-fn runs_json(runs: &[RunSummary]) -> serde_json::Value {
-    serde_json::Value::Array(
-        runs.iter()
-            .map(|run| {
-                serde_json::json!({
-                    "id": run.id,
-                    "started_at": run.started_at,
-                    "cwd": run.cwd,
-                    "model": run.model,
-                    "status": status_text(run.status),
-                })
-            })
-            .collect(),
-    )
-}
-
-/// How a run stands, as one word.
-fn status_text(status: SummaryStatus) -> &'static str {
-    match status {
-        SummaryStatus::Ended(RunStatus::Completed) => "completed",
-        SummaryStatus::Ended(RunStatus::Stopped) => "stopped",
-        SummaryStatus::Ended(RunStatus::Limit) => "limit",
-        SummaryStatus::Ended(RunStatus::Failed) => "failed",
-        SummaryStatus::Incomplete => "incomplete",
-    }
 }
 
 #[cfg(test)]
