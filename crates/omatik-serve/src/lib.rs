@@ -492,9 +492,12 @@ impl Inner {
     /// Cancels one run: the mark goes on its entry under the runs
     /// lock (so a question that comes after this is refused by the
     /// ask itself), the run's cancel flag goes up, and a question
-    /// already in the mailbox is denied at the first look. One
-    /// function, because `/cancel` and the first Ctrl-C of part two
-    /// cancel runs this way. Answers whether the run was there.
+    /// already in the mailbox is denied at the first look. `/cancel`
+    /// is its one caller. The first Ctrl-C of `omatik serve` cancels
+    /// every run through `apply_cancel_all`, which does the same three
+    /// things for each run by itself: all the marks under one hold of
+    /// the lock, then the flags, then the questions. Answers whether
+    /// the run was there.
     pub(crate) async fn cancel_run(&self, run: &str) -> bool {
         let cancel = {
             let mut runs = self.runs.lock().expect("the runs lock holds");
