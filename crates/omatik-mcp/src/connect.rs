@@ -8,7 +8,7 @@
 //! process omatik started: rmcp's own stop ends that one process only.
 //!
 //! A server's standard error is left as rmcp has it by default: it
-//! goes to the process's own standard error, and nothing of it is read
+//! goes to omatik's standard error, and nothing of it is read
 //! (SPEC-mcp.md, question 63).
 //!
 //! The futures of this crate are polled inside a tokio 1.x runtime
