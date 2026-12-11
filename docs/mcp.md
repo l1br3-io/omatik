@@ -75,9 +75,12 @@ else the mark is not trusted.
 
 A server has 30 seconds to answer the handshake and to give up its
 tool list, and each call has 120 seconds, as a `shell` call has.
-While a call waits, the run's cancel flag ends it at once. The
-listing itself is bounded in size: a listing over 1 MiB is refused,
-one problem, and the run goes on. The library under omatik reads one
+While a call waits, the run's cancel flag ends it at once; the same
+flag ends a server's start, so a first Ctrl-C while a server is
+still starting ends that wait at once, and the servers started are
+killed. Over HTTP, the cancel route does the same. The listing
+itself is bounded in size: a listing over 1 MiB is refused, one
+problem, and the run goes on. The library under omatik reads one
 line of a server of up to 16 MiB, so that much can be held before
 omatik sees it.
 
@@ -114,3 +117,8 @@ When the run ends, every server's whole process group is killed at
 once, with SIGKILL — the process omatik started and everything it
 started. Nobody waits for a server to leave on its own. A process
 that left the group on purpose is not reached by that kill.
+
+This holds for the first Ctrl-C. A second Ctrl-C ends omatik at
+once, and a server still starting is not ended: one that waits on
+its input ends when omatik's end closes that input, and nothing
+stops what it started.
