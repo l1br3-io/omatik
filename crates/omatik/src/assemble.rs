@@ -74,9 +74,12 @@ pub struct Agent {
 struct CombinedTools {
     /// The four built-in tools, in the run's working directory.
     built_in: Builtin,
-    /// The servers' piece, when this build has `mcp` at all.
+    /// The servers' piece. It exists whenever this build has `mcp` at
+    /// all, and `assemble` always fills it: with an empty table when
+    /// `omatik.toml` names no server, so there is no `None` case to
+    /// reach.
     #[cfg(feature = "mcp")]
-    mcp: Option<omatik_mcp::Mcp>,
+    mcp: omatik_mcp::Mcp,
 }
 
 impl omatik_core::adapter::Tools for CombinedTools {
@@ -86,9 +89,9 @@ impl omatik_core::adapter::Tools for CombinedTools {
     /// order of the problems.
     fn ready(&self) -> omatik_core::adapter::BoxFut<'static, omatik_core::adapter::ToolsReady> {
         #[cfg(feature = "mcp")]
-        if let Some(mcp) = &self.mcp {
+        {
             let built_in = self.built_in.ready();
-            let mcp = mcp.ready();
+            let mcp = self.mcp.ready();
             return Box::pin(async move {
                 let mut built = built_in.await;
                 let mcp_ready = mcp.await;
@@ -97,9 +100,8 @@ impl omatik_core::adapter::Tools for CombinedTools {
                 built
             });
         }
-        #[allow(unused_mut)]
-        let (built_in,) = (self.built_in.ready(),);
-        built_in
+        #[cfg(not(feature = "mcp"))]
+        self.built_in.ready()
     }
 
     /// Whether the tool is read-only. A name that starts with
@@ -109,16 +111,15 @@ impl omatik_core::adapter::Tools for CombinedTools {
     fn read_only(&self, name: &str) -> bool {
         #[cfg(feature = "mcp")]
         if name.starts_with("mcp__") {
-            return self.mcp.as_ref().is_some_and(|mcp| mcp.read_only(name));
+            return self.mcp.read_only(name);
         }
         self.built_in.read_only(name)
     }
 
     /// Runs one call. A name that starts with `mcp__` goes to the
-    /// servers' list - asked first, for the same reason as above; in
-    /// a build without `mcp`, or when no server offers the tool, the
-    /// call ends with an error that says so. Every other name goes to
-    /// the built-in tools.
+    /// servers' list - asked first, for the same reason as above; when
+    /// no server offers the tool, that list's own error says so. Every
+    /// other name goes to the built-in tools.
     fn run(
         &self,
         request: &omatik_core::adapter::CallRequest,
@@ -126,18 +127,7 @@ impl omatik_core::adapter::Tools for CombinedTools {
     ) -> omatik_core::adapter::BoxFut<'static, omatik_core::adapter::ToolOutcome> {
         #[cfg(feature = "mcp")]
         if request.tool.starts_with("mcp__") {
-            if let Some(mcp) = &self.mcp {
-                return mcp.run(request, cancel);
-            }
-            return Box::pin(std::future::ready(omatik_core::adapter::ToolOutcome {
-                output: String::new(),
-                error: Some(format!(
-                    "no server offers the tool `{}`: this build has no mcp",
-                    request.tool
-                )),
-                duration_ms: 0,
-                truncated: false,
-            }));
+            return self.mcp.run(request, cancel);
         }
         self.built_in.run(request, cancel)
     }
@@ -271,7 +261,7 @@ pub fn assemble(
     let tools = CombinedTools {
         built_in,
         #[cfg(feature = "mcp")]
-        mcp: Some(mcp),
+        mcp,
     };
 
     // The hooks adapter, with the same filtered environment the `shell`
@@ -458,6 +448,110 @@ mod tests {
             call: "call_1".to_owned(),
             tool: "shell".to_owned(),
             arguments,
+        }
+    }
+
+    /// The one piece that holds both lists, in a build with `mcp`,
+    /// built by hand: the built-in tools of a directory of the test's
+    /// own, and the servers' piece over an empty table.
+    #[cfg(feature = "mcp")]
+    fn a_combined(dir: &TestDir) -> super::CombinedTools {
+        super::CombinedTools {
+            built_in: omatik_tools::Builtin::new(dir.path()),
+            mcp: omatik_mcp::Mcp::new(
+                omatik_mcp::ServerList::parse("").expect("an empty table parses"),
+                Vec::new(),
+                std::time::Duration::from_secs(10),
+                std::time::Duration::from_secs(10),
+                dir.path(),
+            ),
+        }
+    }
+
+    /// A call the tests hand a piece.
+    #[cfg(feature = "mcp")]
+    fn a_call(tool: &str, arguments: serde_json::Value) -> CallRequest {
+        CallRequest {
+            call: "call_1".to_owned(),
+            tool: tool.to_owned(),
+            arguments: arguments.as_object().cloned().unwrap_or_default(),
+        }
+    }
+
+    /// The piece's four lists, each behind its own gate of the code.
+    #[cfg(feature = "mcp")]
+    mod combined {
+        use super::{TestDir, a_call, a_combined, wait};
+        use omatik_core::adapter::{Cancel, Tools as _};
+
+        /// Getting ready with no server lists the four built-in tools
+        /// and brings no problem.
+        #[test]
+        fn getting_ready_with_no_server_lists_the_built_in_tools_alone() {
+            let dir = TestDir::new();
+            let piece = a_combined(&dir);
+            let ready = wait(piece.ready());
+            assert!(
+                ready.problems.is_empty(),
+                "no problems: {:?}",
+                ready.problems
+            );
+            let names: Vec<&str> = ready.tools.iter().map(|spec| spec.name.as_str()).collect();
+            assert_eq!(
+                names,
+                ["read_file", "write_file", "edit_file", "shell"],
+                "the four built-in tools, and nothing of a server"
+            );
+        }
+
+        /// `read_only` asks the list that names the tool: the built-in
+        /// names answer as the built-in list says, and a name that
+        /// starts with `mcp__` is not read-only when no server offers
+        /// it.
+        #[test]
+        fn read_only_asks_the_list_that_names_the_tool() {
+            let dir = TestDir::new();
+            let piece = a_combined(&dir);
+            assert!(piece.read_only("read_file"), "the built-in mark");
+            assert!(!piece.read_only("write_file"), "the built-in mark");
+            assert!(
+                !piece.read_only("mcp__docs__search"),
+                "no server offers it, so it is not read-only"
+            );
+        }
+
+        /// A call of a server's tool with no server ends with the
+        /// servers' piece's own words, and no output.
+        #[test]
+        fn a_call_of_a_servers_tool_with_no_server_is_the_servers_error() {
+            let dir = TestDir::new();
+            let piece = a_combined(&dir);
+            let outcome = wait(piece.run(
+                &a_call("mcp__docs__search", serde_json::json!({"query":"x"})),
+                Cancel::new(),
+            ));
+            assert_eq!(
+                outcome.error.as_deref(),
+                Some("no server offers the tool `mcp__docs__search`"),
+                "the servers' piece's own words: {outcome:?}"
+            );
+            assert_eq!(outcome.output, "", "no output beside the error");
+        }
+
+        /// A call of a built-in tool goes to the built-in list: a file
+        /// of the test's own comes back numbered.
+        #[test]
+        fn a_call_of_a_built_in_tool_goes_to_the_built_in_list() {
+            let dir = TestDir::new();
+            std::fs::write(dir.path().join("notes.txt"), "alpha\nbeta\n")
+                .expect("the test's file is written");
+            let piece = a_combined(&dir);
+            let outcome = wait(piece.run(
+                &a_call("read_file", serde_json::json!({"path":"notes.txt"})),
+                Cancel::new(),
+            ));
+            assert_eq!(outcome.error, None, "the call ran: {outcome:?}");
+            assert_eq!(outcome.output, "1: alpha\n2: beta\n");
         }
     }
 
