@@ -268,6 +268,24 @@ mod tests {
         )
     }
 
+    /// The router splits at the first `__` after the `mcp__` prefix:
+    /// a call of `mcp__docs__get__`, a tool whose own name ends with
+    /// `__`, reaches the tool `get__` of the server `docs`. Only an
+    /// empty tool name is refused.
+    #[test]
+    fn a_call_of_a_tool_whose_own_name_ends_with_two_underscores_reaches_it() {
+        assert_eq!(
+            super::route_of("mcp__docs__get__"),
+            Some(("docs".to_owned(), "get__".to_owned())),
+            "the first `__` after the prefix splits"
+        );
+        assert_eq!(
+            super::route_of("mcp__docs__"),
+            None,
+            "an empty tool name is refused"
+        );
+    }
+
     /// Getting ready starts the server and joins its list: the tools
     /// are there under `mcp__<server>__<tool>`, read through the
     /// trait object the core takes, and a tool runs on its own

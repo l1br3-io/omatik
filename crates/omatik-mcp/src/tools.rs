@@ -84,6 +84,22 @@ pub(crate) fn tool_specs(
     let mut specs = Vec::new();
     let mut problems = Vec::new();
     for tool in tools {
+        // The router (`route_of` in `lib.rs`) splits at the first `__`
+        // after the `mcp__` prefix and refuses an empty tool, so a
+        // call of `mcp__<server>__` would come back as no server
+        // offers it: a tool with an empty name is left out. That is
+        // the only name the router cannot reach: a tool whose own
+        // name ends with `__` (say `get__`, composed
+        // `mcp__docs__get__`) splits into server and tool, and its
+        // call goes through.
+        if tool.name.is_empty() {
+            problems.push(format!(
+                "server `{server}`: a tool with an empty name is left out: the name \
+                 omatik gives it, `mcp__{server}__`, leaves an empty tool name after \
+                 the `__` of the prefix"
+            ));
+            continue;
+        }
         let name = format!("mcp__{server}__{}", tool.name);
         if let Some(rule) = name_rule_broken(&name) {
             problems.push(format!(
@@ -116,13 +132,6 @@ pub(crate) fn tool_specs(
 /// request of the run fail there, with an error that named neither
 /// the server nor the tool.
 fn name_rule_broken(name: &str) -> Option<&'static str> {
-    // An empty tool name would be listed as `mcp__<server>__`, and no
-    // call reaches it: the router reads the tool from the text after
-    // the last `__`, and that is empty. Left out, like any name the
-    // model's API refuses.
-    if name.ends_with("__") {
-        return Some("leaves an empty tool name after the `__` of the prefix");
-    }
     if name.chars().count() > 64 {
         Some("is over the 64 characters the model's API takes in a name")
     } else if !name
@@ -666,8 +675,8 @@ mod tests {
 
     /// A tool whose name is empty is left out, with a problem: its
     /// name in omatik would be `mcp__<server>__`, which no call can
-    /// reach - the router reads the tool from the text after the last
-    /// `__`, and that is empty.
+    /// reach - the router splits at the first `__` after the prefix
+    /// and refuses an empty tool.
     #[test]
     fn a_tool_with_an_empty_name_is_left_out() {
         let mut empty = rmcp::model::Tool::default();
@@ -680,6 +689,29 @@ mod tests {
         let shown = problems.first().expect("the one problem");
         assert!(shown.contains("docs"), "the server is named: {shown}");
         assert!(shown.contains("empty"), "the rule is named: {shown}");
+    }
+
+    /// A tool whose own name ends with `__` is listed: its name in
+    /// omatik is `mcp__docs__get__`, and the router splits at the
+    /// first `__` after the prefix, so a call reaches the tool
+    /// `get__`. Only the empty name is unreachable.
+    #[test]
+    fn a_tool_whose_own_name_ends_with_two_underscores_is_listed() {
+        let mut trailing = rmcp::model::Tool::default();
+        trailing.name = "get__".into();
+        trailing.description = Some("small".into());
+        let (specs, problems) =
+            super::tool_specs("docs", &[trailing]).expect("the listing itself is taken");
+        assert!(
+            problems.is_empty(),
+            "nothing about the name is refused: {problems:?}"
+        );
+        assert_eq!(specs.len(), 1, "the tool is listed: {specs:?}");
+        assert_eq!(
+            specs.first().expect("the one tool").name,
+            "mcp__docs__get__",
+            "the name as the model spells it"
+        );
     }
 
     /// A call of `search` goes to the server with the arguments the
