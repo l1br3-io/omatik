@@ -844,8 +844,7 @@ pub fn serve(
 
 #[cfg(test)]
 mod tests {
-    use super::{Out, Router, SessionUsage};
-    use omatik_core::run::Totals;
+    use super::{Out, Router};
 
     /// A router with the receiver of its own thread, and what came
     /// through as one text.
