@@ -18,11 +18,13 @@ toml = "1.2.3"
 # The events' arguments, and the JSON of a tool call's line.
 serde_json.workspace = true
 # The runtime that runs the core's futures, with all of its drivers,
-# and the watch on the interrupt signal.
+# the watch on the interrupt signal, and the channels the chat session
+# hands its lines and its stops across (`sync`). No new crate, and the
+# lock file does not change: it holds versions, not features.
 [dependencies.tokio]
 version = "1"
 default-features = false
-features = ["rt-multi-thread", "time", "signal"]
+features = ["rt-multi-thread", "time", "signal", "sync"]
 
 # The core: the sinks fill its EventSink slot, and the events drive them.
 [dependencies.omatik-core]
