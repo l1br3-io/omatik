@@ -673,6 +673,7 @@ dependencies = [
  "omatik-instructions",
  "omatik-policy",
  "omatik-provider-openai",
+ "omatik-serve",
  "omatik-store",
  "omatik-tools",
  "serde",

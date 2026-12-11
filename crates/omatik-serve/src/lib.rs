@@ -36,8 +36,11 @@ pub mod tcp;
 mod testdir;
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+use tokio::sync::watch;
 
 use axum::extract::{Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
@@ -61,9 +64,95 @@ pub mod prelude {
 /// about the machine.
 const SERVER_HEADER: &str = concat!("omatik/", env!("CARGO_PKG_VERSION"));
 
+/// The door the host keeps while the server serves: cancel every run
+/// in progress, and end serving. The host of `omatik serve` holds one
+/// for its interrupt target — the first Ctrl-C cancels every run, and
+/// when the last has ended (within a bound) serving ends — and a test
+/// can hold one to stop its server.
+#[derive(Clone)]
+pub struct ServeControl {
+    /// The end-of-serving signal: `true` means the server is to stop
+    /// and return.
+    stop: watch::Sender<bool>,
+    /// The request that every run in progress be cancelled: the
+    /// server applies it to its registry. A request that lands while
+    /// the server is mid-apply is folded into the one it is applying —
+    /// cancelling twice cancels once, and that is the whole of it.
+    cancel_all: watch::Sender<bool>,
+    /// How many runs are in progress: one added when a run's task is
+    /// spawned, one taken when it has ended, whatever its end.
+    runs_open: Arc<AtomicUsize>,
+}
+
+impl ServeControl {
+    /// A control that has cancelled nothing and stopped nothing.
+    pub fn new() -> Self {
+        let (stop, _stop_receiver) = watch::channel(false);
+        let (cancel_all, _cancel_all_receiver) = watch::channel(false);
+        Self {
+            stop,
+            cancel_all,
+            runs_open: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    /// Cancels every run in progress, the way `/cancel` cancels one:
+    /// each run's ask refuses, the run reaches its next step and ends
+    /// `stopped` — a run whose client reads nothing ends too
+    /// (question 74).
+    pub fn cancel_all_runs(&self) {
+        let _sent = self.cancel_all.send(true);
+    }
+
+    /// Ends serving: the server stops taking requests and returns.
+    pub fn stop_serving(&self) {
+        let _sent = self.stop.send(true);
+    }
+
+    /// A receiver of the cancel-every-run request, for a test that
+    /// builds an `Inner` of its own.
+    #[cfg(test)]
+    pub(crate) fn subscribe_cancel_all(&self) -> watch::Receiver<bool> {
+        self.cancel_all.subscribe()
+    }
+
+    /// Waits until the host stops serving.
+    pub(crate) async fn wait_for_stop(&self) {
+        let mut stop = self.stop.subscribe();
+        let _changed = stop.changed().await;
+    }
+
+    /// How many runs are in progress.
+    pub fn runs_in_progress(&self) -> usize {
+        self.runs_open.load(Ordering::SeqCst)
+    }
+
+    /// Waits until no run is in progress, or until the bound passes:
+    /// `true` when every run has ended, `false` when the bound passed
+    /// first.
+    pub async fn wait_until_runs_have_ended(&self, bound: Duration) -> bool {
+        let deadline = std::time::Instant::now()
+            .checked_add(bound)
+            .expect("the bound fits the clock");
+        while self.runs_in_progress() > 0 {
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(POLL_FOR_RUNS).await;
+        }
+        true
+    }
+}
+
+impl Default for ServeControl {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// What the server is handed, once, when it is built: the store every
 /// run and both reading routes share, the builder of an agent, the
-/// token, and the interval of the quiet line.
+/// token, the interval of the quiet line, and the host's control.
 pub struct ServeParts {
     /// The store of runs. It is `Clone` (a root path), so this one
     /// store serves every run and both reading routes, and a stored
@@ -79,6 +168,8 @@ pub struct ServeParts {
     /// out, so a proxy does not close it. The binary hands 15 seconds;
     /// a test hands less.
     pub quiet_interval: Duration,
+    /// The host's door: cancel every run, end serving.
+    pub control: ServeControl,
 }
 
 /// Puts the agent of one run together, around the run's working
@@ -160,8 +251,47 @@ pub async fn serve(listener: tokio::net::TcpListener, parts: ServeParts) -> Resu
         token: parts.token,
         quiet_interval: parts.quiet_interval,
         runs: Mutex::new(HashMap::new()),
+        runs_open: Arc::clone(&parts.control.runs_open),
+        cancel_all: parts.control.cancel_all.subscribe(),
     });
-    axum::serve(listener, routes::router(state)).await?;
+    // The host's cancel-every-run request is applied here: each run
+    // in progress is marked and cancelled the way `/cancel` marks and
+    // cancels one. A request that lands mid-apply is folded into it —
+    // cancelling twice cancels once.
+    let applier_state = Arc::clone(&state);
+    let mut cancel_all = state.cancel_all.clone();
+    tokio::spawn(async move {
+        while cancel_all.changed().await.is_ok() {
+            // The marks go on and the handles come out under one hold
+            // of the lock; the cancels and the denies happen after it,
+            // so the future is one another thread can drive.
+            let (cancels, runs) = {
+                let mut runs = applier_state.runs.lock().expect("the runs lock holds");
+                let mut cancels = Vec::new();
+                for (run, entry) in runs.iter_mut() {
+                    entry.cancelled = true;
+                    cancels.push((run.clone(), entry.cancel.clone()));
+                }
+                (cancels, runs.keys().cloned().collect::<Vec<_>>())
+            };
+            for (_, cancel) in &cancels {
+                cancel.cancel();
+            }
+            for run in &runs {
+                let _denied = applier_state.deny_waiting_question(run).await;
+            }
+        }
+    });
+    let server = axum::serve(listener, routes::router(state));
+    // Serving ends when the listener is done, or when the host stops
+    // it (the first Ctrl-C of `omatik serve`, after every run has
+    // ended within its bound).
+    tokio::select! {
+        done = server => {
+            done?;
+        }
+        _ = parts.control.wait_for_stop() => {}
+    }
     Ok(())
 }
 
@@ -184,6 +314,13 @@ struct Inner {
     /// Every run in progress, held under the id the server made for
     /// it, from before its first event to its end.
     runs: Mutex<HashMap<String, ActiveRun>>,
+    /// How many runs are in progress, shared with the host's control:
+    /// one added when a run's task is spawned, one taken when it has
+    /// ended, whatever its end.
+    runs_open: Arc<AtomicUsize>,
+    /// The cancel-every-run request the host holds the other end of;
+    /// the server applies it in its applier task.
+    cancel_all: watch::Receiver<bool>,
 }
 
 /// One run in progress, held under its id from before its first event
@@ -306,6 +443,10 @@ pub(crate) const QUESTION_WAIT: Duration = Duration::from_secs(1);
 
 /// How long one poll of the mailbox rests before it looks again.
 const QUESTION_POLL: Duration = Duration::from_millis(10);
+
+/// How long one poll for the last run to end rests before it looks
+/// again.
+const POLL_FOR_RUNS: Duration = Duration::from_millis(100);
 
 impl Inner {
     /// Marks the run's listener gone: no question asked from here on
@@ -526,6 +667,7 @@ mod tests {
                 builder: Box::new(NoBuilder),
                 token: token.map(str::to_owned),
                 quiet_interval: QUIET,
+                control: crate::ServeControl::new(),
             },
         ));
         Running {
@@ -652,6 +794,8 @@ mod tests {
             token: None,
             quiet_interval: QUIET,
             runs: std::sync::Mutex::new(std::collections::HashMap::new()),
+            runs_open: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            cancel_all: crate::ServeControl::new().subscribe_cancel_all(),
         })
     }
 

@@ -223,6 +223,7 @@ async fn start_with_parts(
             builder,
             token,
             quiet_interval: QUIET,
+            control: crate::ServeControl::new(),
         },
     ));
     World {

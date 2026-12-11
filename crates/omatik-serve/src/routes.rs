@@ -17,6 +17,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use axum::Router;
 use axum::extract::{DefaultBodyLimit, FromRequest, Path, Request, State};
@@ -212,7 +213,10 @@ async fn start_run(State(state): State<Arc<Inner>>, Body(body): Body<RunBody>) -
     // The run stands alone: its own question, its own cancel handle,
     // its own stream; any number can be active at once. When it is
     // over, it is not held under its id any more, so `/answer` and
-    // `/cancel` for it find nothing.
+    // `/cancel` for it find nothing. The counter of runs in progress
+    // is taken down with the entry, so the host's Ctrl-C knows when
+    // the last has ended.
+    state.runs_open.fetch_add(1, Ordering::SeqCst);
     let runs = Arc::clone(&state);
     let run_id = run.clone();
     tokio::spawn(async move {
@@ -221,6 +225,7 @@ async fn start_run(State(state): State<Arc<Inner>>, Body(body): Body<RunBody>) -
             .lock()
             .expect("the runs lock holds")
             .remove(run_id.as_str());
+        runs.runs_open.fetch_sub(1, Ordering::SeqCst);
     });
     (
         StatusCode::OK,

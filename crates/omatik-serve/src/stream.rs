@@ -361,6 +361,8 @@ mod tests {
             token: None,
             quiet_interval: Duration::from_millis(30),
             runs: std::sync::Mutex::new(std::collections::HashMap::new()),
+            runs_open: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            cancel_all: crate::ServeControl::new().subscribe_cancel_all(),
         })
     }
 
