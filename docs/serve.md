@@ -48,7 +48,8 @@ to whatever reaches the address it listens on — which on the loopback
 address means the programs of one user only.
 
 A token given on the command line is in the list of processes, where
-other programs can read it while the server runs: measured on macOS,
+other programs can read it while the server runs: measured on one
+Mac (macOS 26.6),
 `ps -o args=` shows a command's arguments, and neither `ps -E` nor
 the kernel's process arguments hand out a process's environment. So
 setting the variable is the safer of the two: a token from the
@@ -57,8 +58,8 @@ masked in everything a run writes. On Linux nothing was measured; the
 reading is that the same user can read a process's environment
 through `/proc/<pid>/environ`, and any user its command line through
 `/proc/<pid>/cmdline`, unless the mount hides it. The token stands
-between the network and the machine; on macOS as measured it does not
-reach a run from the process list, and on Linux, as read, it can.
+between the network and the machine; on one Mac as measured it does
+not reach a run from the process list, and on Linux, as read, it can.
 
 ```
 OMATIK_SERVE_TOKEN=$(openssl rand -hex 32) omatik serve --addr 0.0.0.0:8931
