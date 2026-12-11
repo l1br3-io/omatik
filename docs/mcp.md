@@ -94,10 +94,13 @@ A server that would not start — its command cannot run, it leaves
 before the handshake, or it never answers within the 30 seconds —
 does not fail the run. One `error` event that is not fatal is written
 into the run's events (`fatal: false`), naming the server, and the
-run goes on with the tools that did come up: the model is told the
-server is not there, and answers from what it knows. The same holds
-in the middle of a call: a server that leaves while a call waits ends
-that call with an error in the `tool.result`.
+run goes on with the tools that did come up: the model's list holds
+only those. Nothing else is told of the server that failed — no word
+of it enters the conversation — and a call to the tool of a server
+that did not come up comes back to the model as the error
+`no server offers the tool `<name>``. The same holds in the middle of
+a call: a server that leaves while a call waits ends that call with
+an error in the `tool.result`.
 
 ## What a server's answer becomes
 
