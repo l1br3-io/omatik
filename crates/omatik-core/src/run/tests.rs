@@ -151,6 +151,30 @@ fn assert_lines_match(events: &[Event], golden: &str) {
     );
 }
 
+/// A random run id is 32 lower-case hex characters, and the way back
+/// through `from_text` gives the same id. Two of them differ.
+#[test]
+fn a_random_run_id_is_lower_case_hex_and_two_of_them_differ() {
+    let first = RunId::random();
+    let second = RunId::random();
+
+    assert_ne!(first, second, "two random ids differ");
+    for id in [&first, &second] {
+        let text = id.as_str();
+        assert_eq!(text.len(), 32, "an id is 32 characters long");
+        assert!(
+            text.bytes()
+                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()),
+            "an id is lower-case hex"
+        );
+        assert_eq!(
+            RunId::from_text(text).as_ref(),
+            Some(id),
+            "the way back through `from_text` gives the same id"
+        );
+    }
+}
+
 /// Case 1, a plain answer: the events equal the golden file, line for
 /// line.
 #[test]
