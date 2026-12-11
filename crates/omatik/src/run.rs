@@ -175,7 +175,14 @@ pub fn run(
             )),
             Mode::Json => Box::new(crate::output::JsonSink::new(std::io::stdout())),
         };
-        assemble(&resolved, file_text.as_ref(), sink, environment, &run_id)?
+        assemble(
+            &resolved,
+            file_text.as_ref(),
+            sink,
+            environment,
+            &run_id,
+            &[],
+        )?
     };
     let (conversation, resumed) = resumed
         .map(|(id, conversation)| (conversation, Some(id)))

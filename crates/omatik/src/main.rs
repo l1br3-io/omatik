@@ -97,6 +97,20 @@ enum Command {
         #[arg(long, value_name = "DIR")]
         cwd: Option<PathBuf>,
     },
+    /// Start the server other programs drive: runs are started over
+    /// HTTP, their events streamed back, their questions answered over
+    /// the same routes.
+    Serve {
+        /// The address to listen on. The loopback address by default:
+        /// an address others can reach needs a token.
+        #[arg(long, value_name = "ADDR", default_value = "127.0.0.1:8931")]
+        addr: String,
+        /// The token every request must carry. The environment value
+        /// OMATIK_SERVE_TOKEN when it is not given here; a long random
+        /// token is owed to any address that is not loopback.
+        #[arg(long, value_name = "TOKEN")]
+        token: Option<String>,
+    },
 }
 
 /// What `--format` names.
@@ -230,6 +244,17 @@ fn dispatch(args: Args, err_is_terminal: bool) -> anyhow::Result<ExitCode> {
                 &current_directory,
                 environment,
             )?)
+        }
+        Command::Serve { addr, token } => {
+            // The machine is read once, here: the environment is what
+            // each run's settings and the builder read for the run's
+            // own directory.
+            let (_serve_current_directory, serve_environment) = machine()?;
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .map_err(|error| anyhow::anyhow!("the runtime could not start: {error}"))?;
+            omatik::serve::command(addr, token, runtime, serve_environment)
         }
     }
 }

@@ -5,6 +5,7 @@ pub mod assemble;
 pub mod chat;
 pub mod output;
 pub mod run;
+pub mod serve;
 pub mod settings;
 
 pub mod prelude {

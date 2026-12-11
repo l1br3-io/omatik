@@ -553,6 +553,7 @@ impl Session {
                     sink,
                     self.environment.clone(),
                     &run_id,
+                    &[],
                 ) {
                     Ok(agent) => (agent, run_id),
                     Err(error) => {
@@ -829,6 +830,7 @@ pub fn serve(
         sink,
         environment.clone(),
         &run_id,
+        &[],
     )?;
 
     // The chain the flags ask for, read back the way `run` reads it
