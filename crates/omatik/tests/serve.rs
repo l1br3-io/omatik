@@ -895,3 +895,94 @@ fn find_the_plain_value(root: &Path, token: &str) -> Vec<std::path::PathBuf> {
     }
     found
 }
+
+/// Two runs in progress when the first Ctrl-C comes: both streams end
+/// with `run.completed` and status `stopped`, and the command exits
+/// 130 once the last has ended — every run, not one of them (fix
+/// round three).
+#[test]
+fn a_first_ctrl_c_cancels_two_runs_and_the_command_ends_130() {
+    let world = World::start();
+    // Two held answers, one per run: both runs are waiting on the
+    // model when the signal comes.
+    for _ in 0..2 {
+        world.model.script(ScriptedResponse {
+            before: Duration::from_secs(60),
+            abort: false,
+            status: 200,
+            headers: vec![("content-type".to_owned(), "text/event-stream".to_owned())],
+            body: vec![harness::Piece {
+                delay: Duration::ZERO,
+                bytes: b"data: {\"choices\":[{\"delta\":{\"content\":\"late\"}}]}\n\n".to_vec(),
+            }],
+        });
+    }
+    let mut child = world.serve(&[], &[]);
+    let lines = StderrLines::start(&mut child.child);
+    let address = listening_line(&lines);
+
+    let mut first = connect_client(address);
+    assert_eq!(
+        start_run(&mut first, None, r#"{"prompt":"one"}"#).status(),
+        200
+    );
+    let first_events = read_until_kind(&mut first, "run.started");
+    let run_one = first_events
+        .first()
+        .expect("run.started is first")
+        .json()
+        .get("run")
+        .and_then(serde_json::Value::as_str)
+        .expect("run.started names the run")
+        .to_owned();
+    let mut second = connect_client(address);
+    assert_eq!(
+        start_run(&mut second, None, r#"{"prompt":"two"}"#).status(),
+        200
+    );
+    let second_events = read_until_kind(&mut second, "run.started");
+    let run_two = second_events
+        .first()
+        .expect("run.started is first")
+        .json()
+        .get("run")
+        .and_then(serde_json::Value::as_str)
+        .expect("run.started names the run")
+        .to_owned();
+    assert_ne!(run_one, run_two, "two runs, each its own");
+
+    // The signal goes when the model has both requests, so both runs
+    // are in their steps when the cancel lands.
+    let deadline = Instant::now() + WAIT_BOUND;
+    while world.model.requests().len() < 2 {
+        assert!(
+            Instant::now() < deadline,
+            "the model never got both requests"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    assert_eq!(interrupt_and_wait(&mut child.child), 130);
+
+    for (name, client, own) in [
+        ("the first", &mut first, run_one.as_str()),
+        ("the second", &mut second, run_two.as_str()),
+    ] {
+        let events = read_to_end(client);
+        let completed = events
+            .last()
+            .unwrap_or_else(|| panic!("{name} run's stream ends with its end"));
+        assert_eq!(completed.event, "run.completed");
+        let body = completed.json();
+        assert_eq!(
+            body.get("status").and_then(serde_json::Value::as_str),
+            Some("stopped"),
+            "{name} run ended stopped: {body}"
+        );
+        assert_eq!(
+            body.get("run").and_then(serde_json::Value::as_str),
+            Some(own),
+            "{name} run's own end"
+        );
+    }
+}
