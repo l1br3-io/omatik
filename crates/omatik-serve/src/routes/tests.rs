@@ -1000,6 +1000,55 @@ fn wait_for_the_run_to_end(world: &World, run: &str) -> Vec<String> {
     }
 }
 
+/// The whole stream and the run's session file agree: the store's own
+/// read of the run holds the same events the stream carried, each
+/// once, in order, compared by the `seq` and the kind of each (fix
+/// round three). The first pair that disagrees names itself, and an
+/// event on one side only names the side that lost it or doubled it.
+fn the_stream_is_the_session(world: &World, run: &str, stream: &[Received]) {
+    let store = SessionStore::open(world.store.path()).expect("the store opens");
+    let stored = store
+        .read(run)
+        .expect("the run is read back from the store");
+    let on_the_stream: Vec<(u64, String)> = stream
+        .iter()
+        .map(|event| (event.id, event.event.clone()))
+        .collect();
+    let in_the_store: Vec<(u64, String)> = stored
+        .iter()
+        .map(|event| {
+            let line: Value =
+                serde_json::from_str(&event.to_line().expect("the event's line is written"))
+                    .expect("the event's line is JSON");
+            (
+                event.seq(),
+                line.get("kind")
+                    .and_then(Value::as_str)
+                    .expect("the line names its kind")
+                    .to_owned(),
+            )
+        })
+        .collect();
+    let count = on_the_stream.len().max(in_the_store.len());
+    for position in 0..count {
+        match (on_the_stream.get(position), in_the_store.get(position)) {
+            (Some(on_the_stream), Some(in_the_store)) => {
+                assert_eq!(
+                    on_the_stream, in_the_store,
+                    "event {position} disagrees: the stream and the session are not the same run"
+                );
+            }
+            (Some(extra), None) => {
+                panic!("the stream holds an event the session does not: {extra:?}")
+            }
+            (None, Some(missing)) => {
+                panic!("the session holds an event the stream does not: {missing:?}")
+            }
+            (None, None) => break,
+        }
+    }
+}
+
 /// `/cancel` during a long answer is 202, and the stream ends
 /// with `run.completed` and status `stopped`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1031,6 +1080,11 @@ async fn a_cancel_during_a_long_answer_is_202_and_the_stream_ends_stopped() {
         Some("stopped"),
         "the run ended stopped: {body}"
     );
+    // The whole stream, before the cancel and after it, is the run's
+    // session file: every event once, in order (fix round three).
+    let mut whole = events;
+    whole.extend(rest);
+    the_stream_is_the_session(&world, &run, &whole);
 }
 
 /// `/cancel` while a question waits: the question is denied, and
@@ -1071,6 +1125,11 @@ async fn a_cancel_while_a_question_waits_denies_it_and_the_run_ends_stopped() {
         Some("stopped"),
         "the run ends stopped"
     );
+    // The whole stream, before the cancel and after it, is the run's
+    // session file: every event once, in order (fix round three).
+    let mut whole = events;
+    whole.extend(rest);
+    the_stream_is_the_session(&world, &run, &whole);
 }
 
 /// A client that disconnects early does not stop the run: it ends
