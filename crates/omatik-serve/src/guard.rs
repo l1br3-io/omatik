@@ -139,7 +139,7 @@ pub(crate) fn host_is_loopback(host: Option<&str>) -> bool {
             _ => return false,
         }
     } else if let Some((name, port)) = host.rsplit_once(':')
-        && is_a_port(&format!(":{port}"))
+        && is_a_bare_port(port)
     {
         name
     } else {
@@ -148,13 +148,21 @@ pub(crate) fn host_is_loopback(host: Option<&str>) -> bool {
     name == "127.0.0.1" || name == "::1" || name.eq_ignore_ascii_case("localhost")
 }
 
-/// Whether the text is a port: a colon and digits, nothing else. An
-/// empty one (`:` alone) is not.
+/// Whether the text that follows a name is a port: a colon and
+/// digits, nothing else. An empty one (`:` alone) is not.
 fn is_a_port(after_name: &str) -> bool {
     match after_name.split_once(':') {
         Some(("", port)) => !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit()),
         _ => false,
     }
+}
+
+/// Whether the text is a port without its colon: digits, and not
+/// empty. The plain-name branch has already split the port off, so
+/// this takes it as it came and builds no string (the claim of
+/// `0d0fbd8`, made true here).
+fn is_a_bare_port(port: &str) -> bool {
+    !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 #[cfg(test)]
