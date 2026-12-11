@@ -111,14 +111,15 @@ impl Mcp {
 impl Drop for Mcp {
     fn drop(&mut self) {
         // However the run ended, every server's whole process group is
-        // killed at once, with SIGKILL, by the loop below. Nobody
-        // waits for a server to leave on its own, and rmcp's own
-        // cleanup of the running service is not waited for here (a
-        // drop cannot await): the kill is what stops the server, and
-        // the process it started.
-        let Ok(slots) = self.slots.lock() else {
-            return;
-        };
+        // killed at once, with SIGKILL: first by the loop below, at
+        // the drop of the piece, whoever else holds a server. If the
+        // lock is poisoned the loop is skipped, and every server is
+        // still killed — each one carries its own group guard
+        // (`connect.rs`'s `GroupOnDrop`), which kills when its last
+        // holder goes. Nobody waits for a server to leave on its own,
+        // and rmcp's own cleanup of the running service is not waited
+        // for here (a drop cannot await): the kill is what stops the
+        // server, and the process it started.
         for slot in slots.iter() {
             if let Some(pid) = slot.connected.pid() {
                 crate::connect::kill_group(Some(pid));
