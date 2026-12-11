@@ -120,6 +120,9 @@ impl Drop for Mcp {
         // and rmcp's own cleanup of the running service is not waited
         // for here (a drop cannot await): the kill is what stops the
         // server, and the process it started.
+        let Ok(slots) = self.slots.lock() else {
+            return;
+        };
         for slot in slots.iter() {
             if let Some(pid) = slot.connected.pid() {
                 crate::connect::kill_group(Some(pid));
