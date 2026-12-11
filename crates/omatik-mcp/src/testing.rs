@@ -102,7 +102,7 @@ mod tests {
     use std::sync::mpsc::{Receiver, TryRecvError, channel};
     use std::time::{Duration, Instant};
 
-    use crate::testdir::{EndByPid, TestDir};
+    use crate::testdir::{EndByGroup, EndByPid, TestDir};
 
     /// How long a test waits for one answer, at most. Long enough for
     /// a loaded machine; short enough that a wrong design fails
@@ -122,6 +122,8 @@ mod tests {
         /// file's path is the script's first argument, the mode its
         /// second.
         fn start(script: &std::path::Path, log: &std::path::Path, mode: &str) -> Self {
+            use std::os::unix::process::CommandExt;
+
             let mut child = Command::new("/bin/sh")
                 .arg(script)
                 .arg(log)
@@ -129,6 +131,10 @@ mod tests {
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::inherit())
+                // The fake leads a process group of its own, so the
+                // test's group guard ends it and everything it started
+                // together.
+                .process_group(0)
                 .spawn()
                 .expect("the fake server starts");
             let stdout = child
@@ -211,13 +217,16 @@ mod tests {
     }
 
     /// Starts the fake server in a fresh directory, and the guard that
-    /// ends it: the pid is known, so a failing assert leaves no server
-    /// behind.
-    fn started(dir: &TestDir, mode: &str) -> (FakeRun, EndByPid, std::path::PathBuf) {
+    /// ends it: the server leads a process group of its own, and the
+    /// guard kills that group by the server's own pid, made before any
+    /// assert of the test. A failing assert leaves no server behind,
+    /// and nothing the server started either - even a test that never
+    /// learned a sleeper's pid.
+    fn started(dir: &TestDir, mode: &str) -> (FakeRun, EndByGroup, std::path::PathBuf) {
         let script = dir.write("fake-mcp.sh", &super::script_text());
         let log = dir.file("requests.log");
         let run = FakeRun::start(&script, &log, mode);
-        let guard = EndByPid(run.pid());
+        let guard = EndByGroup(run.pid());
         (run, guard, log)
     }
 

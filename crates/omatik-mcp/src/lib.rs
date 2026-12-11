@@ -110,7 +110,7 @@ impl Drop for Mcp {
             return;
         };
         for slot in slots.iter() {
-            if let Some(pid) = slot.connected.pid {
+            if let Some(pid) = slot.connected.pid() {
                 crate::connect::kill_group(Some(pid));
             }
         }

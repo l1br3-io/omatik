@@ -137,3 +137,25 @@ impl Drop for EndByPid {
         }
     }
 }
+
+/// Ends the process group of the pid it was given, when it drops: a
+/// test that starts a server of its own leads it in a group (the
+/// server is spawned with `process_group(0)`), and the group's number
+/// is the server's pid. Everything the server started dies with it, a
+/// failing assert included, even where the test never learned the
+/// sleeper's own pid. The pid comes from the spawn, never from the
+/// text of `ps`.
+pub struct EndByGroup(pub i32);
+
+impl Drop for EndByGroup {
+    fn drop(&mut self) {
+        // The server leads the group, so the group's number is its
+        // pid; a negative pid names the group.
+        let group = self.0.wrapping_neg();
+        // SAFETY: ending this test's own server group by its number;
+        // SIGKILL writes nothing.
+        unsafe {
+            libc::kill(group, libc::SIGKILL);
+        }
+    }
+}

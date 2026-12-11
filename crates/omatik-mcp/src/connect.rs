@@ -66,16 +66,14 @@ pub enum ConnectError {
 }
 
 /// One server that answered the handshake and is ready to be asked.
-/// Dropping it kills its whole process group, however the run ended.
+/// Dropping it kills its whole process group, however the run ended:
+/// the guard is what kills.
 #[derive(Debug)]
 pub(crate) struct ConnectedServer {
     /// The running client, with the peer the handshake produced.
     service: rmcp::service::RunningService<RoleClient, OmatikClient>,
-    /// The process id of the process omatik started, taken at spawn.
-    /// The server leads a process group of its own, so this number
-    /// names the group. `None` once the group was killed, so a late
-    /// drop never signals a reused pid.
-    pub(crate) pid: Option<i32>,
+    /// The guard that ends the group whenever this value goes.
+    group: GroupOnDrop,
 }
 
 /// The client omatik is, as the handshake tells it to the server: the
@@ -148,6 +146,31 @@ pub(crate) fn kill_group(pid: Option<i32>) {
     }
 }
 
+/// Ends the server's process group the moment the last holder of the
+/// server goes: a handshake dropped before it ends, a connected server
+/// dropped mid-run, the end of the run. It kills at once, with no
+/// runtime and no awaiting: rmcp's own cleanup on a drop is a kill it
+/// schedules on the runtime, and it reaches the one process omatik
+/// started only; with no runtime left to run it, nothing is killed.
+///
+/// The shape is the hooks crate's `GroupOnDrop`
+/// (`crates/omatik-hooks/src/run.rs`), which is itself the second copy
+/// of the one in the shell tool (`crates/omatik-tools/src/shell.rs`).
+#[derive(Debug)]
+struct GroupOnDrop {
+    /// The process id of the process omatik started, taken at spawn;
+    /// the group's number, the leader included. `None` for a server
+    /// over HTTP: no process was started, so there is no group, and a
+    /// drop kills nothing - a stop closes the connection.
+    pid: Option<i32>,
+}
+
+impl Drop for GroupOnDrop {
+    fn drop(&mut self) {
+        kill_group(self.pid);
+    }
+}
+
 impl ConnectedServer {
     /// The peer of the running client: the asks (`tools/list`,
     /// `tools/call`) go through it.
@@ -155,28 +178,31 @@ impl ConnectedServer {
         self.service.peer()
     }
 
+    /// The process id of the process omatik started, while the server
+    /// lives. The server leads a process group of its own, so the
+    /// number names the group. `None` for a server over HTTP.
+    pub(crate) fn pid(&self) -> Option<i32> {
+        self.group.pid
+    }
+
     /// Stops the server: its whole process group is killed at once,
-    /// and rmcp's own cleanup is waited for within a bound, which
-    /// reaps the process omatik started. rmcp's own stop alone would
-    /// end that one process only, and wait up to six seconds for it.
+    /// before the close, and rmcp's own cleanup is waited for within a
+    /// bound, which reaps the process omatik started. rmcp's own stop
+    /// alone would end that one process only, and wait up to six
+    /// seconds for it.
     pub(crate) async fn stop(mut self) {
-        if let Some(pid) = self.pid.take() {
-            kill_group(Some(pid));
-        }
+        kill_group(self.group.pid);
         // The group is already gone, so rmcp's close returns at once;
         // the bound is the guard for a cleanup that hangs. The result
-        // is not ours to keep: the kill above is what stops the
+        // is not ours to keep: the kill before it is what stops the
         // server.
-        let _ = tokio::time::timeout(STOP_WAIT, self.service.close()).await;
-    }
-}
-
-impl Drop for ConnectedServer {
-    fn drop(&mut self) {
-        // However the run ended - a piece dropped mid-run, an error on
-        // the way - the group goes with it.
-        if let Some(pid) = self.pid.take() {
-            kill_group(Some(pid));
+        let closed = tokio::time::timeout(STOP_WAIT, self.service.close()).await;
+        // The close ended: the child is reaped. The guard is armed off,
+        // so its drop never signals a group whose number another
+        // process may hold by then. A close that hung leaves the guard
+        // armed, and its drop signals once more.
+        if let Ok(Ok(_)) = closed {
+            self.group.pid = None;
         }
     }
 }
@@ -225,20 +251,22 @@ async fn connect_child(
     })?;
     // The server leads a process group of its own (`build_command`
     // made it so), so this number names the group, the leader
-    // included.
-    let pid = transport.id().and_then(|pid| i32::try_from(pid).ok());
+    // included. The guard made here covers every path from here on:
+    // the handshake at its limit, a handshake that fails, a server
+    // dropped mid-run, the end of the run.
+    let group = GroupOnDrop {
+        pid: transport.id().and_then(|pid| i32::try_from(pid).ok()),
+    };
     let service = match tokio::time::timeout(limit, serve_client(OmatikClient, transport)).await {
         Err(_limit_over) => {
             // The handshake future was dropped, which closes the
-            // server's input; the kill makes sure of the group.
-            kill_group(pid);
+            // server's input; the guard is what kills the group.
             return Err(ConnectError::Timeout {
                 server: name,
                 limit,
             });
         }
         Ok(Err(error)) => {
-            kill_group(pid);
             return Err(ConnectError::Handshake {
                 server: name,
                 cause: error.to_string(),
@@ -246,7 +274,7 @@ async fn connect_child(
         }
         Ok(Ok(service)) => service,
     };
-    Ok(ConnectedServer { service, pid })
+    Ok(ConnectedServer { service, group })
 }
 
 /// Reaches a server of the table over the streamable HTTP transport,
@@ -285,9 +313,12 @@ async fn connect_http(server: &Server, limit: Duration) -> Result<ConnectedServe
         }
         Ok(Ok(service)) => service,
     };
-    // No process was started, so there is no group to kill: a stop
-    // closes the connection.
-    Ok(ConnectedServer { service, pid: None })
+    // No process was started, so the guard holds no pid: a drop kills
+    // nothing, and a stop closes the connection.
+    Ok(ConnectedServer {
+        service,
+        group: GroupOnDrop { pid: None },
+    })
 }
 
 /// Lists the tools a connected server offers, within the limit, and
@@ -361,7 +392,7 @@ mod tests {
         .expect("the server answers");
         // The pid the connect call took at spawn, and the guard that
         // ends the process by it if any assert fails on the way.
-        let pid = connected.pid.expect("the server's pid is known");
+        let pid = connected.pid().expect("the server's pid is known");
         let _ends_it = EndByPid(pid);
         crate::testdir::block_on(connected.stop());
         // Gone: kill with signal 0 asks whether it is there, and the
@@ -819,6 +850,196 @@ mod tests {
             std::fs::canonicalize(&where_it_ran).expect("the server's directory resolves"),
             std::fs::canonicalize(dir.path()).expect("the test's directory resolves"),
             "the server ran in the directory handed in, not omatik's own"
+        );
+    }
+
+    /// A script of a test's own, for the two tests of a handshake
+    /// that never answers: it writes its own process id as the log's
+    /// first line and the sleeper's as the second, then reads its
+    /// standard input and never answers anything. Written here, not a
+    /// mode of the fake: the smaller change, and the two tests need
+    /// both pids, which no mode of the fake writes.
+    fn a_silent_script(dir: &TestDir) -> (std::path::PathBuf, std::path::PathBuf) {
+        let log = dir.file("hold.log");
+        let script = dir.write(
+            "hold.sh",
+            &format!(
+                "#!/bin/sh\necho $$ >> \"{}\"\n/bin/sleep 3000 &\necho $! >> \"{}\"\ncat > /dev/null\n",
+                log.display(),
+                log.display()
+            ),
+        );
+        (script, log)
+    }
+
+    /// A server of the script of a test's own.
+    fn a_silent_server(dir: &TestDir) -> crate::config::Server {
+        let (script, log) = a_silent_script(dir);
+        let text = format!(
+            "[[mcp.servers]]\nname = \"hold\"\ncommand = \"/bin/sh\"\nargs = [{script:?}, {log:?}]\n",
+            script = script.display(),
+            log = log.display(),
+        );
+        ServerList::parse(&text)
+            .expect("the server parses")
+            .servers()
+            .first()
+            .expect("the one server")
+            .clone()
+    }
+
+    /// Whether the process is gone, waited for with a bound: kill
+    /// with signal 0 asks whether it is there, and the answer is no
+    /// once a process is reaped. A sleeper of a killed group is
+    /// another parent's to reap, so it goes; a leader of our own dies
+    /// to a zombie until someone reaps it, and the two tests of the
+    /// dropped handshake ask the system for it where it stands.
+    fn gone_within(pid: i32, bound: std::time::Duration) -> bool {
+        let started = std::time::Instant::now();
+        while started.elapsed() < bound {
+            // SAFETY: asking the system whether process `pid` exists;
+            // signal 0 changes nothing.
+            if unsafe { libc::kill(pid, 0) } != 0 {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        false
+    }
+
+    /// A handshake that ends at its limit stops the server and what it
+    /// started: the group is killed on that branch, and the sleeper's
+    /// pid comes from the log, never from the text of `ps`.
+    #[test]
+    fn a_handshake_at_its_limit_ends_the_server_and_what_it_started() {
+        let dir = TestDir::new();
+        let server = a_silent_server(&dir);
+        let error = crate::testdir::block_on(crate::connect::connect(
+            &server,
+            &[],
+            Duration::from_secs(1),
+            dir.path(),
+        ))
+        .expect_err("no answer is a problem");
+        // The guards are made as soon as the pids are read, before any
+        // assert that can fail: whatever fails, they end.
+        let log = dir.file("hold.log");
+        let started = std::time::Instant::now();
+        let mut pids = None;
+        while started.elapsed() < TEST_BOUND {
+            if let Ok(written) = std::fs::read_to_string(&log) {
+                let lines: Vec<&str> = written.lines().collect();
+                if lines.len() >= 2 {
+                    let server_pid: i32 = lines
+                        .first()
+                        .copied()
+                        .unwrap_or_default()
+                        .trim()
+                        .parse()
+                        .expect("the server's pid");
+                    let sleeper: i32 = lines
+                        .get(1)
+                        .copied()
+                        .unwrap_or_default()
+                        .trim()
+                        .parse()
+                        .expect("the sleeper's pid");
+                    pids = Some((server_pid, sleeper));
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let (server_pid, sleeper) = pids.expect("both pids are written");
+        let _ends_the_server = EndByPid(server_pid);
+        let _ends_the_sleeper = EndByPid(sleeper);
+        assert!(
+            matches!(error, super::ConnectError::Timeout { .. }),
+            "the limit ended the handshake: {error}"
+        );
+        assert!(
+            gone_within(sleeper, Duration::from_secs(10)),
+            "the sleeper is gone with the group"
+        );
+    }
+
+    /// A handshake dropped before it ends stops the server and what it
+    /// started, with no runtime left to run anything: the guard kills
+    /// the group the moment the handshake's value goes. The server's
+    /// own pid is the log's first line, the sleeper's the second; both
+    /// come from the log, never from the text of `ps`.
+    #[test]
+    fn a_handshake_dropped_before_its_end_ends_the_server_and_what_it_started() {
+        let dir = TestDir::new();
+        let server = a_silent_server(&dir);
+        let log = dir.file("hold.log");
+        let outcome = crate::testdir::block_on(async {
+            // Pinned in a box, so the drop below drops the handshake
+            // itself: dropping a pin drops nothing.
+            let mut connect_future = Box::pin(crate::connect::connect(
+                &server,
+                &[],
+                Duration::from_secs(60),
+                dir.path(),
+            ));
+            // The handshake runs while the log is read: it must not
+            // end before its time.
+            let mut pids = None;
+            let started = std::time::Instant::now();
+            while started.elapsed() < TEST_BOUND {
+                if let Ok(written) = std::fs::read_to_string(&log) {
+                    let lines: Vec<&str> = written.lines().collect();
+                    if lines.len() >= 2 {
+                        let server_pid: i32 = lines
+                            .first()
+                            .copied()
+                            .unwrap_or_default()
+                            .trim()
+                            .parse()
+                            .expect("the server's pid");
+                        let sleeper: i32 = lines
+                            .get(1)
+                            .copied()
+                            .unwrap_or_default()
+                            .trim()
+                            .parse()
+                            .expect("the sleeper's pid");
+                        pids = Some((server_pid, sleeper));
+                        break;
+                    }
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+                    ended = &mut connect_future => {
+                        panic!("the handshake ended before its limit: {ended:?}");
+                    }
+                }
+            }
+            let (server_pid, sleeper) = pids.expect("both pids are written");
+            // The guards are made before the drop and before any
+            // assert that can fail: whatever fails, they end.
+            let _ends_the_server = EndByPid(server_pid);
+            let _ends_the_sleeper = EndByPid(sleeper);
+            drop(connect_future);
+            // The sleeper is another parent's to reap, so its death is
+            // seen. The leader is this test process's own child, and
+            // nobody is left to reap it: a wait without hanging says
+            // whether the kill landed - the pid comes back reaped, or
+            // it was not a child to wait for, or it still runs.
+            let sleeper_gone =
+                std::thread::spawn(move || gone_within(sleeper, Duration::from_secs(10)))
+                    .join()
+                    .expect("the wait ends");
+            let mut status = 0;
+            // SAFETY: waiting for this test's own child without
+            // hanging; only that child's end is taken.
+            let leader = unsafe { libc::waitpid(server_pid, &mut status, libc::WNOHANG) };
+            (sleeper_gone, leader)
+        });
+        assert!(outcome.0, "the sleeper is gone with the group");
+        assert_ne!(
+            outcome.1, 0,
+            "the server's process is dead, not still running"
         );
     }
 

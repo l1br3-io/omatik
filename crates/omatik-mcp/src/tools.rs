@@ -389,9 +389,9 @@ mod tests {
         let dir = TestDir::new();
         let specs: Vec<ToolSpec> = a_runtime().block_on(async {
             let first = connected(&dir, "docs", "none").await;
-            let first_guard = EndByPid(first.pid.expect("the pid is known"));
+            let first_guard = EndByPid(first.pid().expect("the pid is known"));
             let second = connected(&dir, "remote", "none").await;
-            let second_guard = EndByPid(second.pid.expect("the pid is known"));
+            let second_guard = EndByPid(second.pid().expect("the pid is known"));
             let mut all = crate::connect::list_tools(&first, "docs", Duration::from_secs(5))
                 .await
                 .expect("the first listing");
@@ -443,7 +443,7 @@ mod tests {
         let dir = TestDir::new();
         let specs = a_runtime().block_on(async {
             let server = connected(&dir, "docs", "none").await;
-            let guard = EndByPid(server.pid.expect("the pid is known"));
+            let guard = EndByPid(server.pid().expect("the pid is known"));
             let specs = crate::connect::list_tools(&server, "docs", Duration::from_secs(5))
                 .await
                 .expect("the listing");
@@ -507,7 +507,7 @@ mod tests {
         let dir = TestDir::new();
         let outcome = a_runtime().block_on(async {
             let server = connected(&dir, "docs", "none").await;
-            let guard = EndByPid(server.pid.expect("the pid is known"));
+            let guard = EndByPid(server.pid().expect("the pid is known"));
             let mut arguments = serde_json::Map::new();
             arguments.insert(
                 String::from("query"),
@@ -537,7 +537,7 @@ mod tests {
         let dir = TestDir::new();
         let outcome = a_runtime().block_on(async {
             let server = connected(&dir, "docs", "image").await;
-            let guard = EndByPid(server.pid.expect("the pid is known"));
+            let guard = EndByPid(server.pid().expect("the pid is known"));
             let outcome = super::call_tool(
                 &server,
                 "search",
@@ -590,7 +590,7 @@ mod tests {
         let dir = TestDir::new();
         let outcome = a_runtime().block_on(async {
             let server = connected(&dir, "docs", "big").await;
-            let guard = EndByPid(server.pid.expect("the pid is known"));
+            let guard = EndByPid(server.pid().expect("the pid is known"));
             let outcome = super::call_tool(
                 &server,
                 "search",
@@ -620,7 +620,7 @@ mod tests {
         let dir = TestDir::new();
         let outcome = a_runtime().block_on(async {
             let server = connected(&dir, "docs", "slow").await;
-            let guard = EndByPid(server.pid.expect("the pid is known"));
+            let guard = EndByPid(server.pid().expect("the pid is known"));
             let outcome = super::call_tool(
                 &server,
                 "search",
@@ -654,7 +654,7 @@ mod tests {
         let started = std::time::Instant::now();
         let outcome = a_runtime().block_on(async {
             let server = connected(&dir, "docs", "slow").await;
-            let guard = EndByPid(server.pid.expect("the pid is known"));
+            let guard = EndByPid(server.pid().expect("the pid is known"));
             let outcome = super::call_tool(
                 &server,
                 "search",
