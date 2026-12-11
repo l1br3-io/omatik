@@ -162,6 +162,21 @@ impl Client {
         self.read_head()
     }
 
+    /// Whether the server ended the connection: the next read on the
+    /// same socket ends at once, with an end of the connection or a
+    /// reset. A read that waits for its bound is a server that kept
+    /// the connection open. A test that read an answer naming
+    /// `connection: close` asserts this.
+    pub fn server_ended(&mut self) -> bool {
+        match self.send_raw("GET /v1/runs HTTP/1.1\r\nhost: 127.0.0.1\r\n\r\n") {
+            Err(error) => matches!(
+                error.kind(),
+                io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset
+            ),
+            Ok(_) => false,
+        }
+    }
+
     /// Reads the head: the status line, then the headers up to the
     /// empty line, and takes the body's framing from them.
     fn read_head(&mut self) -> io::Result<Head> {

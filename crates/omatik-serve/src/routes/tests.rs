@@ -1407,7 +1407,7 @@ async fn a_body_over_1_mib_is_413() {
     );
     let _ = client.body_bytes().expect("the refusal's body is read");
     assert!(
-        the_server_ended(&mut client),
+        client.server_ended(),
         "the connection ended after the answer"
     );
     // The next request goes on a connection of its own: the 413 is
@@ -1425,19 +1425,6 @@ async fn a_body_over_1_mib_is_413() {
         .request("POST", "/v1/runs", None, Some(&under), None)
         .expect("the head is read");
     assert_eq!(head.status(), 200, "exactly at the limit is taken");
-}
-
-/// The next read on a socket the server has ended: an end of the
-/// connection or a reset, at once. A read that waits for its bound
-/// is a server that kept the connection open.
-fn the_server_ended(client: &mut Client) -> bool {
-    match client.send_raw("GET /v1/runs HTTP/1.1\r\nhost: 127.0.0.1\r\n\r\n") {
-        Err(error) => matches!(
-            error.kind(),
-            io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset
-        ),
-        Ok(_) => false,
-    }
 }
 
 /// A body whose content type is not JSON is 415, as axum gives

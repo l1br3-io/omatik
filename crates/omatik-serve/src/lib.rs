@@ -857,19 +857,6 @@ mod tests {
         assert_eq!(head.status(), 200);
     }
 
-    /// The next read on a socket the server has ended: the read ends
-    /// at once, with an end of the connection or a reset. A read that
-    /// waits for its bound is a server that kept the connection open.
-    fn the_server_ended(client: &mut Client) -> bool {
-        match client.send_raw("GET /v1/runs HTTP/1.1\r\nhost: 127.0.0.1\r\n\r\n") {
-            Err(error) => matches!(
-                error.kind(),
-                std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
-            ),
-            Ok(_) => false,
-        }
-    }
-
     /// A 401 is written before the request's body is read: the server
     /// stops reading and ends the connection after the answer, and
     /// the head says so, so a client sends its next request on a
@@ -889,7 +876,7 @@ mod tests {
         );
         let _ = client.body_bytes().expect("the refusal's body is read");
         assert!(
-            the_server_ended(&mut client),
+            client.server_ended(),
             "the connection ended after the answer"
         );
     }
@@ -917,7 +904,7 @@ mod tests {
         );
         let _ = client.body_bytes().expect("the refusal's body is read");
         assert!(
-            the_server_ended(&mut client),
+            client.server_ended(),
             "the connection ended after the answer"
         );
     }
