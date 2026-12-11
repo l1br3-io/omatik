@@ -240,13 +240,18 @@ impl Drop for KillOnDrop {
 }
 
 /// Whether the process is there: asked by signal 0, which changes
-/// nothing. A child the test's own process spawned still answers as a
-/// zombie until its runtime reaps it, so a gone check that looks at
-/// such a child waits on the runtime that owns it.
+/// nothing. Its output goes nowhere, the way the kill guard's does: a
+/// pid that is gone makes `kill` say so, and the answer the test reads
+/// is the exit status, not the words. A child the test's own process
+/// spawned still answers as a zombie until its runtime reaps it, so a
+/// gone check that looks at such a child waits on the runtime that
+/// owns it.
 #[cfg(feature = "mcp")]
 pub fn a_process_is_alive(pid: i32) -> bool {
     std::process::Command::new("/bin/kill")
         .args(["-0", &pid.to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .status()
         .is_ok_and(|status| status.success())
 }
