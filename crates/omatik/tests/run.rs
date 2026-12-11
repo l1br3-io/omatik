@@ -194,7 +194,10 @@ fn json_mode_equals_the_session_file_and_the_golden_file() {
 /// ignored, with its one line on standard error: in JSON mode, with
 /// the exit code 0 and every line of standard output an event, the
 /// line is standard error's whole content; in text mode it comes
-/// before the counts.
+/// before the counts. The light build is the one build with the
+/// warning to write, so this test runs only by hand, with
+/// `--no-default-features`.
+#[cfg(not(feature = "mcp"))]
 #[test]
 fn an_ignored_table_is_one_line_on_standard_error_in_both_modes() {
     let world = sandbox();
@@ -256,6 +259,76 @@ fn an_ignored_table_is_one_line_on_standard_error_in_both_modes() {
     assert!(
         stderr.starts_with(warning),
         "the line comes before everything else: {stderr:?}"
+    );
+    assert!(
+        stderr.ends_with("tokens: in 1304, out 150\n"),
+        "the counts are last: {stderr:?}"
+    );
+}
+
+/// In a build that knows the servers, a `[mcp]` table is known and
+/// gives no line: in both modes the exit code is 0, standard error is
+/// empty, and in JSON mode every line of standard output is an event.
+#[cfg(feature = "mcp")]
+#[test]
+fn an_mcp_table_gives_no_line_in_run_in_both_modes() {
+    let world = sandbox();
+    std::fs::write(world.work.join("omatik.toml"), "[mcp]\nanswer = \"x\"\n")
+        .expect("the test's omatik.toml is written");
+
+    let server = start_server();
+    server.script(text_stream("All done."));
+    let outcome = run_binary(
+        &[
+            "run",
+            "--format",
+            "json",
+            "--model",
+            "test-model",
+            "--base-url",
+            &server_url(&server),
+            "Say hello.",
+        ],
+        &[],
+        &world.work,
+        &world.home,
+        b"",
+    );
+
+    assert_eq!(outcome.code, 0, "the run completed: {:?}", outcome.stderr);
+    assert!(
+        outcome.stderr.is_empty(),
+        "standard error holds nothing: {:?}",
+        String::from_utf8_lossy(&outcome.stderr)
+    );
+    let stdout = String::from_utf8(outcome.stdout).expect("the events are text");
+    for line in stdout.lines() {
+        serde_json::from_str::<serde_json::Value>(line).expect("every line is an event");
+    }
+
+    // Text mode: the same silence on standard error.
+    let server = start_server();
+    server.script(text_stream("All done."));
+    let outcome = run_binary(
+        &[
+            "run",
+            "--model",
+            "test-model",
+            "--base-url",
+            &server_url(&server),
+            "Say hello.",
+        ],
+        &[],
+        &world.work,
+        &world.home,
+        b"",
+    );
+
+    assert_eq!(outcome.code, 0, "the run completed: {:?}", outcome.stderr);
+    let stderr = String::from_utf8(outcome.stderr).expect("standard error is text");
+    assert!(
+        !stderr.contains("mcp"),
+        "no line names the mcp table: {stderr:?}"
     );
     assert!(
         stderr.ends_with("tokens: in 1304, out 150\n"),
