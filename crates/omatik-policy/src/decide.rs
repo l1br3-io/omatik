@@ -976,6 +976,40 @@ mod tests {
         );
     }
 
+    /// A link whose target is not valid UTF-8 cannot be followed: it is
+    /// judged by its own name in its folder, and where it leads is not
+    /// looked at.
+    #[test]
+    #[cfg(unix)]
+    fn a_link_whose_target_is_not_utf8_is_judged_by_its_own_name() {
+        // The link's target is bytes that are not UTF-8, and it leads
+        // into the folder the rules deny. Such a name cannot be a file
+        // or a folder on this disk, so the link's target is not there.
+        // `followed_link` reads a target as UTF-8 or not at all, so this
+        // one is cut away like a name that is not there: the real path
+        // is the working directory's, with the link's own name on it.
+        let dir = TestDir::new();
+        let policy = dangling_round(&dir);
+        use std::os::unix::ffi::OsStrExt as _;
+        let target = std::path::PathBuf::from(std::ffi::OsStr::from_bytes(b"../out7/vi\xffctim"));
+        let odd = dir.file("wd7").join("odd");
+        std::os::unix::fs::symlink(&target, &odd).expect("the link is made");
+        let real_wd =
+            std::fs::canonicalize(dir.file("wd7")).expect("the working directory is real");
+        assert_eq!(
+            real_path_text(odd.to_str().expect("a text path"), "/"),
+            Some(format!("{}/odd", real_wd.to_str().expect("a text path"))),
+            "the real path of the working directory, with the link's own name on it"
+        );
+        assert_eq!(
+            policy.decide(&call("write_file", &[("path", "odd")]), false),
+            Decision::Allow {
+                allowed_by: AllowedBy::Rule
+            },
+            "judged by the rule of the working directory, as a link whose target is not there"
+        );
+    }
+
     /// The round of a link: a working directory, a folder outside it
     /// holding a deeper folder, and the working directory's link
     /// pointing at that deeper folder — so a `..` from behind the link
