@@ -14,7 +14,10 @@
 //! seconds. `big`: a call answers with a text far over the bound of
 //! question 62 in `SPEC-mcp.md`. `child`: before it answers anything,
 //! it starts a `sleep` that would run for a long time, and writes that
-//! process's id to the log file on a line of its own.
+//! process's id to the log file on a line of its own. `where`: it
+//! writes the directory it runs in first in the log. `env`: it writes
+//! the names of its variables first in the log. `die`: it answers the
+//! handshake and leaves at the call.
 //!
 //! It talks to nothing but the test that started it: no port is
 //! opened, and its answers are fixed words.
@@ -26,7 +29,7 @@ pub fn script_text() -> String {
 # The fake MCP server of the omatik-mcp tests. The first argument is
 # the log file, where every request is appended; the second chooses how
 # it behaves: nothing, exit, silent, image, slow, big, child, where,
-# env.
+# env, die.
 log="$1"
 mode="${2:-}"
 
@@ -67,6 +70,11 @@ while IFS= read -r line; do
     case "$mode" in
     slow)
       sleep 2
+      ;;
+    die)
+      # The server leaves in the middle of a call: the connection ends
+      # with nothing back.
+      exit 0
       ;;
     esac
     case "$mode" in
@@ -511,5 +519,57 @@ mod tests {
         let sleeper: i32 = pid_line.trim().parse().expect("a process id");
         let _ends_the_sleeper = EndByPid(sleeper);
         drop(guard);
+    }
+
+    /// The group guard reaches what the server left, where a guard
+    /// that kills by one pid does not: a `sleep` of the script's own
+    /// survives the script's death, and dies with the group's kill.
+    /// The pids come from the spawn and the log, never from `ps`.
+    #[test]
+    fn the_group_guard_reaches_a_sleep_a_pid_kill_misses() {
+        let dir = TestDir::new();
+        let (mut run, _guard, log) = started(&dir, "child");
+        let started = Instant::now();
+        let mut pid_line = None;
+        while started.elapsed() < ANSWER_BOUND {
+            if let Ok(written) = std::fs::read_to_string(&log)
+                && let Some(line) = written.lines().next()
+            {
+                pid_line = Some(line.to_owned());
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let sleeper: i32 = pid_line
+            .expect("the sleeper's process id is written")
+            .trim()
+            .parse()
+            .expect("a process id");
+        let script_pid = run.pid();
+        // A guard that kills by one pid: the script dies, its sleep
+        // does not.
+        drop(EndByPid(script_pid));
+        run.child.wait().expect("the script is waited for");
+        // SAFETY: asking the system whether process `sleeper` exists;
+        // signal 0 changes nothing.
+        let alive_after_pid_kill = unsafe { libc::kill(sleeper, 0) } == 0;
+        // The group guard: the group's number is the script's pid, and
+        // the sleep is in it.
+        drop(EndByGroup(script_pid));
+        let mut gone = false;
+        for _ in 0..50 {
+            // SAFETY: asking the system whether process `sleeper`
+            // exists; signal 0 changes nothing.
+            if unsafe { libc::kill(sleeper, 0) } != 0 {
+                gone = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(
+            alive_after_pid_kill,
+            "the sleep outlived the script, which is the point"
+        );
+        assert!(gone, "the group guard ended the sleep");
     }
 }

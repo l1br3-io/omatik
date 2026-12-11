@@ -161,7 +161,10 @@ struct GroupOnDrop {
     /// The process id of the process omatik started, taken at spawn;
     /// the group's number, the leader included. `None` for a server
     /// over HTTP: no process was started, so there is no group, and a
-    /// drop kills nothing - a stop closes the connection.
+    /// drop kills nothing - a stop closes the connection. `None` too
+    /// when the pid could not be read at the spawn (a system that does
+    /// not hand it out): the guard then kills nothing, and the server
+    /// is left to rmcp's own cleanup.
     pid: Option<i32>,
 }
 
@@ -665,8 +668,12 @@ mod tests {
         }
 
         /// Serves one connection: reads the request, answers from the
-        /// table, closes. `silent` never answers.
+        /// table, closes. `silent` never answers; `exit` closes at
+        /// once.
         fn serve(mut stream: TcpStream, mode: &str) {
+            if mode == "exit" {
+                return;
+            }
             if mode == "silent" {
                 // The test's own bound ends the wait; this thread
                 // holds the connection open and says nothing.
@@ -757,6 +764,35 @@ mod tests {
             assert!(lookup.read_only, "the mark came over HTTP");
             assert_eq!(outcome.1.error, None, "{:?}", outcome.1);
             assert_eq!(outcome.1.output, "found\nalso found");
+        }
+
+        /// Over HTTP: a server that closes the connection at once is a
+        /// problem, not a failure of the run.
+        #[test]
+        fn over_http_a_server_that_exits_at_once_is_a_problem() {
+            let fake = FakeHttpMcp::start("exit");
+            let text = format!(
+                "[[mcp.servers]]\nname = \"gone\"\nurl = \"{}\"\n",
+                fake.url()
+            );
+            let server = ServerList::parse(&text)
+                .expect("the server parses")
+                .servers()
+                .first()
+                .expect("the one server")
+                .clone();
+            let error = a_runtime()
+                .block_on(crate::connect::connect(
+                    &server,
+                    &[],
+                    Duration::from_secs(5),
+                    std::path::Path::new(""),
+                ))
+                .expect_err("a server that closes at once is a problem");
+            assert!(
+                error.to_string().contains("gone"),
+                "the error names the server: {error}"
+            );
         }
 
         /// Over HTTP: a server that will not answer is a problem, at
@@ -1114,6 +1150,11 @@ mod tests {
             dir.path(),
         ))
         .expect("the server answers");
+        // The filter drops every line that holds `jsonrpc`, and that
+        // is right: the env block's lines are bare names - the script
+        // itself strips the `=` and the value with sed - so the only
+        // lines that hold the word are the request lines the loop
+        // logs, and none of them is a variable name.
         let names: std::collections::BTreeSet<String> =
             String::from_utf8_lossy(&std::fs::read(&log).expect("the log is written"))
                 .lines()

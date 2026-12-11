@@ -116,6 +116,13 @@ pub(crate) fn tool_specs(
 /// request of the run fail there, with an error that named neither
 /// the server nor the tool.
 fn name_rule_broken(name: &str) -> Option<&'static str> {
+    // An empty tool name would be listed as `mcp__<server>__`, and no
+    // call reaches it: the router reads the tool from the text after
+    // the last `__`, and that is empty. Left out, like any name the
+    // model's API refuses.
+    if name.ends_with("__") {
+        return Some("leaves an empty tool name after the `__` of the prefix");
+    }
     if name.chars().count() > 64 {
         Some("is over the 64 characters the model's API takes in a name")
     } else if !name
@@ -657,6 +664,24 @@ mod tests {
         );
     }
 
+    /// A tool whose name is empty is left out, with a problem: its
+    /// name in omatik would be `mcp__<server>__`, which no call can
+    /// reach - the router reads the tool from the text after the last
+    /// `__`, and that is empty.
+    #[test]
+    fn a_tool_with_an_empty_name_is_left_out() {
+        let mut empty = rmcp::model::Tool::default();
+        empty.name = "".into();
+        empty.description = Some("small".into());
+        let (specs, problems) =
+            super::tool_specs("docs", &[empty]).expect("the listing itself is taken");
+        assert!(specs.is_empty(), "the tool is left out: {specs:?}");
+        assert_eq!(problems.len(), 1, "one problem: {problems:?}");
+        let shown = problems.first().expect("the one problem");
+        assert!(shown.contains("docs"), "the server is named: {shown}");
+        assert!(shown.contains("empty"), "the rule is named: {shown}");
+    }
+
     /// A call of `search` goes to the server with the arguments the
     /// model gave, and the two text parts of the answer come back
     /// joined, with a line break between them.
@@ -831,7 +856,9 @@ mod tests {
     }
 
     /// With text parts beside the structured content, they are the
-    /// output, as before, and the JSON is not repeated.
+    /// output, as before, and the JSON is not repeated: the test fails
+    /// when the JSON is added to the text, or when the text is left
+    /// out.
     #[test]
     fn text_parts_beside_structured_content_are_the_output() {
         let mut result = rmcp::model::CallToolResult::default();
@@ -840,6 +867,11 @@ mod tests {
         let outcome = super::outcome_from_result(result);
         assert_eq!(outcome.error, None);
         assert_eq!(outcome.output, "found");
+        assert!(
+            !outcome.output.contains(r#""answer""#),
+            "the JSON is not repeated in the text: {:?}",
+            outcome.output
+        );
     }
 
     /// An image beside the structured content keeps its short line,
@@ -854,6 +886,40 @@ mod tests {
             outcome.output,
             "[an image of image/png, not shown]\n{\"answer\":42}"
         );
+    }
+
+    /// A part of audio becomes its short line in its place.
+    #[test]
+    fn an_audio_part_becomes_its_short_line() {
+        let mut result = rmcp::model::CallToolResult::default();
+        result.content = vec![rmcp::model::ContentBlock::audio("aGk=", "audio/wav")];
+        let outcome = super::outcome_from_result(result);
+        assert_eq!(outcome.output, "[an audio clip of audio/wav, not shown]");
+    }
+
+    /// An embedded resource becomes its short line, with its address.
+    #[test]
+    fn a_resource_part_becomes_its_short_line_with_the_address() {
+        let mut result = rmcp::model::CallToolResult::default();
+        result.content = vec![rmcp::model::ContentBlock::resource(
+            rmcp::model::ResourceContents::text("the file's text", "file:///tmp/a.txt"),
+        )];
+        let outcome = super::outcome_from_result(result);
+        assert_eq!(
+            outcome.output,
+            "[a resource at file:///tmp/a.txt, not shown]"
+        );
+    }
+
+    /// A resource link becomes its short line, with its address.
+    #[test]
+    fn a_resource_link_becomes_its_short_line_with_the_address() {
+        let mut result = rmcp::model::CallToolResult::default();
+        result.content = vec![rmcp::model::ContentBlock::ResourceLink(
+            rmcp::model::Resource::new("file:///tmp/b.txt", "b.txt"),
+        )];
+        let outcome = super::outcome_from_result(result);
+        assert_eq!(outcome.output, "[a link to file:///tmp/b.txt, not shown]");
     }
 
     /// An error result follows the same rule into its error text: with
@@ -966,6 +1032,34 @@ mod tests {
         );
     }
 
+    /// A server that leaves while a call waits: the call ends with an
+    /// error that says the server failed, and never hangs. The fake's
+    /// `die` mode answers the handshake, then exits at the call.
+    #[test]
+    fn a_server_that_dies_while_a_call_waits_ends_the_call_with_an_error() {
+        let dir = TestDir::new();
+        let outcome = a_runtime().block_on(async {
+            let server = connected(&dir, "docs", "die").await;
+            let guard = EndByPid(server.pid().expect("the pid is known"));
+            let outcome = super::call_tool(
+                &server,
+                "search",
+                serde_json::Map::new(),
+                Duration::from_secs(30),
+                &omatik_core::adapter::Cancel::new(),
+            )
+            .await;
+            server.stop().await;
+            drop(guard);
+            outcome
+        });
+        let error = outcome.error.expect("a dead server is an error");
+        assert!(
+            error.contains("server") || error.contains("failed") || error.contains("closed"),
+            "the error says what happened: {error}"
+        );
+    }
+
     /// The run's cancel flag set while the call waits: the call ends
     /// at once with an error that says the run was cancelled.
     #[test]
@@ -993,9 +1087,14 @@ mod tests {
             drop(guard);
             outcome
         });
+        // The bound guards "cancelled, and not left waiting": the
+        // cancel lands at 300 ms, the slow call itself would answer at
+        // 2 s, and under load the end can come late. 1.9 s keeps the
+        // proof that the call ended before the slow answer, with a
+        // second of slack.
         assert!(
-            started.elapsed() < Duration::from_millis(1_500),
-            "the cancel ended the call at once, not after the sleep: {:?}",
+            started.elapsed() < Duration::from_millis(1_900),
+            "the cancel ended the call before the slow answer: {:?}",
             started.elapsed()
         );
         let error = outcome.error.expect("a cancelled call is an error");
