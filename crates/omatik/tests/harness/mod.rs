@@ -216,7 +216,9 @@ pub fn run_binary(
 /// Kills the process ids it holds, when it drops: a red run's
 /// clean-up, so no test leaves a server or its sleeper behind. The
 /// kill is `/bin/kill -s KILL`, by the pid the test took from a spawn
-/// or from a log, never from `ps`.
+/// or from a log, never from `ps`. Its output goes nowhere: in a green
+/// run the run's end has killed the group already, and `kill` would
+/// say so for every pid, in the output of the test run.
 ///
 /// Both helpers of this pair serve the tests of the `mcp` shape only,
 /// so they are compiled only there: the light build has no servers,
@@ -230,6 +232,8 @@ impl Drop for KillOnDrop {
         for pid in &self.0 {
             let _ = std::process::Command::new("/bin/kill")
                 .args(["-s", "KILL", &pid.to_string()])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
                 .status();
         }
     }
