@@ -1185,6 +1185,10 @@ fn a_stop_while_the_model_holds_its_answer_ends_the_run_stopped() {
 /// whole limit. The fake server is in its `hang` mode; the prompt is
 /// the first one, whose run uses the agent put together before the
 /// banner, so the flag the stop has to reach is that agent's own.
+///
+/// A build that knows the servers: the light build ignores the table,
+/// no server starts, and the stop would have nothing to end.
+#[cfg(feature = "mcp")]
 #[test]
 fn a_stop_while_a_server_is_starting_ends_the_run_stopped() {
     let world = sandbox();
