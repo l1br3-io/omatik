@@ -8,6 +8,8 @@
 //! indexed without a bound, and arithmetic never wraps silently.
 #![warn(clippy::indexing_slicing, clippy::arithmetic_side_effects)]
 
+use std::time::Duration;
+
 use omatik_core::adapter::ToolSpec;
 use rmcp::model::Tool;
 
@@ -88,6 +90,264 @@ pub(crate) fn tool_specs(server: &str, tools: &[Tool]) -> Result<Vec<ToolSpec>, 
                 .unwrap_or(false),
         })
         .collect())
+}
+
+/// How long a tool call may wait, when the piece is built with the
+/// default (SPEC-mcp.md, "A run", as a `shell` call has by default).
+pub(crate) const DEFAULT_CALL_LIMIT: Duration = Duration::from_secs(120);
+
+/// How many characters of a result are kept from the start.
+pub(crate) const OUTPUT_HEAD_CHARS: usize = 10_000;
+
+/// How many characters of a result are kept from the end.
+pub(crate) const OUTPUT_TAIL_CHARS: usize = 10_000;
+
+/// How many characters of a result are over the caps.
+const OUTPUT_CAP_CHARS: usize = OUTPUT_HEAD_CHARS + OUTPUT_TAIL_CHARS;
+
+/// How many bytes the tail keeps at most: ten thousand characters
+/// never take more than this, and the three slack bytes keep the last
+/// whole character of the window when the front is trimmed.
+const TAIL_BYTE_CAP: usize = OUTPUT_TAIL_CHARS.saturating_mul(4).saturating_add(3);
+
+/// What is kept of one result: the first ten thousand characters, the
+/// last ten thousand, and the count of everything.
+///
+/// A third copy of the keeper: one is in `crates/omatik-tools/src/
+/// shell.rs` (`OUTPUT_HEAD_CHARS`, `OUTPUT_TAIL_CHARS`, the
+/// `OutputKeeper` and its note of the cut of the same shape) and one
+/// in `crates/omatik-hooks/src/run.rs` (the same names): this crate
+/// depends on no other adapter (SPEC-mcp.md, "Safety"), so the keeper
+/// is repeated here. What it feeds on differs: a server's answer
+/// arrives whole (rmcp parsed the message before this crate saw it),
+/// so the keeper is fed text parts, not byte chunks.
+struct OutputKeeper {
+    /// The first characters, as they came.
+    head: String,
+    /// How many characters the head holds.
+    head_chars: usize,
+    /// The last characters, as bytes, always cut on character
+    /// boundaries.
+    tail: String,
+    /// Characters seen, over the caps included.
+    total: usize,
+}
+
+impl OutputKeeper {
+    fn new() -> Self {
+        Self {
+            head: String::new(),
+            head_chars: 0,
+            tail: String::new(),
+            total: 0,
+        }
+    }
+
+    /// Takes one run of text. Plain one-byte-character runs move in
+    /// bulk; anything else goes character by character.
+    fn push_str(&mut self, text: &str) {
+        if text.is_ascii() {
+            self.total = self.total.saturating_add(text.len());
+            if self.head_chars < OUTPUT_HEAD_CHARS {
+                let room = OUTPUT_HEAD_CHARS.saturating_sub(self.head_chars);
+                let (fits, rest) = text.split_at(room.min(text.len()));
+                self.head.push_str(fits);
+                self.head_chars = self.head_chars.saturating_add(fits.len());
+                self.push_tail(rest);
+            } else {
+                self.push_tail(text);
+            }
+        } else {
+            for character in text.chars() {
+                self.push_char(character);
+            }
+        }
+    }
+
+    /// Takes one character.
+    fn push_char(&mut self, character: char) {
+        self.total = self.total.saturating_add(1);
+        if self.head_chars < OUTPUT_HEAD_CHARS {
+            self.head.push(character);
+            self.head_chars = self.head_chars.saturating_add(1);
+        } else {
+            let mut encoded = [0u8; 4];
+            self.push_tail(character.encode_utf8(&mut encoded));
+        }
+    }
+
+    /// Appends to the tail and trims its front, so it holds the last
+    /// characters and nothing more.
+    fn push_tail(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        self.tail.push_str(text);
+        let over = self.tail.len().saturating_sub(TAIL_BYTE_CAP);
+        if over > 0 {
+            let mut drop = over;
+            while drop < self.tail.len() && !self.tail.is_char_boundary(drop) {
+                drop = drop.saturating_add(1);
+            }
+            self.tail.drain(..drop);
+        }
+    }
+
+    /// The text: everything under the caps, or the head, the note, and
+    /// the tail when the caps cut. The flag says whether they cut.
+    fn finish(self) -> (String, bool) {
+        if self.total <= OUTPUT_CAP_CHARS {
+            let mut body = self.head;
+            body.push_str(&self.tail);
+            (body, false)
+        } else {
+            let cut = self.total.saturating_sub(OUTPUT_CAP_CHARS);
+            let skip = self.tail.chars().count().saturating_sub(OUTPUT_TAIL_CHARS);
+            let tail: String = self.tail.chars().skip(skip).collect();
+            (
+                format!("{}\n[..., {cut} characters cut, ...]\n{tail}", self.head),
+                true,
+            )
+        }
+    }
+}
+
+/// The text of one content part: the part's own text, or a short line
+/// in its place, because omatik has no image input (SPEC-mcp.md, "The
+/// tools").
+fn part_text(part: &rmcp::model::ContentBlock) -> String {
+    match part {
+        rmcp::model::ContentBlock::Text(text) => text.text.clone(),
+        rmcp::model::ContentBlock::Image(image) => {
+            format!("[an image of {}, not shown]", image.mime_type)
+        }
+        rmcp::model::ContentBlock::Audio(audio) => {
+            format!("[an audio clip of {}, not shown]", audio.mime_type)
+        }
+        rmcp::model::ContentBlock::Resource(resource) => {
+            format!("[a resource at {}, not shown]", uri_of(&resource.resource))
+        }
+        rmcp::model::ContentBlock::ResourceLink(link) => {
+            format!("[a link to {}, not shown]", link.uri)
+        }
+        // The union is non-exhaustive: a block the protocol adds later
+        // is a short line in its place, like any other.
+        _ => String::from("[a part of no kind omatik knows, not shown]"),
+    }
+}
+
+/// The address of a resource, whatever shape it came in.
+fn uri_of(resource: &rmcp::model::ResourceContents) -> &str {
+    match resource {
+        rmcp::model::ResourceContents::TextResourceContents { uri, .. } => uri,
+        rmcp::model::ResourceContents::BlobResourceContents { uri, .. } => uri,
+        // The enum is non-exhaustive: an address it adds later is
+        // spelled unknown, never guessed.
+        _ => "unknown",
+    }
+}
+
+/// Asks a connected server to run one of its tools, with the arguments
+/// the model gave, within the handed-in limit. The run's cancel flag
+/// is looked at while the call waits: when it is set, the call ends at
+/// once. Whatever comes back - an answer, a server error, a limit, a
+/// cancel - comes back as one outcome of the core, never a failure of
+/// the run.
+pub(crate) async fn call_tool(
+    connected: &crate::connect::ConnectedServer,
+    tool: &str,
+    arguments: serde_json::Map<String, serde_json::Value>,
+    call_limit: Duration,
+    cancel: &omatik_core::adapter::Cancel,
+) -> omatik_core::adapter::ToolOutcome {
+    let started = std::time::Instant::now();
+    let mut params = rmcp::model::CallToolRequestParams::new(tool.to_owned());
+    params.arguments = Some(arguments);
+    let call = crate::connect::peer(connected).call_tool(params);
+    tokio::select! {
+        result = tokio::time::timeout(call_limit, call) => {
+            let duration_ms = elapsed_ms(&started);
+            match result {
+                Ok(Ok(answer)) => {
+                    let mut outcome = outcome_from_result(answer);
+                    outcome.duration_ms = duration_ms;
+                    outcome
+                }
+                Ok(Err(error)) => omatik_core::adapter::ToolOutcome {
+                    output: String::new(),
+                    error: Some(format!("the server failed: {error}")),
+                    duration_ms,
+                    truncated: false,
+                },
+                Err(_limit_over) => omatik_core::adapter::ToolOutcome {
+                    output: String::new(),
+                    error: Some(format!(
+                        "the tool call timed out after {} seconds",
+                        call_limit.as_secs()
+                    )),
+                    duration_ms,
+                    truncated: false,
+                },
+            }
+        }
+        _ = watch_cancel(cancel) => omatik_core::adapter::ToolOutcome {
+            output: String::new(),
+            error: Some(String::from("the run was cancelled")),
+            duration_ms: elapsed_ms(&started),
+            truncated: false,
+        },
+    }
+}
+
+/// Looks at the run's cancel flag, over and over, while the call
+/// waits. The core's `Cancel` is a flag, not a signal, so the watching
+/// is a poll; the slice is short enough that a cancel lands at once,
+/// and long enough that the wait costs nothing.
+async fn watch_cancel(cancel: &omatik_core::adapter::Cancel) {
+    loop {
+        if cancel.is_cancelled() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// How long since `started`, in milliseconds. A wait longer than a
+/// u64 holds is beyond absurd; the answer is the largest number then.
+fn elapsed_ms(started: &std::time::Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+/// One answer of the server to one outcome of the core: the text
+/// parts are joined with a line break between them, anything else is
+/// a short line in its place, the whole of it is kept within the caps,
+/// and a server that said its result is an error says so as the
+/// tool's error text, and not as output: the model gets one of the
+/// two.
+fn outcome_from_result(answer: rmcp::model::CallToolResult) -> omatik_core::adapter::ToolOutcome {
+    let mut keeper = OutputKeeper::new();
+    for (position, part) in answer.content.iter().enumerate() {
+        if position > 0 {
+            keeper.push_str("\n");
+        }
+        keeper.push_str(&part_text(part));
+    }
+    let (body, truncated) = keeper.finish();
+    if answer.is_error == Some(true) {
+        omatik_core::adapter::ToolOutcome {
+            output: String::new(),
+            error: Some(body),
+            duration_ms: 0,
+            truncated: false,
+        }
+    } else {
+        omatik_core::adapter::ToolOutcome {
+            output: body,
+            error: None,
+            duration_ms: 0,
+            truncated,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -247,5 +507,182 @@ mod tests {
             specs.first().expect("the one spec").name,
             "mcp__docs__search"
         );
+    }
+
+    /// A call of `search` goes to the server with the arguments the
+    /// model gave, and the two text parts of the answer come back
+    /// joined, with a line break between them.
+    #[test]
+    fn a_call_returns_found_and_two_text_parts_are_joined() {
+        let dir = TestDir::new();
+        let outcome = a_runtime().block_on(async {
+            let server = connected(&dir, "docs", "none").await;
+            let guard = EndByPid(server.pid.expect("the pid is known"));
+            let mut arguments = serde_json::Map::new();
+            arguments.insert(
+                String::from("query"),
+                serde_json::Value::from("the query the model gave"),
+            );
+            let outcome = super::call_tool(
+                &server,
+                "search",
+                arguments,
+                Duration::from_secs(120),
+                &omatik_core::adapter::Cancel::new(),
+            )
+            .await;
+            server.stop().await;
+            drop(guard);
+            outcome
+        });
+        assert_eq!(outcome.error, None, "nothing went wrong: {outcome:?}");
+        assert!(!outcome.truncated, "nothing was cut: {outcome:?}");
+        assert_eq!(outcome.output, "found\nalso found", "the parts are joined");
+    }
+
+    /// With `image`, a part that is not text becomes a short line of
+    /// text in its place.
+    #[test]
+    fn an_image_becomes_a_short_line() {
+        let dir = TestDir::new();
+        let outcome = a_runtime().block_on(async {
+            let server = connected(&dir, "docs", "image").await;
+            let guard = EndByPid(server.pid.expect("the pid is known"));
+            let outcome = super::call_tool(
+                &server,
+                "search",
+                serde_json::Map::new(),
+                Duration::from_secs(120),
+                &omatik_core::adapter::Cancel::new(),
+            )
+            .await;
+            server.stop().await;
+            drop(guard);
+            outcome
+        });
+        assert_eq!(outcome.error, None, "an image is not an error: {outcome:?}");
+        assert!(
+            outcome.output.starts_with('[') && outcome.output.ends_with(']'),
+            "the image became a short line: {:?}",
+            outcome.output
+        );
+        assert!(
+            outcome.output.chars().count() < 80,
+            "the line is short: {:?}",
+            outcome.output
+        );
+    }
+
+    /// An error from the server comes back as the tool's error text.
+    #[test]
+    fn a_server_error_comes_back_as_the_tools_error_text() {
+        // The struct is non-exhaustive to its crate: built by its
+        // default and filled by field.
+        let mut result = rmcp::model::CallToolResult::default();
+        result.is_error = Some(true);
+        result.content = vec![rmcp::model::ContentBlock::text("no way")];
+        let outcome = super::outcome_from_result(result);
+        assert_eq!(outcome.output, "", "an error carries no output");
+        assert_eq!(
+            outcome.error.as_deref(),
+            Some("no way"),
+            "the server's error text is the tool's error text"
+        );
+        assert!(!outcome.truncated);
+    }
+
+    /// With `big`, what comes back is the head, the line that says how
+    /// many characters were cut, and the tail, and `truncated` is
+    /// true: the first ten thousand, the notice of the ten thousand
+    /// left out, and the last ten thousand.
+    #[test]
+    fn a_big_result_is_kept_as_head_notice_and_tail() {
+        let dir = TestDir::new();
+        let outcome = a_runtime().block_on(async {
+            let server = connected(&dir, "docs", "big").await;
+            let guard = EndByPid(server.pid.expect("the pid is known"));
+            let outcome = super::call_tool(
+                &server,
+                "search",
+                serde_json::Map::new(),
+                Duration::from_secs(120),
+                &omatik_core::adapter::Cancel::new(),
+            )
+            .await;
+            server.stop().await;
+            drop(guard);
+            outcome
+        });
+        assert!(outcome.truncated, "the bound cut the result");
+        let expected = format!(
+            "{}\n[..., 10000 characters cut, ...]\n{}",
+            "x".repeat(super::OUTPUT_HEAD_CHARS),
+            "x".repeat(super::OUTPUT_TAIL_CHARS),
+        );
+        assert_eq!(outcome.output, expected, "head, notice, tail, exactly");
+        assert_eq!(outcome.error, None);
+    }
+
+    /// With `slow` and a limit of one second, the call ends with an
+    /// error that says the limit ended it.
+    #[test]
+    fn a_call_over_its_limit_ends_with_an_error_that_says_so() {
+        let dir = TestDir::new();
+        let outcome = a_runtime().block_on(async {
+            let server = connected(&dir, "docs", "slow").await;
+            let guard = EndByPid(server.pid.expect("the pid is known"));
+            let outcome = super::call_tool(
+                &server,
+                "search",
+                serde_json::Map::new(),
+                Duration::from_secs(1),
+                &omatik_core::adapter::Cancel::new(),
+            )
+            .await;
+            server.stop().await;
+            drop(guard);
+            outcome
+        });
+        let error = outcome.error.expect("the limit is an error");
+        assert!(
+            error.contains("timed out") && error.contains("1 second"),
+            "the error names the limit: {error}"
+        );
+    }
+
+    /// The run's cancel flag set while the call waits: the call ends
+    /// at once with an error that says the run was cancelled.
+    #[test]
+    fn a_cancel_while_the_call_waits_ends_it_at_once() {
+        let dir = TestDir::new();
+        let cancel = omatik_core::adapter::Cancel::new();
+        let setter = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            setter.cancel();
+        });
+        let started = std::time::Instant::now();
+        let outcome = a_runtime().block_on(async {
+            let server = connected(&dir, "docs", "slow").await;
+            let guard = EndByPid(server.pid.expect("the pid is known"));
+            let outcome = super::call_tool(
+                &server,
+                "search",
+                serde_json::Map::new(),
+                Duration::from_secs(120),
+                &cancel,
+            )
+            .await;
+            server.stop().await;
+            drop(guard);
+            outcome
+        });
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the cancel ended the call at once, not after the sleep: {:?}",
+            started.elapsed()
+        );
+        let error = outcome.error.expect("a cancelled call is an error");
+        assert!(error.contains("cancel"), "the error says so: {error}");
     }
 }

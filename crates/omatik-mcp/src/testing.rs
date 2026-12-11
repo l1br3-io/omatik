@@ -472,7 +472,7 @@ mod tests {
     #[test]
     fn with_child_the_sleeper_pid_is_the_first_line_of_the_log() {
         let dir = TestDir::new();
-        let (mut run, guard, log) = started(&dir, "child");
+        let (_run, guard, log) = started(&dir, "child");
         let started = Instant::now();
         let mut pid_line = None;
         while started.elapsed() < ANSWER_BOUND {
