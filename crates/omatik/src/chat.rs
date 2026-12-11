@@ -524,6 +524,18 @@ impl Session {
     /// stopped or failed — so the next prompt is heard after the one
     /// that got no answer (question 56).
     async fn run_prompt(&mut self, prompt: &str) {
+        // The gate is set before anything of the run exists: a stop
+        // that lands while the agent is being put together cancels
+        // this run, and is not mistaken for a stop at the prompt line.
+        // The run's question signal is at the gate with it, so a stop
+        // that lands at any point of the run — before a question is
+        // written included — reaches it.
+        let cancel = Cancel::new();
+        let (stop_ask, stop_asked) = tokio::sync::watch::channel(false);
+        *self.shared.gate.lock().expect("the gate lock holds") = RunGate {
+            cancel: Some(cancel.clone()),
+            pending_ask: Some(stop_ask),
+        };
         // One run id per prompt, the way `run` makes one per run, so
         // the hooks' JSON and the events name the same run. The first
         // prompt uses the agent put together before the banner; every
@@ -547,7 +559,12 @@ impl Session {
                         // An agent that cannot be put together after
                         // the session began is written like a failed
                         // run, and the session goes on from its last
-                        // run.
+                        // run. The gate is emptied: with no run going,
+                        // a stop is a stop at the prompt line again.
+                        *self.shared.gate.lock().expect("the gate lock holds") = RunGate {
+                            cancel: None,
+                            pending_ask: None,
+                        };
                         self.router
                             .lock()
                             .expect("the router lock holds")
@@ -563,15 +580,6 @@ impl Session {
             turn_limit,
             secrets,
         } = agent;
-        let cancel = Cancel::new();
-        // The run's question signal is at the gate before the run
-        // begins, so a stop that lands at any point of the run —
-        // before a question is written included — reaches it.
-        let (stop_ask, stop_asked) = tokio::sync::watch::channel(false);
-        *self.shared.gate.lock().expect("the gate lock holds") = RunGate {
-            cancel: Some(cancel.clone()),
-            pending_ask: Some(stop_ask),
-        };
         // `a` wraps the assembled policy, whatever it is: a call the
         // session remembers is allowed with the origin `ask` before
         // the policy is asked, and nothing else changes. With no
@@ -1044,7 +1052,7 @@ mod tests {
     /// as JSON writes it (one stream, one flag).
     #[test]
     fn the_session_s_sink_escapes_by_the_stream_of_the_lines() {
-        let (mut router, inbox) = a_router(true, false);
+        let (router, inbox) = a_router(true, false);
         let sink = the_session_s_sink(&Arc::new(Mutex::new(router)));
         wait(sink.sink(&a_shell_call("echo \u{1b}m\r"))).expect("the sink takes the call");
         assert_eq!(

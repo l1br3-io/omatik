@@ -161,20 +161,11 @@ impl AskInner {
     /// One question: the two lines, then answers until one of them is
     /// an answer, the input is gone, or the stop comes.
     async fn decide(&self, question: AskQuestion) -> Result<Answer, AdapterError> {
-        // A call the session remembers is allowed before the policy is
-        // asked, and no question is written.
-        if self
-            .remembered
-            .lock()
-            .expect("the remembered lock holds")
-            .iter()
-            .any(|key| key.covers(&question.request))
-        {
-            return Ok(Answer::Allow);
-        }
         // A stop that landed before the question was written denies it
         // here, so the question is never shown for a run that is
-        // already ending.
+        // already ending. A call the session remembers never reaches
+        // this ask: the policy wrapper answers it before the policy is
+        // asked.
         if self.cancel.is_cancelled() {
             return Err(AdapterError::new(QuestionStopped.to_string()));
         }
@@ -238,10 +229,9 @@ impl AskInner {
         let mut stop = self.stop.clone();
         tokio::select! {
             line = reads.recv() => Ok(line.flatten()),
-            landed = stop.wait_for(|stopped| *stopped) => {
-                // The watch only ever goes to true; a closed channel is
-                // the session ending, which ends the question the same
-                // way.
+            // The watch only ever changes to true, and a session that
+            // is gone closes it; either way the question is a deny.
+            landed = stop.changed() => {
                 let _ = landed;
                 Err(QuestionStopped)
             }

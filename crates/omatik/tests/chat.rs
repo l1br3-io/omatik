@@ -1029,8 +1029,7 @@ fn a_stop_while_a_question_is_open_denies_the_call_and_ends_the_run_stopped() {
             .iter()
             .map(|path| std::fs::read_to_string(path).expect("the session is readable"))
             .find(|session| session.contains(r#""status":"stopped""#));
-        if stopped.is_some() {
-            let stopped = stopped.expect("the stopped session is there");
+        if let Some(stopped) = stopped {
             assert!(
                 stopped.contains(r#""kind":"tool.denied""#) && stopped.contains(r#""by":"ask""#),
                 "the question was denied by ask: {stopped}"
