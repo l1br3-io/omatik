@@ -106,23 +106,33 @@ pub fn host_is_loopback(host: Option<&str>) -> bool {
     let Some(host) = host else {
         return false;
     };
-    // An IPv6 name arrives bracketed, with the port behind the right
-    // bracket. A colon elsewhere is a port of a name, so it comes off;
-    // an unbracketed IPv6 name has no loopback spelling here.
+    // An IPv6 name arrives bracketed, and after the right bracket a
+    // port or nothing: anything else is not the name, whatever its
+    // first characters say. A colon elsewhere is a port of a name, so
+    // it comes off; an unbracketed IPv6 name has no loopback spelling
+    // here.
     let name = if let Some(bracketed) = host.strip_prefix('[') {
         match bracketed.split_once(']') {
-            Some((name, _)) => name,
-            None => return false,
+            Some((name, after)) if after.is_empty() || is_a_port(after) => name,
+            _ => return false,
         }
     } else if let Some((name, port)) = host.rsplit_once(':')
-        && !port.is_empty()
-        && port.bytes().all(|byte| byte.is_ascii_digit())
+        && is_a_port(&format!(":{port}"))
     {
         name
     } else {
         host
     };
     name == "127.0.0.1" || name == "::1" || name.eq_ignore_ascii_case("localhost")
+}
+
+/// Whether the text is a port: a colon and digits, nothing else. An
+/// empty one (`:` alone) is not.
+fn is_a_port(after_name: &str) -> bool {
+    match after_name.split_once(':') {
+        Some(("", port)) => !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit()),
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -243,6 +253,10 @@ mod tests {
             Some("127.0.0.2"),
             Some("[::2]:1"),
             Some("not even a name"),
+            // After the bracket, a port or nothing: anything else is
+            // not the name (question 75's round, the Host note).
+            Some("[::1]evil.example"),
+            Some("[::1]:80evil"),
         ] {
             assert!(
                 !super::host_is_loopback(host),
