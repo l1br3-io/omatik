@@ -7,10 +7,13 @@
 mod harness;
 
 use harness::{
-    FakeModelServer, KillOnDrop, Piece, RunOutcome, ScriptedResponse, a_process_is_alive,
-    run_binary, run_binary_with_environment, sandbox, spawn_binary, start_server, text_stream,
-    tool_call_stream,
+    FakeModelServer, Piece, RunOutcome, ScriptedResponse, run_binary, run_binary_with_environment,
+    sandbox, spawn_binary, start_server, text_stream, tool_call_stream,
 };
+// The two helpers of the mcp shape's tests: used by `mcp_end_to_end`
+// alone, so they are imported only where that module exists.
+#[cfg(feature = "mcp")]
+use harness::{KillOnDrop, a_process_is_alive};
 use std::path::Path;
 
 /// Runs the binary in a fresh world, with nothing on standard input and

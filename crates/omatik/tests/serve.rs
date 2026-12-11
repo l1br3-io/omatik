@@ -19,10 +19,11 @@ use std::process::Child;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use harness::{
-    KillOnDrop, ScriptedResponse, a_process_is_alive, run_binary, sandbox, spawn_binary,
-    start_server,
-};
+use harness::{ScriptedResponse, run_binary, sandbox, spawn_binary, start_server};
+// The two helpers of the mcp shape's cancel-route test, used by it
+// alone, so they are imported only where it exists.
+#[cfg(feature = "mcp")]
+use harness::{KillOnDrop, a_process_is_alive};
 use omatik_serve::tcp::Client;
 
 /// The bound on one wait of these tests: the listening line, a whole

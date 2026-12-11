@@ -217,8 +217,14 @@ pub fn run_binary(
 /// clean-up, so no test leaves a server or its sleeper behind. The
 /// kill is `/bin/kill -s KILL`, by the pid the test took from a spawn
 /// or from a log, never from `ps`.
+///
+/// Both helpers of this pair serve the tests of the `mcp` shape only,
+/// so they are compiled only there: the light build has no servers,
+/// and their names would be dead weight in it.
+#[cfg(feature = "mcp")]
 pub struct KillOnDrop(pub Vec<i32>);
 
+#[cfg(feature = "mcp")]
 impl Drop for KillOnDrop {
     fn drop(&mut self) {
         for pid in &self.0 {
@@ -233,6 +239,7 @@ impl Drop for KillOnDrop {
 /// nothing. A child the test's own process spawned still answers as a
 /// zombie until its runtime reaps it, so a gone check that looks at
 /// such a child waits on the runtime that owns it.
+#[cfg(feature = "mcp")]
 pub fn a_process_is_alive(pid: i32) -> bool {
     std::process::Command::new("/bin/kill")
         .args(["-0", &pid.to_string()])
