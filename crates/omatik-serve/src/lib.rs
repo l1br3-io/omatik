@@ -276,7 +276,10 @@ async fn apply_cancel_all(state: &Arc<Inner>) {
 /// Builds the server on a listener the caller already has and serves
 /// until the listener is done. The guard decides first, on the address
 /// the listener is on: a listener that is not loopback and was given
-/// no token is refused, and nothing is served.
+/// no token is refused, and nothing is served. A token that is empty
+/// or made of blanks only counts as no token: on a loopback address no
+/// request is asked for one, and on any other address the guard
+/// refuses it.
 ///
 /// # Errors
 /// [`ServeError::Refusal`] before anything is served, and
@@ -285,11 +288,21 @@ async fn apply_cancel_all(state: &Arc<Inner>) {
 pub async fn serve(listener: tokio::net::TcpListener, parts: ServeParts) -> Result<(), ServeError> {
     // The guard decides before anything is served: an address that is
     // not loopback and was given no token is a refusal.
-    guard::guard(listener.local_addr()?, parts.token.clone())?;
+    let address = listener.local_addr()?;
+    guard::guard(address, parts.token.clone())?;
+    // On a loopback address a token that is empty or made of blanks only
+    // counts as no token (question 75: an empty token is no token): no
+    // request is asked for one. On an address that is not loopback the
+    // guard refused such a token just now, and a usable one given on
+    // loopback stays, honoured.
+    let token = match parts.token {
+        Some(token) if address.ip().is_loopback() && guard::is_no_token(&token) => None,
+        other => other,
+    };
     let state = Arc::new(Inner {
         store: parts.store,
         builder: parts.builder,
-        token: parts.token,
+        token,
         quiet_interval: parts.quiet_interval,
         runs: Mutex::new(HashMap::new()),
         runs_open: Arc::clone(&parts.control.runs_open),
@@ -583,7 +596,9 @@ pub(crate) fn error_json_close(status: StatusCode, message: impl Into<String>) -
 /// The token check: when a token was handed in, every request needs
 /// `Authorization: Bearer <token>`, compared in constant time. With
 /// none handed in, nothing is checked: a loopback server needs no
-/// token, and a non-loopback one was refused at the start.
+/// token, and a non-loopback one was refused at the start. A token
+/// that is empty or made of blanks only is no token here too: `serve`
+/// takes it out on loopback before the server is built.
 pub(crate) async fn check_token(
     State(state): State<Arc<Inner>>,
     request: Request,
@@ -846,6 +861,37 @@ mod tests {
             .request("GET", "/v1/runs", None, None, Some("evil.example"))
             .expect("the head is read");
         assert_eq!(head.status(), 403, "a host that is not loopback, no token");
+    }
+
+    /// On a loopback address a token that is empty or made of blanks
+    /// only counts as no token (question 75: an empty token is no
+    /// token): a request without `Authorization` is 200, and a request
+    /// whose `Host` is not loopback is 403, as on a server that was
+    /// given no token.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn on_loopback_a_token_that_is_empty_or_blanks_counts_as_no_token() {
+        for blanks in ["", "   "] {
+            let server = start(Some(blanks)).await;
+            let mut client = server.client();
+            let head = client
+                .request("GET", "/v1/runs", None, None, None)
+                .expect("the head is read");
+            assert_eq!(head.status(), 200, "no token is asked for: {blanks:?}");
+            let body = client.body_bytes().expect("the body is read");
+            assert_eq!(body, b"[]", "no run is in the store yet");
+
+            // The 403 ends the connection after its answer: the request
+            // goes on a connection of its own.
+            let mut client = server.client();
+            let head = client
+                .request("GET", "/v1/runs", None, None, Some("evil.example"))
+                .expect("the head is read");
+            assert_eq!(
+                head.status(),
+                403,
+                "a host that is not loopback, no token: {blanks:?}"
+            );
+        }
     }
 
     /// With a token, any `Host` is answered: the token is the

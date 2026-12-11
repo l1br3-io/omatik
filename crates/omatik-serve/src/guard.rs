@@ -27,7 +27,11 @@ pub const TOKEN_VARIABLE: &str = "OMATIK_SERVE_TOKEN";
 #[derive(Clone, PartialEq, Eq)]
 pub enum Guard {
     /// A loopback address: the programs of one user are the only ones
-    /// that reach it, and no request is checked.
+    /// that reach it, and no token is needed. The token is not looked
+    /// at to say so. A usable token handed in for a loopback address is
+    /// honoured by the server all the same: then every request needs
+    /// it. One that is empty or made of blanks only counts as no token
+    /// (question 75).
     Loopback,
     /// An address others can reach: every request needs
     /// `Authorization: Bearer <token>`, and the token is compared in
@@ -61,8 +65,9 @@ pub struct Refusal {
 }
 
 /// Whether the text counts as no token at all: empty, or made of
-/// blanks only (question 75).
-fn is_no_token(token: &str) -> bool {
+/// blanks only (question 75). Crate-internal: `serve` asks it too, of
+/// a token given for a loopback address.
+pub(crate) fn is_no_token(token: &str) -> bool {
     token.trim().is_empty()
 }
 
