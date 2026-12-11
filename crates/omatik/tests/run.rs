@@ -2535,4 +2535,73 @@ mod mcp_end_to_end {
         );
         assert_eq!(the_last_status(&stdout), "stopped");
     }
+
+    /// Question on the filtered environment, end to end (SPEC-mcp.md,
+    /// "A server's environment holds no secret"): the server in its
+    /// `env` mode writes the names of its variables to the log before
+    /// anything else, values stripped. The run hands the binary a
+    /// made-up value for each key variable and lists one more made-up
+    /// variable in `[secrets] env`, handing that one too. The log's
+    /// names hold neither key, neither the listed secret — and both
+    /// `OMATIK_HOME` and `PATH`, which nothing filters. The table is
+    /// written before `write_mcp_server`, which appends to the file.
+    #[test]
+    fn a_server_gets_the_filtered_environments_names() {
+        let world = sandbox();
+        let listed = "LANE_SECRET_VARIABLE";
+        std::fs::write(
+            world.work.join("omatik.toml"),
+            "[secrets]\nenv = [\"LANE_SECRET_VARIABLE\"]\n",
+        )
+        .expect("the sandbox's omatik.toml is written");
+        let log = write_mcp_server(&world.work, "env");
+        let model = start_server();
+        model.script(text_stream("All done."));
+        let args = json_run(&model, "Say hello.");
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let outcome = run_binary(
+            &refs,
+            &[
+                (
+                    "OMATIK_API_KEY".to_owned(),
+                    "an-omatik-key-not-real".to_owned(),
+                ),
+                (
+                    "OPENAI_API_KEY".to_owned(),
+                    "an-openai-key-not-real".to_owned(),
+                ),
+                (listed.to_owned(), "a-secret-value-not-real".to_owned()),
+            ],
+            &world.work,
+            &world.home,
+            b"",
+        );
+
+        assert_eq!(outcome.code, 0, "the run completed: {:?}", outcome.stderr);
+        // The binary's end closed the server's input: the script is
+        // over, so the log is whole. It holds no process id — `env`
+        // writes names, not pids — and starts nothing that could
+        // outlive it, so no guard and no wait are needed here.
+        let written = std::fs::read_to_string(&log).expect("the log is written");
+        assert!(
+            !written.contains("OMATIK_API_KEY"),
+            "the key variable's name is filtered: {written:?}"
+        );
+        assert!(
+            !written.contains("OPENAI_API_KEY"),
+            "the second key's name is filtered: {written:?}"
+        );
+        assert!(
+            !written.contains(listed),
+            "the listed secret's name is filtered: {written:?}"
+        );
+        assert!(
+            written.contains("OMATIK_HOME") && written.contains("PATH"),
+            "the names nothing filters are there: {written:?}"
+        );
+        assert!(
+            !written.contains('='),
+            "the script strips every value: {written:?}"
+        );
+    }
 }
