@@ -82,13 +82,13 @@ pub fn guard(address: SocketAddr, token: Option<String>) -> Result<Guard, Refusa
 }
 
 /// Whether what a request carried in its `Authorization` header answers
-/// the expected token. The header's value is read by hand from the
+/// the expected token. Crate-internal: the routes' middleware calls it. The header's value is read by hand from the
 /// header map; `None` is a request without the header. The scheme is
 /// spelled as the page tells a client's author to spell it, `Bearer`,
 /// and the tokens are compared in constant time: an answer that came
 /// early or late for a wrong token of the same shape would tell an
 /// attacker how much of it was right.
-pub fn authorizes(expected: &str, header: Option<&str>) -> bool {
+pub(crate) fn authorizes(expected: &str, header: Option<&str>) -> bool {
     if is_no_token(expected) {
         // An empty token is no token (question 75): nothing answers
         // it, and nothing of the machine is given away by the early
@@ -123,8 +123,8 @@ pub fn authorizes(expected: &str, header: Option<&str>) -> bool {
 /// name: `127.0.0.1`, `localhost` or `[::1]`, each with or without a
 /// port, in either letter case. A missing `Host` is a name that is
 /// not loopback. One comparison and nothing secret: no constant time
-/// is needed.
-pub fn host_is_loopback(host: Option<&str>) -> bool {
+/// is needed. Crate-internal: the routes' middleware calls it.
+pub(crate) fn host_is_loopback(host: Option<&str>) -> bool {
     let Some(host) = host else {
         return false;
     };

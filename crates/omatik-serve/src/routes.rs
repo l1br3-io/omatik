@@ -165,8 +165,10 @@ async fn start_run(State(state): State<Arc<Inner>>, Body(body): Body<RunBody>) -
     let cancel = omatik_core::adapter::Cancel::new();
     // The run's questions wait in its mailbox, and `/answer` takes
     // them from there to answer them. One question at a time: the
-    // core asks about one call at a time, and the ask of the next
-    // call waits until the mailbox has room again.
+    // core asks about one call at a time, and if the mailbox still
+    // held one, the ask of the next call would refuse at once (its
+    // `try_send` fails) and the call would be denied — which is why
+    // the mailbox never really fills.
     let (questions, question_receiver) = mpsc::channel::<WaitingQuestion>(1);
     state.runs.lock().expect("the runs lock holds").insert(
         run.as_str().to_owned(),
@@ -316,10 +318,11 @@ async fn list_runs(State(state): State<Arc<Inner>>) -> Response {
     }
 }
 
-/// `GET /v1/runs/{run id}/events`: the stored events of one run, one
-/// JSON per line, byte for byte what its session file holds — for a
-/// client that lost the stream. The lines come through the core's
-/// `Store` trait; the store's own reader is private to that crate.
+/// `GET /v1/runs/{run id}/events`: the complete lines of a run's
+/// session file, one JSON per line — for a client that lost the
+/// stream. A last line that is not complete (a crash wrote it) is
+/// not served. The lines come through the core's `Store` trait; the
+/// store's own reader is private to that crate.
 async fn run_events(State(state): State<Arc<Inner>>, Path(run_id): Path<String>) -> Response {
     // A run id of another shape is 400.
     let Some(run_id) = RunId::from_text(&run_id) else {

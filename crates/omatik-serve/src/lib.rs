@@ -53,7 +53,7 @@ use tokio::sync::mpsc;
 pub mod prelude {
     //! The items a user of `omatik-serve` almost always names.
 
-    pub use crate::guard::{self, Guard};
+    pub use crate::guard::{Guard, Refusal, guard};
     pub use crate::{AgentBuilder, BuiltAgent, ServeError, ServeParts, serve};
 }
 
