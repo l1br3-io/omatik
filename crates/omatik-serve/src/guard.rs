@@ -15,8 +15,10 @@ use std::net::SocketAddr;
 use subtle::ConstantTimeEq;
 
 /// What the guard says about an address the server is about to listen
-/// on.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// on. Its `Debug` shows which kind it is and not the token: a guard
+/// printed in a log or a panic must not carry the one thing it exists
+/// to keep.
+#[derive(Clone, PartialEq, Eq)]
 pub enum Guard {
     /// A loopback address: the programs of one user are the only ones
     /// that reach it, and no request is checked.
@@ -25,6 +27,14 @@ pub enum Guard {
     /// `Authorization: Bearer <token>`, and the token is compared in
     /// constant time.
     Bearer(String),
+}
+impl std::fmt::Debug for Guard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Guard::Loopback => f.write_str("Loopback"),
+            Guard::Bearer(_) => f.write_str("Bearer(<token>)"),
+        }
+    }
 }
 
 /// The refusal to listen: the address is not loopback, and no usable
@@ -88,9 +98,21 @@ pub fn authorizes(expected: &str, header: Option<&str>) -> bool {
     let Some(header) = header else {
         return false;
     };
-    let Some(presented) = header.strip_prefix("Bearer ") else {
+    // The scheme is a token read without case (RFC 7235, section
+    // 2.1), and one or more spaces follow it; the token after them is
+    // taken as it came. A tab is no space, and a scheme with no space
+    // after it is no credentials line.
+    let Some((scheme, rest)) = header.split_once(' ') else {
         return false;
     };
+    if !scheme.eq_ignore_ascii_case("Bearer") {
+        return false;
+    }
+    // One space came with the split; the run of spaces after it is
+    // the rest of the separator, and the token is what follows, as it
+    // came. A rest that is all spaces holds no token, and the compare
+    // answers no to it.
+    let presented = rest.trim_start_matches(' ');
     // `ct_eq` answers not-equal for slices of different lengths, so a
     // shorter or a longer token is refused like a wrong one, and the
     // compare takes the same time for every token of one length.
@@ -193,15 +215,45 @@ mod tests {
         );
     }
 
-    /// The right token in the `Bearer` form is taken; anything else,
-    /// with or without the header, is not.
+    /// The scheme is read in either letter case (RFC 7235, section
+    /// 2.1), then one or more spaces, then the token as it came; a
+    /// tab after the scheme is no separator. The page still spells
+    /// `Bearer`; nothing here changes that.
     #[test]
-    fn the_bearer_form_with_the_right_token_is_taken_and_anything_else_is_not() {
+    fn the_scheme_is_read_in_either_letter_case_and_one_or_more_spaces() {
         assert!(authorizes("a-token", Some("Bearer a-token")));
-        assert!(!authorizes("a-token", None), "no header at all");
-        assert!(!authorizes("a-token", Some("a-token")), "no scheme");
-        assert!(!authorizes("a-token", Some("bearer a-token")));
-        assert!(!authorizes("a-token", Some("Bearer other")));
+        assert!(authorizes("a-token", Some("bearer a-token")));
+        assert!(authorizes("a-token", Some("BEARER a-token")));
+        assert!(authorizes("a-token", Some("BeArEr a-token")));
+        assert!(authorizes("a-token", Some("Bearer  a-token")), "two spaces");
+        assert!(
+            authorizes("a-token", Some("Bearer   a-token")),
+            "three spaces"
+        );
+        // A tab is not a space, and a scheme with no space is no
+        // credentials line.
+        assert!(!authorizes("a-token", Some("Bearer\ta-token")));
+        assert!(!authorizes("a-token", Some("BearerX a-token")));
+        // The wrong token in any case is refused, as before.
+        assert!(!authorizes("a-token", Some("bearer other")));
+        assert!(!authorizes("a-token", Some("BEARER other")));
+    }
+
+    /// `Debug` on a `Guard` shows which kind it is and not the
+    /// token: a guard printed in a log or a panic must not carry the
+    /// one thing it exists to keep.
+    #[test]
+    fn the_debug_of_a_guard_shows_the_kind_and_not_the_token() {
+        let decided = guard(on_the_network(), Some("a-long-token-value".to_owned()))
+            .expect("a token was given");
+        let shown = format!("{decided:?}");
+        assert_eq!(shown, "Bearer(<token>)", "the kind is named: {shown}");
+        assert!(
+            !shown.contains("a-long-token-value"),
+            "the token is not in the text: {shown}"
+        );
+        let shown = format!("{:?}", guard(loopback(), None).expect("loopback"));
+        assert!(shown.contains("Loopback"), "{shown}");
     }
 
     /// An empty token, and one made of blanks only, is no token

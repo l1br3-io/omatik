@@ -403,10 +403,14 @@ pub(crate) async fn check_token(
             .get("authorization")
             .and_then(|value| value.to_str().ok());
         if !guard::authorizes(expected, presented) {
-            return error_json(
+            let mut response = error_json(
                 StatusCode::UNAUTHORIZED,
                 "a token is required: Authorization: Bearer <token>",
             );
+            response
+                .headers_mut()
+                .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+            return response;
         }
     }
     next.run(request).await
@@ -560,6 +564,21 @@ mod tests {
             .request("GET", "/v1/runs", None, None, None)
             .expect("the head is read");
         assert_eq!(head.status(), 401, "no token, no answer");
+        assert_eq!(
+            head.header("www-authenticate"),
+            Some("Bearer"),
+            "the 401 names its challenge (RFC 7235, section 3.1)"
+        );
+
+        let head = client
+            .request("GET", "/v1/runs", Some("wrong-token"), None, None)
+            .expect("the head is read");
+        assert_eq!(head.status(), 401, "a wrong token, no answer");
+        assert_eq!(
+            head.header("www-authenticate"),
+            Some("Bearer"),
+            "the 401 names its challenge here too"
+        );
 
         let head = client
             .request("GET", "/v1/runs", Some("a-long-token-value"), None, None)
