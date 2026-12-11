@@ -725,13 +725,14 @@ mod tests {
             },
         ));
         let ended = tokio::time::timeout(Duration::from_secs(2), serving).await;
-        assert!(
-            ended.is_ok(),
-            "the server ended at once: the stop asked before serving is not lost"
-        );
-        ended
-            .expect("the task joined")
-            .expect("the server ended without an error");
+        match ended {
+            Ok(Ok(Ok(()))) => {}
+            Ok(Ok(Err(error))) => panic!("the server ended without an error: {error}"),
+            Ok(Err(join)) => panic!("the serving task did not fail: {join}"),
+            Err(_elapsed) => {
+                panic!("the stop asked before serving is not lost: the server did not end")
+            }
+        }
     }
 
     /// Starts the server on 127.0.0.1 with port 0: no token, or one.
