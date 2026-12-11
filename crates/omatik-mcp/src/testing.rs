@@ -67,7 +67,7 @@ esac
 while IFS= read -r line; do
   printf '%s\n' "$line" >> "$log"
   case "$mode" in
-  silent)
+  silent | hang)
     continue
     ;;
   esac

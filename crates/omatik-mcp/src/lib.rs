@@ -245,7 +245,7 @@ impl omatik_core::adapter::Tools for Mcp {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use omatik_core::adapter::{CallRequest, Cancel, Tools as CoreTools};
 
@@ -294,6 +294,99 @@ mod tests {
             None,
             "an empty tool name is refused"
         );
+    }
+
+    /// A cancel while a server is still starting ends the wait at once
+    /// (question 78): getting ready comes back within a bound with no
+    /// tool and no problem — the run goes on to its stopped end, and
+    /// no line says the handshake timed out — and the server and the
+    /// sleep it left are gone. The piece's connect limit is its own,
+    /// at 10 seconds, longer than the bound, so only the cancel can
+    /// end the wait in time.
+    #[test]
+    fn a_cancel_while_a_server_is_starting_ends_the_wait_at_once() {
+        let dir = TestDir::new();
+        let script = dir.write("fake-mcp.sh", &crate::testing::script_text());
+        let log = dir.file("requests-hang.log");
+        let text = format!(
+            "[[mcp.servers]]\nname = \"docs\"\ncommand = \"/bin/sh\"\nargs = [{script:?}, {log:?}, \"hang\"]\n",
+            script = script.display(),
+            log = log.display(),
+        );
+        let servers = ServerList::parse(&text).expect("the server parses");
+        let cancel = Cancel::new();
+        let piece = crate::Mcp::new(
+            servers,
+            Vec::new(),
+            Duration::from_secs(10),
+            Duration::from_secs(10),
+            dir.path(),
+            cancel.clone(),
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("the test runtime builds");
+        let started = Instant::now();
+        let handle = runtime.spawn(async move { piece.ready().await });
+        // The script's own id and the sleeper's, as `hang` writes them,
+        // first in the log. The wait sits on the runtime, so the task
+        // that starts the server is driven while it polls.
+        let pids = runtime.block_on(async {
+            let started_log = Instant::now();
+            loop {
+                if let Ok(written) = std::fs::read_to_string(&log) {
+                    let lines: Vec<&str> = written.lines().collect();
+                    if lines.len() >= 2 {
+                        let script_pid: i32 =
+                            lines[0].trim().parse().expect("the script's process id");
+                        let sleeper: i32 =
+                            lines[1].trim().parse().expect("the sleeper's process id");
+                        break (script_pid, sleeper);
+                    }
+                }
+                assert!(
+                    started_log.elapsed() < TEST_BOUND,
+                    "the two process ids were never written"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+        // A red run or a panic must not leave either behind.
+        let _guards = (EndByPid(pids.0), EndByPid(pids.1));
+        // The flag goes 300 milliseconds after getting ready started.
+        std::thread::sleep(Duration::from_millis(300));
+        cancel.cancel();
+        // Getting ready comes back within the bound, with no tool and
+        // no problem: no line says the handshake timed out.
+        let ready =
+            runtime.block_on(async { tokio::time::timeout(Duration::from_secs(3), handle).await });
+        let ready = ready.expect("ready came back within the bound");
+        let ready = ready.expect("getting ready did not panic");
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "ready returned within the bound: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            ready.problems.is_empty(),
+            "no problem: {:?}",
+            ready.problems
+        );
+        assert!(ready.tools.is_empty(), "no tool: {:?}", ready.tools);
+        // The server and its sleeper are gone, the way the group
+        // guard's test checks: asked by signal 0, until both say no.
+        let mut gone = false;
+        for _ in 0..100 {
+            let script_alive = unsafe { libc::kill(pids.0, 0) } == 0;
+            let sleeper_alive = unsafe { libc::kill(pids.1, 0) } == 0;
+            if !script_alive && !sleeper_alive {
+                gone = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(gone, "the server and its sleeper are gone");
     }
 
     /// Getting ready starts the server and joins its list: the tools
