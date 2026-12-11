@@ -529,6 +529,22 @@ pub(crate) fn error_json(status: StatusCode, message: impl Into<String>) -> Resp
     (status, Json(serde_json::json!({ "error": message.into() }))).into_response()
 }
 
+/// An error that is written before the request's body was read: the
+/// 401 of the token, the 403 of the `Host`, and the 413 of a body
+/// over its limit. The server stops reading and ends the connection
+/// after the answer, and this header is what says so, so a client
+/// sends its next request on a connection of its own. Without the
+/// header, whether the connection ends is the race of the server
+/// library's drain against the client's write (hyper 1.13.1,
+/// `poll_drain_or_close_read`).
+pub(crate) fn error_json_close(status: StatusCode, message: impl Into<String>) -> Response {
+    let mut response = error_json(status, message);
+    response
+        .headers_mut()
+        .insert(header::CONNECTION, HeaderValue::from_static("close"));
+    response
+}
+
 /// The token check: when a token was handed in, every request needs
 /// `Authorization: Bearer <token>`, compared in constant time. With
 /// none handed in, nothing is checked: a loopback server needs no
@@ -544,7 +560,9 @@ pub(crate) async fn check_token(
             .get("authorization")
             .and_then(|value| value.to_str().ok());
         if !guard::authorizes(expected, presented) {
-            let mut response = error_json(
+            // Written before the body is read: the connection ends
+            // after it, and the head says so.
+            let mut response = error_json_close(
                 StatusCode::UNAUTHORIZED,
                 "a token is required: Authorization: Bearer <token>",
             );
@@ -573,7 +591,9 @@ pub(crate) async fn check_host(
             .get("host")
             .and_then(|value| value.to_str().ok());
         if !guard::host_is_loopback(host) {
-            return error_json(
+            // Written before the body is read: the connection ends
+            // after it, and the head says so.
+            return error_json_close(
                 StatusCode::FORBIDDEN,
                 "a Host that is not loopback needs a token: Authorization: Bearer <token>",
             );
@@ -700,8 +720,11 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn with_a_token_a_request_without_it_is_401_and_with_it_is_200() {
         let server = start(Some("a-long-token-value")).await;
-        let mut client = server.client();
 
+        // Each request after a 401 goes on a connection of its own:
+        // the 401 ends the connection after its answer (fix round
+        // three).
+        let mut client = server.client();
         let head = client
             .request("GET", "/v1/runs", None, None, None)
             .expect("the head is read");
@@ -712,6 +735,7 @@ mod tests {
             "the 401 names its challenge (RFC 7235, section 3.1)"
         );
 
+        let mut client = server.client();
         let head = client
             .request("GET", "/v1/runs", Some("wrong-token"), None, None)
             .expect("the head is read");
@@ -722,6 +746,7 @@ mod tests {
             "the 401 names its challenge here too"
         );
 
+        let mut client = server.client();
         let head = client
             .request("GET", "/v1/runs", Some("a-long-token-value"), None, None)
             .expect("the head is read");
@@ -768,6 +793,71 @@ mod tests {
             )
             .expect("the head is read");
         assert_eq!(head.status(), 200);
+    }
+
+    /// The next read on a socket the server has ended: the read ends
+    /// at once, with an end of the connection or a reset. A read that
+    /// waits for its bound is a server that kept the connection open.
+    fn the_server_ended(client: &mut Client) -> bool {
+        match client.send_raw("GET /v1/runs HTTP/1.1\r\nhost: 127.0.0.1\r\n\r\n") {
+            Err(error) => matches!(
+                error.kind(),
+                std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
+            ),
+            Ok(_) => false,
+        }
+    }
+
+    /// A 401 is written before the request's body is read: the server
+    /// stops reading and ends the connection after the answer, and
+    /// the head says so, so a client sends its next request on a
+    /// connection of its own (fix round three).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_401_says_connection_close_and_ends_the_connection() {
+        let server = start(Some("a-long-token-value")).await;
+        let mut client = server.client();
+        let head = client
+            .request("POST", "/v1/runs", None, Some(r#"{"prompt":"x"}"#), None)
+            .expect("the head is read");
+        assert_eq!(head.status(), 401, "no token, no run");
+        assert_eq!(
+            head.header("connection"),
+            Some("close"),
+            "the head says the connection ends"
+        );
+        let _ = client.body_bytes().expect("the refusal's body is read");
+        assert!(
+            the_server_ended(&mut client),
+            "the connection ended after the answer"
+        );
+    }
+
+    /// A 403, the same shape: written before the body is read, and
+    /// the connection ends after it (fix round three).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_403_says_connection_close_and_ends_the_connection() {
+        let server = start(None).await;
+        let mut client = server.client();
+        let head = client
+            .request(
+                "POST",
+                "/v1/runs",
+                None,
+                Some(r#"{"prompt":"x"}"#),
+                Some("evil.example"),
+            )
+            .expect("the head is read");
+        assert_eq!(head.status(), 403, "a host that is not loopback, no token");
+        assert_eq!(
+            head.header("connection"),
+            Some("close"),
+            "the head says the connection ends"
+        );
+        let _ = client.body_bytes().expect("the refusal's body is read");
+        assert!(
+            the_server_ended(&mut client),
+            "the connection ended after the answer"
+        );
     }
 
     /// A run whose ask is refused, whatever marks its entry carries:

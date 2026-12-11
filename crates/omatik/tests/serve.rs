@@ -532,6 +532,10 @@ fn the_flag_token_beats_the_environment_and_requests_without_it_are_401() {
         401,
         "a run without the token is refused"
     );
+    // Each request after a 401 goes on a connection of its own: the
+    // 401 is written before the body is read, and the connection
+    // ended after it (fix round three).
+    let mut client = connect_client(address);
     assert_eq!(
         start_run(
             &mut client,
@@ -542,6 +546,7 @@ fn the_flag_token_beats_the_environment_and_requests_without_it_are_401() {
         401,
         "the environment value is not the token when the flag carries one"
     );
+    let mut client = connect_client(address);
     assert_eq!(
         start_run(&mut client, Some(TOKEN), r#"{"prompt":"Say hello."}"#).status(),
         200,

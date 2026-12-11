@@ -205,6 +205,11 @@ ends, and HTTP/1.1 gives no second request on that connection its
 turn: a client that sends its answer over the stream's connection
 waits for the whole run before the server even reads it.
 
+A 401 or a 403 is answered before the request's body is read, and the
+connection is closed after the answer (the head names
+`connection: close`, as a 413 does too): send the next request on a
+connection of its own.
+
 A run started over HTTP is a run whole, as `omatik run` starts one:
 the hooks in the `omatik.toml` of its working directory run,
 `run_started` included. A hook's input names the run by the id of
@@ -221,11 +226,11 @@ reason.
 | 202 | the cancel was taken | the run ends `stopped`; keep reading its stream |
 | 204 | the answer was taken | the run goes on |
 | 400 | a wrong body in any way: text that is not JSON, a field of the wrong kind, a missing `prompt`, an unknown field; a blank prompt; a run id or a `resume` that is not the shape of a run id; a `resume` the store does not have; a `cwd` that is not a directory; no model set anywhere; a broken `omatik.toml` | read `error` and fix the request |
-| 401 | a token is required and the request carries none, or the wrong one | send `Authorization: Bearer <token>`; the answer carries `WWW-Authenticate: Bearer` |
-| 403 | the `Host` header is not a loopback name and the server has no token | talk to the loopback address, or use a token |
+| 401 | a token is required and the request carries none, or the wrong one | send `Authorization: Bearer <token>`; the answer carries `WWW-Authenticate: Bearer`, and the connection closes after it |
+| 403 | the `Host` header is not a loopback name and the server has no token | talk to the loopback address, or use a token; the connection closes after this answer |
 | 404 | a well-shaped run id of a run that does not exist — nothing in progress, no stored events, no such run | check the id |
 | 409 | an answer when no question waits | do not answer twice |
-| 413 | the body is over 1 MiB | send a smaller body |
+| 413 | the body is over 1 MiB | send a smaller body, on a new connection |
 | 415 | the `Content-Type` is not JSON | send `content-type: application/json` |
 | 500 | the store could not be read | the server's side; retry |
 

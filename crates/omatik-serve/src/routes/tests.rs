@@ -1341,6 +1341,20 @@ async fn a_body_over_1_mib_is_413() {
         .request("POST", "/v1/runs", None, Some(&one_over), None)
         .expect("the head is read");
     assert_eq!(head.status(), 413, "one byte over is refused");
+    assert_eq!(
+        head.header("connection"),
+        Some("close"),
+        "the read of the body stopped, and the head says the connection ends"
+    );
+    let _ = client.body_bytes().expect("the refusal's body is read");
+    assert!(
+        the_server_ended(&mut client),
+        "the connection ended after the answer"
+    );
+    // The next request goes on a connection of its own: the 413 is
+    // written before the body is read, and the connection ended
+    // after it (fix round three).
+    let mut fresh = world.client();
     let under = format!(
         "{}{}{}",
         r#"{"prompt":""#,
@@ -1348,10 +1362,23 @@ async fn a_body_over_1_mib_is_413() {
         r#""}"#
     );
     assert_eq!(under.len(), 1_048_576, "exactly at the limit");
-    let head = client
+    let head = fresh
         .request("POST", "/v1/runs", None, Some(&under), None)
         .expect("the head is read");
     assert_eq!(head.status(), 200, "exactly at the limit is taken");
+}
+
+/// The next read on a socket the server has ended: an end of the
+/// connection or a reset, at once. A read that waits for its bound
+/// is a server that kept the connection open.
+fn the_server_ended(client: &mut Client) -> bool {
+    match client.send_raw("GET /v1/runs HTTP/1.1\r\nhost: 127.0.0.1\r\n\r\n") {
+        Err(error) => matches!(
+            error.kind(),
+            io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset
+        ),
+        Ok(_) => false,
+    }
 }
 
 /// A body whose content type is not JSON is 415, as axum gives
@@ -1691,6 +1718,10 @@ async fn a_writing_route_answers_401_without_the_token_and_200_with_it() {
         .request("POST", "/v1/runs", None, Some(r#"{"prompt":"x"}"#), None)
         .expect("the head is read");
     assert_eq!(head.status(), 401, "no token, no run");
+    // The 401 is written before the body is read, and the connection
+    // ended after it: the next request goes on a connection of its
+    // own (fix round three).
+    let mut client = world.client();
     let head = client
         .request(
             "POST",

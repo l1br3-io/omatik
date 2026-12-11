@@ -33,7 +33,7 @@ use tokio::sync::mpsc;
 use crate::stream::{StreamSink, stream_body};
 use crate::{
     ActiveRun, Inner, ServerAsk, WaitingQuestion, check_host, check_token, error_json,
-    server_header,
+    error_json_close, server_header,
 };
 
 /// The most bytes a request body may hold. The layer is put on in
@@ -82,7 +82,14 @@ where
                     StatusCode::UNPROCESSABLE_ENTITY => StatusCode::BAD_REQUEST,
                     other => other,
                 };
-                Err(error_json(status, rejection.body_text()))
+                // A body over its limit is refused before the whole
+                // body is read: the connection ends after the answer,
+                // and the head says so.
+                if status == StatusCode::PAYLOAD_TOO_LARGE {
+                    Err(error_json_close(status, rejection.body_text()))
+                } else {
+                    Err(error_json(status, rejection.body_text()))
+                }
             }
         }
     }

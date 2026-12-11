@@ -99,7 +99,10 @@ impl Client {
     /// not read: a stream is read line by line with [`Client::body_line`],
     /// and a whole body with [`Client::body_bytes`]. An earlier answer
     /// whose body no test ever read is walked past first, so this head
-    /// is read from where it starts. The `Host` header names the
+    /// is read from where it starts. After an answer that names
+    /// `connection: close` there is nothing to walk past: the
+    /// connection ended, and the test makes a new client. The `Host`
+    /// header names the
     /// address the client connected to, unless `host` hands in
     /// another; the head is read even when the write ended early — a
     /// server that answers and closes while a body is still being
