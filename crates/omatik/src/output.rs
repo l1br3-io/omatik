@@ -235,7 +235,10 @@ where
 /// The shape of a call as the activity lines spell it: `shell: <command>`
 /// for a shell call, the tool's name and its arguments as JSON for
 /// every other tool.
-fn call_shape(tool: &str, arguments: &serde_json::Map<String, serde_json::Value>) -> String {
+pub(crate) fn call_shape(
+    tool: &str,
+    arguments: &serde_json::Map<String, serde_json::Value>,
+) -> String {
     if tool == "shell"
         && let Some(command) = arguments.get("command").and_then(serde_json::Value::as_str)
     {

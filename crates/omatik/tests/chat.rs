@@ -4,6 +4,9 @@
 //! the test's own and its exit code comes back over a channel with a
 //! bound, so a wrong design fails instead of hanging.
 
+// The harness is shared with tests/run.rs, and this file uses a part
+// of it: the helpers this binary does not call are not dead there.
+#[allow(dead_code)]
 mod harness;
 
 use harness::{FakeModelServer, Sandbox, ScriptedResponse, sandbox, start_server, text_stream};
@@ -716,5 +719,328 @@ fn a_run_that_cannot_be_found_is_one_line_and_the_session_goes_on() {
         server.requests().len(),
         0,
         "nothing starts for a run that cannot be found"
+    );
+}
+
+/// The arguments of the one shell call the ask tests use.
+fn echo_call(arguments: &str) -> harness::ScriptedResponse {
+    harness::tool_call_stream("call_1", "shell", arguments)
+}
+
+/// `y` allows the call once: the tool runs, the `tool.result` says
+/// `allowed_by: "ask"`, and the answer goes on.
+#[test]
+fn y_runs_the_tool_and_the_answer_goes_on() {
+    let world = sandbox();
+    let server = start_server();
+    server.script(echo_call(r#"{"command":"echo asked"}"#));
+    server.script(text_stream("the answer goes on."));
+    let lines = TestLines::new();
+    let done = serve_soon(
+        a_request(lines.clone(), None, Some("test-model".to_owned()), None),
+        world.work.clone(),
+        environment(&world, &server),
+    );
+    lines.feed("ask the tool");
+    lines.wait_for("y: allow once");
+    lines.feed("y");
+    lines.feed("/quit");
+    assert_eq!(the_code(done), 0, "the session ends");
+    let transcript = lines.transcript();
+    assert!(
+        transcript.contains("the answer goes on."),
+        "the answer goes on after the call: {transcript:?}"
+    );
+    // The tool ran, and the model got what it printed.
+    let second = request_body(&server, 1);
+    assert!(
+        second.contains("asked"),
+        "the tool's output is in what the model is asked with: {second}"
+    );
+    // The session file says who allowed it.
+    let files = session_files(&world);
+    let session = std::fs::read_to_string(&files[0]).expect("the session is readable");
+    assert!(
+        session.contains(r#""kind":"tool.result""#) && session.contains(r#""allowed_by":"ask""#),
+        "the tool result says allowed_by ask: {session}"
+    );
+}
+
+/// `n` denies the call: `tool.denied` with `by: "ask"`, and the
+/// answer goes on.
+#[test]
+fn n_denies_the_call_and_the_answer_goes_on() {
+    let world = sandbox();
+    let server = start_server();
+    server.script(echo_call(r#"{"command":"echo asked"}"#));
+    server.script(text_stream("the answer goes on."));
+    let lines = TestLines::new();
+    let done = serve_soon(
+        a_request(lines.clone(), None, Some("test-model".to_owned()), None),
+        world.work.clone(),
+        environment(&world, &server),
+    );
+    lines.feed("ask the tool");
+    lines.wait_for("y: allow once");
+    lines.feed("n");
+    lines.feed("/quit");
+    assert_eq!(the_code(done), 0, "the session ends");
+    let transcript = lines.transcript();
+    assert!(
+        transcript.contains("the answer goes on."),
+        "the answer goes on after the denial: {transcript:?}"
+    );
+    let files = session_files(&world);
+    let session = std::fs::read_to_string(&files[0]).expect("the session is readable");
+    assert!(
+        session.contains(r#""kind":"tool.denied""#) && session.contains(r#""by":"ask""#),
+        "the denial says by ask: {session}"
+    );
+    assert!(
+        !session.contains(r#""kind":"tool.result""#),
+        "nothing of the tool ran: {session}"
+    );
+    // The model was told the call was denied.
+    let second = request_body(&server, 1);
+    assert!(
+        second.contains("denied"),
+        "the denial is in what the model is asked with: {second}"
+    );
+}
+
+/// `a` allows this exact call for the rest of the session: the same
+/// call again in a later run gets no question, and the same tool with
+/// other arguments is asked.
+#[test]
+fn a_remembers_this_exact_call_for_the_rest_of_the_session() {
+    let world = sandbox();
+    let server = start_server();
+    server.script(echo_call(r#"{"command":"echo asked"}"#));
+    server.script(text_stream("the first answer."));
+    server.script(echo_call(r#"{"command":"echo asked"}"#));
+    server.script(text_stream("the second answer."));
+    server.script(echo_call(r#"{"command":"echo other"}"#));
+    server.script(text_stream("the third answer."));
+    let lines = TestLines::new();
+    let done = serve_soon(
+        a_request(lines.clone(), None, Some("test-model".to_owned()), None),
+        world.work.clone(),
+        environment(&world, &server),
+    );
+    lines.feed("first");
+    lines.wait_for("y: allow once");
+    lines.feed("a");
+    lines.wait_for("the first answer.");
+    lines.feed("second");
+    lines.wait_for("the second answer.");
+    lines.feed("third");
+    lines.wait_for("y: allow once");
+    lines.feed("y");
+    lines.feed("/quit");
+    assert_eq!(the_code(done), 0, "the session ends");
+    let transcript = lines.transcript();
+    assert_eq!(
+        transcript.matches("y: allow once").count(),
+        2,
+        "the remembered call was not asked again; the call with other arguments was: {transcript:?}"
+    );
+    // Both runs of the remembered call ran the tool with allowed_by
+    // ask, the second one without a question.
+    let files = session_files(&world);
+    let allowed: Vec<String> = files
+        .iter()
+        .map(|path| std::fs::read_to_string(path).expect("the session is readable"))
+        .filter(|session| session.contains(r#""kind":"tool.result""#))
+        .collect();
+    assert_eq!(allowed.len(), 3, "three calls ran the tool: {allowed:?}");
+    for session in &allowed {
+        assert!(
+            session.contains(r#""allowed_by":"ask""#),
+            "each ran call was allowed by ask: {session}"
+        );
+    }
+    // The second run asked no question: its session holds no
+    // permission.asked. The files are named by run id, so the run is
+    // found by what it holds, not by its place in the sort.
+    let second = files
+        .iter()
+        .map(|path| std::fs::read_to_string(path).expect("the session is readable"))
+        .find(|session| session.contains(r#""text":"second""#))
+        .expect("the second run is saved");
+    assert!(
+        !second.contains(r#""kind":"permission.asked""#),
+        "the remembered call was allowed before the policy was asked: {second}"
+    );
+}
+
+/// A closed input at a question denies the call, and the question is
+/// not left open: the answer goes on, and the session then ends the
+/// way a closed input ends it.
+#[test]
+fn a_closed_input_at_a_question_denies_the_call() {
+    let world = sandbox();
+    let server = start_server();
+    server.script(echo_call(r#"{"command":"echo asked"}"#));
+    server.script(text_stream("the answer goes on."));
+    let lines = TestLines::new();
+    let done = serve_soon(
+        a_request(lines.clone(), None, Some("test-model".to_owned()), None),
+        world.work.clone(),
+        environment(&world, &server),
+    );
+    lines.feed("ask the tool");
+    lines.wait_for("y: allow once");
+    lines.close();
+    assert_eq!(
+        the_code(done),
+        0,
+        "the closed input ends the session after the run"
+    );
+    let transcript = lines.transcript();
+    assert!(
+        transcript.contains("the answer goes on."),
+        "the run went on after the denial: {transcript:?}"
+    );
+    let files = session_files(&world);
+    let session = std::fs::read_to_string(&files[0]).expect("the session is readable");
+    assert!(
+        session.contains(r#""kind":"tool.denied""#),
+        "the closed input denied the call: {session}"
+    );
+}
+
+/// A stop while a question is open denies the call, nothing of the
+/// tool runs, the run ends `stopped`, and the next line is read at
+/// the prompt line: a line typed after the run has ended is the next
+/// prompt, and no line is lost (question 57).
+#[test]
+fn a_stop_while_a_question_is_open_denies_the_call_and_ends_the_run_stopped() {
+    let world = sandbox();
+    let server = start_server();
+    server.script(echo_call(r#"{"command":"echo asked"}"#));
+    server.script(text_stream("after the stop."));
+    let lines = TestLines::new();
+    let (stop, stop_in) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let request = a_request(
+        lines.clone(),
+        Some(stop_in),
+        Some("test-model".to_owned()),
+        None,
+    );
+    let done = serve_soon(request, world.work.clone(), environment(&world, &server));
+    lines.feed("ask the tool");
+    lines.wait_for("y: allow once");
+    // The stop, the way the watcher delivers one.
+    stop.send(()).expect("the stop feed is open");
+    // The run ends `stopped`, with the question denied and nothing of
+    // the tool run. The read the abandoned question left armed holds
+    // the session's own lines behind it until a line comes, so the
+    // run's end is watched in its session file before the next line
+    // is typed.
+    let deadline = Instant::now() + BOUND;
+    let stopped_session = loop {
+        let stopped = session_files(&world)
+            .iter()
+            .map(|path| std::fs::read_to_string(path).expect("the session is readable"))
+            .find(|session| session.contains(r#""status":"stopped""#));
+        if let Some(stopped) = stopped {
+            assert!(
+                stopped.contains(r#""kind":"tool.denied""#),
+                "the question was denied: {stopped}"
+            );
+            assert!(
+                !stopped.contains(r#""kind":"tool.result""#),
+                "nothing of the tool ran: {stopped}"
+            );
+            assert_eq!(
+                stopped.matches(r#""kind":"run.started""#).count(),
+                1,
+                "one run, the stopped one, saved on its own"
+            );
+            break stopped;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the run never ended stopped: {:?}",
+            session_files(&world)
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let _ = stopped_session;
+    // A line typed after the run has ended is the next prompt, and
+    // the session's own lines go out with it.
+    lines.feed("next");
+    lines.wait_for("the run was stopped.");
+    lines.wait_for("after the stop.");
+    lines.feed("/quit");
+    assert_eq!(the_code(done), 0, "the session ends");
+    let transcript = lines.transcript();
+    assert!(
+        transcript.contains("after the stop."),
+        "the typed line became the next prompt: {transcript:?}"
+    );
+    let files = session_files(&world);
+    assert_eq!(files.len(), 2, "the stopped run and the one after it");
+}
+
+/// `/new` forgets what `a` remembered: the same call that ran without
+/// a question before `/new` is asked again after it (question 72).
+#[test]
+fn new_forgets_the_calls_a_remembered() {
+    let world = sandbox();
+    let server = start_server();
+    server.script(echo_call(r#"{"command":"echo asked"}"#));
+    server.script(text_stream("the first answer."));
+    server.script(echo_call(r#"{"command":"echo asked"}"#));
+    server.script(text_stream("the second answer."));
+    server.script(echo_call(r#"{"command":"echo asked"}"#));
+    server.script(text_stream("the third answer."));
+    let lines = TestLines::new();
+    let done = serve_soon(
+        a_request(lines.clone(), None, Some("test-model".to_owned()), None),
+        world.work.clone(),
+        environment(&world, &server),
+    );
+    lines.feed("first");
+    lines.wait_for("y: allow once");
+    lines.feed("a");
+    lines.wait_for("the first answer.");
+    // The same call in a later run: no question the second time.
+    lines.feed("second");
+    lines.wait_for("the second answer.");
+    // After `/new`, the same call is asked again, and `y` lets it run.
+    lines.feed("/new");
+    lines.feed("third");
+    lines.wait_for("y: allow once");
+    lines.feed("y");
+    lines.wait_for("the third answer.");
+    lines.feed("/quit");
+    assert_eq!(the_code(done), 0, "the session ends");
+    let transcript = lines.transcript();
+    assert_eq!(
+        transcript.matches("y: allow once").count(),
+        2,
+        "the call was remembered until /new, and asked again after it: {transcript:?}"
+    );
+    // The question after `/new` is the one for the third prompt: the
+    // second run's session holds no permission.asked.
+    let files = session_files(&world);
+    let second = files
+        .iter()
+        .map(|path| std::fs::read_to_string(path).expect("the session is readable"))
+        .find(|session| session.contains(r#""text":"second""#))
+        .expect("the second run is saved");
+    assert!(
+        !second.contains(r#""kind":"permission.asked""#),
+        "the remembered call was not asked before /new: {second}"
+    );
+    let third = files
+        .iter()
+        .map(|path| std::fs::read_to_string(path).expect("the session is readable"))
+        .find(|session| session.contains(r#""text":"third""#))
+        .expect("the third run is saved");
+    assert!(
+        third.contains(r#""kind":"permission.asked""#),
+        "after /new the same call is asked: {third}"
     );
 }

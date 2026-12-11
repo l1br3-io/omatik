@@ -12,6 +12,8 @@
 //! of the session back, and a line typed while a run is going is read
 //! when the next prompt waits, so no line is lost.
 
+pub(crate) mod ask;
+
 use std::io::Write as _;
 use std::path::Path;
 use std::process::ExitCode;
@@ -124,7 +126,7 @@ pub struct ChatRequest {
 /// One message for the session's lines thread: the only two things
 /// that ever happen to the `Lines`.
 #[derive(Debug)]
-enum Out {
+pub(crate) enum Out {
     /// Write this text as it is.
     Write(String),
     /// Read one line and hand it on.
@@ -153,7 +155,7 @@ const YELLOW: &str = "33";
 /// stream of the session's own lines. Both are
 /// [`crate::output::for_stream`], and no second copy of the care is
 /// written.
-struct Router {
+pub(crate) struct Router {
     /// Where finished text goes: to the lines' one thread.
     out: std::sync::mpsc::Sender<Out>,
     /// Whether the stream of the session's own lines is a terminal.
@@ -279,11 +281,11 @@ impl std::io::Write for ActivityLines {
 /// The session's one thread of its own, the only user of the `Lines`.
 /// It writes what it is handed and reads when it is armed; while a
 /// read waits on a person, what the session writes waits behind it and
-/// goes out when the read is over. That is the shape that keeps the
-/// session testable (design C of the chunk): the runtime's side never
-/// waits on the terminal, it waits on channels — so a run streams
-/// while nobody types, and a stop is noticed while a question waits
-/// for an answer.
+/// goes out first when the read is over. That is the shape that keeps
+/// the session testable (design C of the chunk): the runtime's side
+/// never waits on the terminal, it waits on channels — so a run
+/// streams while nobody types, and a stop is noticed while a question
+/// waits for an answer.
 fn spawn_lines_owner(
     lines: Box<dyn Lines>,
     inbox: std::sync::mpsc::Receiver<Out>,
@@ -293,17 +295,29 @@ fn spawn_lines_owner(
         .name("omatik-chat-lines".to_owned())
         .spawn(move || {
             let mut lines = lines;
-            while let Ok(message) = inbox.recv() {
-                match message {
-                    Out::Write(text) => lines.write_line(&text),
-                    Out::Arm => {
+            // A read is armed and then waited for; between reads, the
+            // writes go out as they come. While a read waits on a
+            // person, what the session writes waits behind it, and
+            // goes out when the read is over — first, so the person
+            // reads what happened before the line they typed is taken
+            // as the next prompt. An arm among those is the duplicate
+            // of the read just delivered: its waiter was gone, and the
+            // delivered line is its answer.
+            loop {
+                match inbox.recv() {
+                    Ok(Out::Write(text)) => lines.write_line(&text),
+                    Ok(Out::Arm) => {
                         let line = lines.read_line();
+                        while let Ok(Out::Write(text)) = inbox.try_recv() {
+                            lines.write_line(&text);
+                        }
                         // The session is gone: the thread is done, and
                         // the line it read is nobody's.
                         if reads.send(line).is_err() {
                             break;
                         }
                     }
+                    Err(_) => break,
                 }
             }
         });
@@ -316,8 +330,10 @@ struct RunGate {
     /// The run's cancel flag, none when no run is going.
     cancel: Option<Cancel>,
     /// Where a question that waits for an answer learns that the stop
-    /// came. Set by the run's ask, taken by the stop.
-    pending_ask: Option<tokio::sync::oneshot::Sender<()>>,
+    /// came: the gate fires it once, at the stop, and the questions of
+    /// the run each watch it. Set when the run begins, taken by the
+    /// stop.
+    pending_ask: Option<tokio::sync::watch::Sender<bool>>,
 }
 
 /// What a stop arrives at: the run in progress, and the question it
@@ -341,8 +357,8 @@ impl Shared {
         match gate.cancel.take() {
             Some(cancel) => {
                 cancel.cancel();
-                if let Some(answer) = gate.pending_ask.take() {
-                    let _ = answer.send(());
+                if let Some(stop_ask) = gate.pending_ask.take() {
+                    let _ = stop_ask.send(true);
                 }
             }
             None => {
@@ -366,6 +382,13 @@ struct Session {
     prices: Option<(u64, u64)>,
     router: Arc<Mutex<Router>>,
     shared: Arc<Shared>,
+    /// Where a read is armed: the lines' one thread. The prompt line
+    /// and a question each arm one read, never at the same time.
+    outbox: std::sync::mpsc::Sender<Out>,
+    /// Where the armed read hands its line.
+    reads: Arc<tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<Option<String>>>>,
+    /// The calls `a` remembered, for the rest of the session.
+    remembered: Arc<Mutex<Vec<ask::CallKey>>>,
     /// The conversation the next run starts from: what the last run
     /// ended with, whatever way it ended.
     conversation: Vec<Message>,
@@ -439,16 +462,39 @@ impl Session {
             }
         };
         let Agent {
-            adapters,
+            mut adapters,
             model,
             turn_limit,
             secrets,
         } = agent;
         let cancel = Cancel::new();
+        // The run's question signal is at the gate before the run
+        // begins, so a stop that lands at any point of the run —
+        // before a question is written included — reaches it.
+        let (stop_ask, stop_asked) = tokio::sync::watch::channel(false);
         *self.shared.gate.lock().expect("the gate lock holds") = RunGate {
             cancel: Some(cancel.clone()),
-            pending_ask: None,
+            pending_ask: Some(stop_ask),
         };
+        // `a` wraps the assembled policy, whatever it is: a call the
+        // session remembers is allowed with the origin `ask` before
+        // the policy is asked, and nothing else changes. With no
+        // `omatik.toml` there is no assembled policy, and the wrapper
+        // is still there, so the remembered call is remembered.
+        adapters.policy = Some(Box::new(ask::AskPolicy::new(
+            adapters.policy.take(),
+            Arc::clone(&self.remembered),
+        )) as Box<dyn omatik_core::adapter::Policy>);
+        // The session is the run's ask: the question and its three
+        // answers, with the stop of this run at hand.
+        adapters.ask = Some(Box::new(ask::AskLines::new(
+            Arc::clone(&self.router),
+            self.outbox.clone(),
+            Arc::clone(&self.reads),
+            cancel.clone(),
+            stop_asked,
+            Arc::clone(&self.remembered),
+        )));
         let output = omatik_core::run::run(RunInput {
             adapters,
             conversation: std::mem::take(&mut self.conversation),
@@ -490,12 +536,7 @@ impl Session {
     /// or a prompt. It ends with the exit code of how the session was
     /// left: 0 on `/quit` or a closed input, 130 on a stop with no run
     /// going.
-    async fn run(
-        mut self,
-        mut reads: tokio::sync::mpsc::UnboundedReceiver<Option<String>>,
-        mut leave: tokio::sync::mpsc::UnboundedReceiver<()>,
-        outbox: std::sync::mpsc::Sender<Out>,
-    ) -> u8 {
+    async fn run(mut self, mut leave: tokio::sync::mpsc::UnboundedReceiver<()>) -> u8 {
         self.router
             .lock()
             .expect("the router lock holds")
@@ -521,11 +562,18 @@ impl Session {
                 router.write_prompt();
             }
             // The read is armed after the prompt is in the queue, so
-            // the lines' thread meets them in this order.
-            let _ = outbox.send(Out::Arm);
-            let line = tokio::select! {
-                read = reads.recv() => read.flatten(),
-                _ = leave.recv() => return 130,
+            // the lines' thread meets them in this order. The
+            // receiver's lock is held only for this wait: a question
+            // of a run takes it for its own wait, and the two waits
+            // never happen at once, because the loop waits only where
+            // no run is going.
+            let line = {
+                let mut reads = self.reads.lock().await;
+                let _ = self.outbox.send(Out::Arm);
+                tokio::select! {
+                    read = reads.recv() => read.flatten(),
+                    _ = leave.recv() => return 130,
+                }
             };
             let Some(text) = line else {
                 // No line at all: the input is over, and the session
@@ -539,10 +587,16 @@ impl Session {
             match trimmed {
                 "/quit" => return 0,
                 "/new" => {
-                    // The model forgets the earlier exchange: the next
-                    // run begins from nothing.
+                    // A new session begins with nothing of the one
+                    // before: the model forgets the earlier exchange,
+                    // and the calls `a` remembered are forgotten too
+                    // (question 72).
                     self.conversation = Vec::new();
                     self.last_run = None;
+                    self.remembered
+                        .lock()
+                        .expect("the remembered lock holds")
+                        .clear();
                 }
                 "/help" => {
                     let mut router = self.router.lock().expect("the router lock holds");
@@ -627,6 +681,7 @@ pub fn serve(
         }),
         leave,
     });
+    let reads = Arc::new(tokio::sync::Mutex::new(reads_receiver));
 
     // The first agent, before the banner: settings that cannot make an
     // agent are a usage error, and no banner is written (question 56).
@@ -679,6 +734,18 @@ pub fn serve(
         Ok(None)
     };
 
+    // A stop the caller feeds is a stop, the way the signal watcher's
+    // one is: each arrival does what a stop does. The real signal
+    // gets its watcher where `run` gets one.
+    if let Some(mut feed) = request.stop {
+        let shared_for_feed = Arc::clone(&shared);
+        runtime.spawn(async move {
+            while feed.recv().await.is_some() {
+                shared_for_feed.stop();
+            }
+        });
+    }
+
     let session = Session {
         settings: resolved,
         file_text,
@@ -688,12 +755,15 @@ pub fn serve(
         prices,
         router: Arc::clone(&router),
         shared,
+        outbox,
+        reads,
+        remembered: Arc::new(Mutex::new(Vec::new())),
         conversation: Vec::new(),
         last_run: None,
         ready: Some((agent, run_id)),
         begin_chain,
     };
-    let code = runtime.block_on(session.run(reads_receiver, leave_receiver, outbox));
+    let code = runtime.block_on(session.run(leave_receiver));
     // The session is over: every run has ended, every sink has taken
     // its events. The runtime is shut down in the background, the way
     // `run_agent` shuts one down, so the process does not wait for a
