@@ -27,7 +27,7 @@ use omatik_core::run::{RunId, RunInput};
 
 use crate::assemble::{Agent, AssembleError, assemble};
 use crate::output::TextSink;
-use crate::run::{WallClock, resume_from};
+use crate::run::WallClock;
 use crate::settings::{self, FileText, Flags, Settings, SettingsError, read_policy_file};
 use omatik_store::SessionStore;
 
@@ -850,13 +850,15 @@ pub fn serve(
         cancel.clone(),
     )?;
 
-    // The chain the flags ask for, read back the way `run` reads it
-    // back: one walk, no second copy of it. A run that cannot be found
-    // is one line, and the session goes on from nothing.
+    // The chain the flags ask for, read back by the store's
+    // `resume_from`, the one copy of the walk, the way `run` reads it
+    // back. A run that cannot be found is one line, and the session
+    // goes on from nothing.
     let begin_chain = if let Some(id) = &request.resume {
         match SessionStore::open(&resolved.home) {
             Err(error) => Err(error.to_string()),
-            Ok(store) => resume_from(&store, id)
+            Ok(store) => store
+                .resume_from(id)
                 .map(Some)
                 .map_err(|error| error.to_string()),
         }
@@ -866,7 +868,8 @@ pub fn serve(
             Ok(store) => match store.latest(&resolved.working_directory.display().to_string()) {
                 Err(error) => Err(error.to_string()),
                 Ok(None) => Err("no run started in this directory".to_owned()),
-                Ok(Some(summary)) => resume_from(&store, &summary.id)
+                Ok(Some(summary)) => store
+                    .resume_from(&summary.id)
                     .map(Some)
                     .map_err(|error| error.to_string()),
             },

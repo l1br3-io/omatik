@@ -795,6 +795,31 @@ fn a_run_that_cannot_be_found_is_one_line_and_the_session_goes_on() {
     );
 }
 
+/// A `--resume` text that is not a run id is one line too, with the
+/// store's own words for the text, and the session goes on (nothing
+/// starts for it).
+#[test]
+fn a_resume_text_that_is_not_a_run_id_is_one_line_and_the_session_goes_on() {
+    let world = sandbox();
+    let server = start_server();
+    let lines = TestLines::new();
+    let mut request = a_request(lines.clone(), None, Some("test-model".to_owned()), None);
+    request.resume = Some("yesterday".to_owned());
+    let done = serve_soon(request, world.work.clone(), environment(&world, &server));
+    lines.feed("/quit");
+    assert_eq!(the_code(done), 0, "the session goes on");
+    let transcript = lines.transcript();
+    assert!(
+        transcript.contains("this run cannot be resumed: not a run id: yesterday\n"),
+        "one line, in the store's own words: {transcript:?}"
+    );
+    assert_eq!(
+        server.requests().len(),
+        0,
+        "nothing starts for a text that is not a run id"
+    );
+}
+
 /// The arguments of the one shell call the ask tests use.
 fn echo_call(arguments: &str) -> harness::ScriptedResponse {
     harness::tool_call_stream("call_1", "shell", arguments)

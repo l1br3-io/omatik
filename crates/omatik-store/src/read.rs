@@ -583,11 +583,12 @@ impl SessionStore {
     ///
     /// First written as `resume_from` in `crates/omatik/src/run.rs`,
     /// private to the `omatik` crate, which covered it end to end
-    /// only. This crate is the one copy from here on (question 71 of
+    /// only. This crate is the one copy (question 71 of
     /// `SPEC-serve.md`): the `serve` library needs the walk, and a
-    /// dependency on `omatik` is a cycle. The binary's copy stays
-    /// until a follow-up makes `omatik run` and the chat call this one
-    /// and deletes it.
+    /// dependency on `omatik` is a cycle. `omatik run` and the chat
+    /// session call it from here, and the binary's copy is gone. Each
+    /// caller maps the error to its own shape; the texts are this
+    /// crate's.
     ///
     /// # Errors
     /// `StoreError::NotARunId` when the text is not a run id;

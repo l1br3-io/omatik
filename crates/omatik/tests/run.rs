@@ -445,7 +445,8 @@ fn a_file_that_does_not_parse_prints_the_parsers_message_once() {
 
 /// A `--resume` text that is not a run id, with `..` in it, is refused
 /// before the store opens anything: exit 2, one line on standard
-/// error, and it says the text is not a run id.
+/// error, and it says the text is not a run id, in the store's own
+/// words.
 #[test]
 fn a_resume_text_that_is_not_a_run_id_is_refused_before_the_store() {
     let world = sandbox();
@@ -471,10 +472,9 @@ fn a_resume_text_that_is_not_a_run_id_is_refused_before_the_store() {
         outcome.stdout
     );
     let stderr = String::from_utf8(outcome.stderr).expect("the reason is text");
-    assert_eq!(stderr.lines().count(), 1, "one line: {stderr:?}");
-    assert!(
-        stderr.contains("not a run id"),
-        "says what is wrong: {stderr}"
+    assert_eq!(
+        stderr, "omatik: this run cannot be resumed: not a run id: ../../../../etc/passwd\n",
+        "one line, and the store's own words for the text"
     );
 }
 
