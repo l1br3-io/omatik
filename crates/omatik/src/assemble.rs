@@ -573,4 +573,42 @@ mod tests {
         assert!(matches!(error, AssembleError::Hooks(_)), "{error}");
         assert!(error.to_string().contains("hook 1"), "{error}");
     }
+
+    /// The masking of a value no setting holds: the serve token goes
+    /// in the last argument, and what a run writes has it masked,
+    /// while a word of the same length that was not handed in is left
+    /// as it is (fix round three). The end-to-end test of `serve`
+    /// cannot see this on its own: with the variable taken out of the
+    /// environment of a run, no run can reach the token to print it.
+    #[test]
+    fn a_value_handed_in_as_an_extra_secret_is_masked_in_what_a_run_writes() {
+        let environment = vec![
+            ("PATH".to_owned(), "/bin:/usr/bin".to_owned()),
+            ("OMATIK_MODEL".to_owned(), "test-model".to_owned()),
+        ];
+        let home = TestDir::new();
+        let mut settings = settings_at(home.path(), &environment);
+        settings.working_directory = home.path().to_path_buf();
+        let serve_token = "a-serve-token-value-0123456789".to_owned();
+        let agent = assemble(
+            &settings,
+            None,
+            Box::new(JsonSink::new(Vec::new())),
+            environment,
+            &a_run_id(),
+            std::slice::from_ref(&serve_token),
+        )
+        .expect("the agent is built");
+        assert_eq!(
+            agent.secrets.mask(&serve_token),
+            "***",
+            "the value handed in is masked"
+        );
+        let stranger = "x".repeat(serve_token.len());
+        assert_eq!(
+            agent.secrets.mask(&stranger),
+            stranger,
+            "a word of the same length that was not handed in is left as it is"
+        );
+    }
 }
