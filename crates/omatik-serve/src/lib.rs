@@ -161,8 +161,10 @@ pub struct ServeParts {
     /// Puts the agent of a run together around the run's working
     /// directory.
     pub builder: Box<dyn AgentBuilder>,
-    /// The token a request must carry, when the address is not
-    /// loopback. On loopback none is asked for, whatever is here.
+    /// The token every request answers to, when one was handed in:
+    /// `check_token` asks for it on every route, whatever the address
+    /// listens on. The guard refuses a start without one on an
+    /// address that is not loopback.
     pub token: Option<String>,
     /// How long a stream may stay quiet before the comment line goes
     /// out, so a proxy does not close it. The binary hands 15 seconds;
