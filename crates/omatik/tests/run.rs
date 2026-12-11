@@ -2236,6 +2236,13 @@ mod mcp_end_to_end {
         assert_eq!(outcome.code, 0, "the call ran: {:?}", outcome.stderr);
         let run_events = events(&String::from_utf8(outcome.stdout).expect("the events are text"));
         let result = event_of(&run_events, "tool.result").expect("the mcp call ran");
+        // The rule allowed it, not the default: the test is named for
+        // the policy, so the decision is what it pins.
+        assert_eq!(
+            result.get("allowed_by").and_then(serde_json::Value::as_str),
+            Some("rule"),
+            "the rule allowed the call, not the default: {result}"
+        );
         assert_eq!(
             result.get("tool").and_then(serde_json::Value::as_str),
             Some("mcp__docs__search"),
