@@ -267,8 +267,10 @@ fn an_ignored_table_is_one_line_on_standard_error_in_both_modes() {
 }
 
 /// In a build that knows the servers, a `[mcp]` table is known and
-/// gives no line: in both modes the exit code is 0, standard error is
-/// empty, and in JSON mode every line of standard output is an event.
+/// gives no line about itself: in both modes the exit code is 0 and
+/// standard error names no mcp table; in JSON mode standard error is
+/// empty, and every line of standard output is an event; in text mode
+/// the counts are standard error's last line.
 #[cfg(feature = "mcp")]
 #[test]
 fn an_mcp_table_gives_no_line_in_run_in_both_modes() {
@@ -306,7 +308,8 @@ fn an_mcp_table_gives_no_line_in_run_in_both_modes() {
         serde_json::from_str::<serde_json::Value>(line).expect("every line is an event");
     }
 
-    // Text mode: the same silence on standard error.
+    // Text mode: no mcp line here either; the counts are the last
+    // line of standard error.
     let server = start_server();
     server.script(text_stream("All done."));
     let outcome = run_binary(
