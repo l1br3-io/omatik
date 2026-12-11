@@ -2156,6 +2156,39 @@ fn a_hooks_key_of_the_wrong_shape_exits_two_saying_list_of_tables() {
     );
 }
 
+/// A `rules` key that is not a list of tables is exit 2, and the
+/// standard error is the policy crate's own words: the binary's reader
+/// holds the key in any shape, the policy crate reads the text, and
+/// nothing is written to standard output.
+#[test]
+fn a_rules_key_of_the_wrong_shape_exits_two_with_the_policy_crate_s_words() {
+    let world = sandbox();
+    std::fs::write(world.work.join("omatik.toml"), "rules = 3\n").expect("the file is written");
+    let outcome = run_binary(
+        &["run", "--format", "json", "--model", "test-model", "Read."],
+        &[],
+        &world.work,
+        &world.home,
+        b"",
+    );
+    assert_eq!(outcome.code, 2, "a wrong-shaped key is a usage error");
+    assert!(
+        outcome.stdout.is_empty(),
+        "nothing is written to standard output: {:?}",
+        String::from_utf8_lossy(&outcome.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&outcome.stderr);
+    assert!(
+        stderr.contains("omatik.toml is not valid TOML"),
+        "the policy crate's words are what the user sees: {stderr}"
+    );
+    let messages = stderr
+        .lines()
+        .filter(|line| line.starts_with("omatik: "))
+        .count();
+    assert_eq!(messages, 1, "one message, and nothing else: {stderr}");
+}
+
 /// The MCP end-to-end cases. The fake MCP server is the `sh` script of
 /// `omatik-mcp`'s `testing` feature: the test writes it to a file of
 /// its own and names it in the `omatik.toml` of the sandbox, with the
