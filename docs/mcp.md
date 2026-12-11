@@ -85,8 +85,13 @@ line of a server of up to 16 MiB, so that much can be held before
 omatik sees it.
 
 A server's standard error goes to omatik's standard error, as it is;
-nothing of it is read or kept. Standard output is the protocol's, so
-a server cannot put a line of its own on omatik's standard output.
+nothing of it is read or kept. "As it is" has an edge at a terminal:
+the lines omatik writes itself have their control characters escaped
+there, so nothing can read as omatik's own speech, and a server's
+lines get no such care — a server can write a line that looks like
+omatik's own, with any escape a terminal takes. Standard output is
+the protocol's, so a server cannot put a line of its own on omatik's
+standard output.
 
 ## When a server does not answer
 
