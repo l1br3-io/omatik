@@ -1002,6 +1002,10 @@ fn a_first_ctrl_c_cancels_two_runs_and_the_command_ends_130() {
 /// stream ends `stopped` within five seconds (the red is the handshake
 /// limit that ignores the cancel), and the server and its sleeper are
 /// gone. No test of this file posts the cancel route but this one.
+///
+/// A build that knows the servers: the light build ignores the table,
+/// no server starts, and the run would wait on nothing to cancel.
+#[cfg(feature = "mcp")]
 #[test]
 fn a_cancel_route_ends_a_run_whose_server_is_starting() {
     let world = World::start();
