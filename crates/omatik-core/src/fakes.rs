@@ -107,6 +107,14 @@ pub enum ScriptedTurn {
     /// No thread and no timing: the run loop checks the flag before each
     /// turn, so the flag is clear at that check and set when the error
     /// comes back.
+    ///
+    /// A test takes this one rather than `UntilCancelled` when the flag
+    /// need not be set from outside the run: there a thread of the test
+    /// sets it while the run waits, and here no thread is needed. It
+    /// takes it rather than `CancelsAndRefuses` when the cancel lands
+    /// inside the stream, after the turn was handed out, and
+    /// `CancelsAndRefuses` when it lands at the call of the provider
+    /// itself.
     CancelsThen(Vec<TurnItem>, AdapterError),
     /// The provider sets the cancel flag itself with the handle it was
     /// given when it is asked, and then refuses the turn: the error
