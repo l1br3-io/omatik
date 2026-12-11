@@ -1442,7 +1442,16 @@ async fn a_body_of_a_content_type_that_is_not_json_is_415() {
              not json here";
     let head = client.send_raw(request).expect("the head is read");
     assert_eq!(head.status(), 415);
+    assert_eq!(
+        head.header("connection"),
+        Some("close"),
+        "the content type is looked at before the body is read, and the head says the connection ends"
+    );
     let _ = client.body_bytes().expect("the body is read");
+    assert!(
+        client.server_ended(),
+        "the connection ended after the answer"
+    );
 }
 
 /// A builder that refuses gives 400 with its message, and no

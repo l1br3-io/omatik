@@ -83,9 +83,14 @@ where
                     other => other,
                 };
                 // A body over its limit is refused before the whole
-                // body is read: the connection ends after the answer,
-                // and the head says so.
-                if status == StatusCode::PAYLOAD_TOO_LARGE {
+                // body is read, and so is a content type that is not
+                // JSON — the content type is looked at first, and the
+                // body only then (axum 0.8.9, src/json.rs). Both end
+                // the connection after the answer, and the head says
+                // so.
+                if status == StatusCode::PAYLOAD_TOO_LARGE
+                    || status == StatusCode::UNSUPPORTED_MEDIA_TYPE
+                {
                     Err(error_json_close(status, rejection.body_text()))
                 } else {
                     Err(error_json(status, rejection.body_text()))

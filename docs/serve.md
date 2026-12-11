@@ -210,10 +210,13 @@ ends, and HTTP/1.1 gives no second request on that connection its
 turn: a client that sends its answer over the stream's connection
 waits for the whole run before the server even reads it.
 
-A 401 or a 403 is answered before the request's body is read, and the
-connection is closed after the answer (the head names
-`connection: close`, as a 413 does too): send the next request on a
-connection of its own.
+A 401, a 403, a 413 or a 415 is answered before the request's body is
+read, and the connection is closed after the answer (the head names
+`connection: close`): send the next request on a connection of its
+own. An answer to a request that is refused for its path (404) or its
+method (405), and the answer to a GET that carries a body, leave the
+connection broken too, though the head does not say it: after such an
+answer, open a new connection all the same.
 
 A run started over HTTP is a run whole, as `omatik run` starts one:
 the hooks in the `omatik.toml` of its working directory run,
@@ -236,7 +239,7 @@ reason.
 | 404 | a well-shaped run id of a run that does not exist — nothing in progress, no stored events, no such run | check the id |
 | 409 | an answer when no question waits | do not answer twice |
 | 413 | the body is over 1 MiB | send a smaller body, on a new connection |
-| 415 | the `Content-Type` is not JSON | send `content-type: application/json` |
+| 415 | the `Content-Type` is not JSON | send `content-type: application/json`, on a new connection |
 | 500 | the store could not be read | the server's side; retry |
 
 The `Server:` header of every answer names the omatik version and
