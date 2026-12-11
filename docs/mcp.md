@@ -119,6 +119,7 @@ started. Nobody waits for a server to leave on its own. A process
 that left the group on purpose is not reached by that kill.
 
 This holds for the first Ctrl-C. A second Ctrl-C ends omatik at
-once, and a server still starting is not ended: one that waits on
+once, and no server is killed by it — one that has finished its
+handshake included, for the exit skips every kill. One that waits on
 its input ends when omatik's end closes that input, and nothing
-stops what it started.
+stops what a server started.
