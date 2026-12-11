@@ -392,8 +392,6 @@ fn parse_settings(text: &str) -> Result<(FileSettings, Vec<String>), SettingsErr
             "mcp servers are a part this build does not have: the mcp table is ignored".to_owned(),
         );
     }
-    #[cfg(feature = "mcp")]
-    let _ = &document.mcp;
     let input_price = price_of(document.input_price.as_deref(), "input_price")?;
     let output_price = price_of(document.output_price.as_deref(), "output_price")?;
     Ok((
