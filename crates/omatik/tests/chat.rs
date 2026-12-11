@@ -1244,9 +1244,12 @@ fn a_stop_while_a_server_is_starting_ends_the_run_stopped() {
     let done = serve_soon(request, world.work.clone(), environment(&world, &server));
     lines.feed("say something");
 
-    // The script's own id and the sleeper's, as `hang` writes them.
+    // The wait is for the script's own id and the sleeper's, as
+    // `hang` writes them: the stop goes once they are there. The ids
+    // themselves are of no use here — the session ends its servers by
+    // its own kill — so the binding is not read.
     let started_log = Instant::now();
-    let pids = loop {
+    let _pids = loop {
         if let Ok(written) = std::fs::read_to_string(&log) {
             let log_lines: Vec<&str> = written.lines().collect();
             if log_lines.len() >= 2 {
