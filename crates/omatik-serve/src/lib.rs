@@ -177,18 +177,23 @@ struct Inner {
 }
 
 /// One run in progress, held under its id from before its first event
-/// goes out to its end: the flag `/cancel` sets, and the mailbox the
-/// questions wait in.
+/// goes out to its end: the flag `/cancel` sets, the mailbox the
+/// questions wait in, and whether the stream's listener is still
+/// there.
 pub(crate) struct ActiveRun {
-    /// The flag that ends the run `stopped` at its next step. Read by
-    /// `/cancel`, from sv-4 on.
-    #[expect(dead_code, reason = "/cancel reads it from sv-4 on")]
+    /// The flag that ends the run `stopped` at its next step, set by
+    /// `/cancel`.
     pub(crate) cancel: Cancel,
     /// The questions a person is being asked, one at a time: the
     /// server is the run's `Ask`, a question waits until `/answer`
     /// comes, and `/answer` takes the question from here to answer
     /// it.
     pub(crate) questions: mpsc::Receiver<WaitingQuestion>,
+    /// Whether the client that watched the stream is gone. The ask
+    /// reads it when a question comes up, so no call is left waiting
+    /// for a person who is not there; the stream's pump sets it when
+    /// the listener is gone.
+    pub(crate) listener_gone: bool,
 }
 
 /// One question waiting for its answer. The question itself is not
@@ -208,13 +213,25 @@ pub(crate) struct WaitingQuestion {
 /// the question nor the answer: the server owns both, and ends the
 /// wait itself when it must (a client gone, a cancel).
 struct ServerAsk {
+    /// The server, for the one look at the run's listener flag that
+    /// goes with the send of the question.
+    state: Arc<Inner>,
+    /// The run this ask belongs to.
+    run: String,
+    /// The sender of the run's mailbox. The receiver stays in the
+    /// run's entry in the registry, where `/answer` takes the
+    /// question from.
     questions: mpsc::Sender<WaitingQuestion>,
 }
 
 impl ServerAsk {
     /// The ask of one run, on the mailbox its `/answer` reads.
-    fn new(questions: mpsc::Sender<WaitingQuestion>) -> Self {
-        Self { questions }
+    fn new(state: Arc<Inner>, run: String, questions: mpsc::Sender<WaitingQuestion>) -> Self {
+        Self {
+            state,
+            run,
+            questions,
+        }
     }
 }
 
@@ -226,9 +243,27 @@ impl Ask for ServerAsk {
         let (answer, mut answer_receiver) = mpsc::channel(1);
         let waiting = WaitingQuestion { answer };
         let questions = self.questions.clone();
+        let state = Arc::clone(&self.state);
+        let run = self.run.clone();
         Box::pin(async move {
-            if questions.send(waiting).await.is_err() {
-                // The mailbox is gone: nobody is there to answer.
+            // The question goes into the mailbox only while the run's
+            // listener is there, and the flag and the send happen
+            // under one hold of the lock: a listener that goes at the
+            // same moment either finds the question in the mailbox
+            // and denies it, or is marked gone first and the ask is
+            // refused here. Nothing waits without one of the two.
+            let accepted = {
+                let mut runs = state.runs.lock().expect("the runs lock holds");
+                match runs.get_mut(run.as_str()) {
+                    // The mailbox holds at most one question, and the
+                    // core asks one call at a time.
+                    Some(entry) if !entry.listener_gone => questions.try_send(waiting).is_ok(),
+                    Some(_) | None => false,
+                }
+            };
+            if !accepted {
+                // The listener is gone, or the run is over: nobody is
+                // there to answer.
                 return Err(AdapterError::new("nobody is there to answer"));
             }
             match answer_receiver.recv().await {
@@ -236,6 +271,58 @@ impl Ask for ServerAsk {
                 None => Err(AdapterError::new("nobody is there to answer")),
             }
         })
+    }
+}
+
+/// How long a taker waits for a question that is still on its way.
+/// The core hands the question over just after `permission.asked`
+/// goes out, so a taker that starts at once can be there first; a
+/// wait longer than this is a run with nothing waiting, and gets no
+/// answer.
+pub(crate) const QUESTION_WAIT: Duration = Duration::from_secs(1);
+
+/// How long one poll of the mailbox rests before it looks again.
+const QUESTION_POLL: Duration = Duration::from_millis(10);
+
+impl Inner {
+    /// Marks the run's listener gone: no question asked from here on
+    /// is left waiting, for nobody is there to answer one.
+    pub(crate) fn mark_listener_gone(&self, run: &str) {
+        if let Some(entry) = self.runs.lock().expect("the runs lock holds").get_mut(run) {
+            entry.listener_gone = true;
+        }
+    }
+
+    /// Takes the question the run waits on, waiting a bounded time
+    /// for one still on its way. The mailbox's receiver stays in the
+    /// run's entry, and the lock is held only for the one look, so a
+    /// question that comes while this waits is still seen.
+    pub(crate) async fn take_question(&self, run: &str) -> Option<WaitingQuestion> {
+        let deadline = std::time::Instant::now() + QUESTION_WAIT;
+        loop {
+            let taken = {
+                let mut runs = self.runs.lock().expect("the runs lock holds");
+                match runs.get_mut(run) {
+                    Some(entry) => entry.questions.try_recv().ok(),
+                    // The run is over, and its questions with it.
+                    None => return None,
+                }
+            };
+            if taken.is_some() || std::time::Instant::now() >= deadline {
+                return taken;
+            }
+            tokio::time::sleep(QUESTION_POLL).await;
+        }
+    }
+
+    /// Denies the question the run waits on, if one is there: the
+    /// answer `Deny` goes back through the mailbox, the core denies
+    /// the call with `by: "ask"`, and the run goes on.
+    pub(crate) async fn deny_waiting_question(&self, run: &str) -> bool {
+        match self.take_question(run).await {
+            Some(waiting) => waiting.answer.send(Answer::Deny).await.is_ok(),
+            None => false,
+        }
     }
 }
 

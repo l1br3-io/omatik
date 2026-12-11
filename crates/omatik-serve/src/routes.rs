@@ -17,7 +17,6 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
 
 use axum::Router;
 use axum::extract::{DefaultBodyLimit, FromRequest, Path, Request, State};
@@ -40,13 +39,6 @@ use crate::{
 /// [`router`].
 const BODY_LIMIT: usize = 1024 * 1024;
 
-/// How long `/answer` waits for the question to arrive. The core
-/// hands the question over just after `permission.asked` goes out, so
-/// a client that answers at once can be here first; a run whose
-/// question does not come in this time is 409, and nothing waits
-/// without a bound.
-const ANSWER_WAIT: Duration = Duration::from_secs(1);
-
 /// The routes, with their layers: the body limit, the `Server:`
 /// header on every answer, the `Host` check, and the token check in
 /// front of every handler.
@@ -55,6 +47,7 @@ pub(crate) fn router(state: Arc<Inner>) -> Router {
         .route("/v1/runs", axum::routing::get(list_runs))
         .route("/v1/runs", axum::routing::post(start_run))
         .route("/v1/runs/{run_id}/answer", axum::routing::post(answer))
+        .route("/v1/runs/{run_id}/cancel", axum::routing::post(cancel))
         .layer(middleware::from_fn_with_state(state.clone(), check_token))
         .layer(middleware::from_fn_with_state(state.clone(), check_host))
         .layer(middleware::from_fn(server_header))
@@ -179,6 +172,7 @@ async fn start_run(State(state): State<Arc<Inner>>, Body(body): Body<RunBody>) -
         ActiveRun {
             cancel: cancel.clone(),
             questions: question_receiver,
+            listener_gone: false,
         },
     );
     // The stream's channel goes into the sink, so that a listener
@@ -186,12 +180,17 @@ async fn start_run(State(state): State<Arc<Inner>>, Body(body): Body<RunBody>) -
     // gone is nobody listening, never a failure (trap A). One store
     // serves every run and both reading routes: the server's own,
     // whatever the builder built. The questions are the server's own
-    // to ask: the server is the run's `Ask`.
+    // to ask: the server is the run's `Ask`, and it ends the wait of
+    // a question whose listener is gone itself (trap C).
     let (events, event_receiver) = mpsc::channel::<String>(32);
     let mut adapters = built.adapters;
     adapters.sinks.push(Box::new(StreamSink::new(events)));
     adapters.store = Box::new(state.store.clone());
-    adapters.ask = Some(Box::new(ServerAsk::new(questions)));
+    adapters.ask = Some(Box::new(ServerAsk::new(
+        Arc::clone(&state),
+        run.as_str().to_owned(),
+        questions,
+    )));
     let input = RunInput {
         adapters,
         conversation,
@@ -221,7 +220,12 @@ async fn start_run(State(state): State<Arc<Inner>>, Body(body): Body<RunBody>) -
     (
         StatusCode::OK,
         [(header::CONTENT_TYPE, "text/event-stream")],
-        stream_body(event_receiver, state.quiet_interval),
+        stream_body(
+            event_receiver,
+            state.quiet_interval,
+            Arc::clone(&state),
+            run.as_str().to_owned(),
+        ),
     )
         .into_response()
 }
@@ -246,49 +250,61 @@ async fn answer(
     let Some(run_id) = RunId::from_text(&run_id) else {
         return error_json(StatusCode::BAD_REQUEST, "not a run id");
     };
-    // A run that is not there, or is over, is 404, by the rule for a
-    // run id in a path.
-    let Some(mut questions) = take_mailbox(&state, run_id.as_str()) else {
-        return error_json(StatusCode::NOT_FOUND, "no such run in progress");
-    };
     // The question itself may still be on its way: the core hands it
     // over just after `permission.asked` goes out, so a client that
     // answers at once can be here first. The wait is bounded, and a
     // run whose question does not come is one with nothing waiting:
     // 409.
-    let waiting = match tokio::time::timeout(ANSWER_WAIT, questions.recv()).await {
-        Ok(Some(waiting)) => waiting,
-        Ok(None) | Err(_) => {
-            put_mailbox_back(&state, run_id.as_str(), questions);
-            return error_json(StatusCode::CONFLICT, "no question is waiting");
-        }
+    let Some(waiting) = state.take_question(run_id.as_str()).await else {
+        // No question came inside the wait, or the run is over: by
+        // the rule for a run id in a path, a run that is not there is
+        // 404, and one that is there with nothing waiting is 409.
+        let there = state
+            .runs
+            .lock()
+            .expect("the runs lock holds")
+            .contains_key(run_id.as_str());
+        return if there {
+            error_json(StatusCode::CONFLICT, "no question is waiting")
+        } else {
+            error_json(StatusCode::NOT_FOUND, "no such run in progress")
+        };
     };
     // One answer, one way back. If the run's ask is gone already, the
     // question is no longer waiting: 409, and the run has denied the
     // call by itself.
     let delivered = waiting.answer.send(body.answer).await;
-    put_mailbox_back(&state, run_id.as_str(), questions);
     match delivered {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(_gone) => error_json(StatusCode::CONFLICT, "no question is waiting"),
     }
 }
 
-/// Takes the run's question mailbox out of the registry, so the
-/// answer can wait for its question without holding the lock.
-fn take_mailbox(state: &Inner, run: &str) -> Option<mpsc::Receiver<WaitingQuestion>> {
-    let mut runs = state.runs.lock().expect("the runs lock holds");
-    let entry = runs.get_mut(run)?;
-    Some(std::mem::replace(&mut entry.questions, mpsc::channel(1).1))
-}
-
-/// Puts the run's question mailbox back, for the question that comes
-/// after this one. When the run is over, its entry is gone, and the
-/// mailbox drops with nothing waiting on it.
-fn put_mailbox_back(state: &Inner, run: &str, questions: mpsc::Receiver<WaitingQuestion>) {
-    if let Some(entry) = state.runs.lock().expect("the runs lock holds").get_mut(run) {
-        entry.questions = questions;
-    }
+/// `POST /v1/runs/{run id}/cancel`: the run's cancel flag goes up,
+/// and the run ends `stopped` at its next step. While a question
+/// waits, it is denied first: the core hands `Ask` no cancel flag, so
+/// the server ends the wait itself, and it owns both the question and
+/// the cancel handle (question 59, trap C).
+async fn cancel(State(state): State<Arc<Inner>>, Path(run_id): Path<String>) -> Response {
+    // A run id of another shape is 400.
+    let Some(run_id) = RunId::from_text(&run_id) else {
+        return error_json(StatusCode::BAD_REQUEST, "not a run id");
+    };
+    let cancel = {
+        let runs = state.runs.lock().expect("the runs lock holds");
+        runs.get(run_id.as_str()).map(|entry| entry.cancel.clone())
+    };
+    // A run that is not there, or is over, is 404, by the rule for a
+    // run id in a path.
+    let Some(cancel) = cancel else {
+        return error_json(StatusCode::NOT_FOUND, "no such run in progress");
+    };
+    cancel.cancel();
+    // The question that waits is denied, so that the run is not left
+    // in an ask while it stops. The wait for a question still on its
+    // way is bounded.
+    let _denied = state.deny_waiting_question(run_id.as_str()).await;
+    StatusCode::ACCEPTED.into_response()
 }
 
 /// `GET /v1/runs`: the list of the store. Newest first from sv-5 on;
@@ -1194,5 +1210,189 @@ mod tests {
         // A run that is over is 404, not 409.
         let head = answer_run(&world, &run, r#"{"answer":"allow"}"#);
         assert_eq!(head.status(), 404, "the run is over");
+    }
+
+    /// Sends one cancel to a run, and hands the head back.
+    fn cancel_run(world: &World, run: &str) -> crate::tcp::Head {
+        let mut client = world.client();
+        client
+            .request("POST", &format!("/v1/runs/{run}/cancel"), None, None, None)
+            .expect("the head is read")
+    }
+
+    /// Waits, within a bound, for the run's session file to hold its
+    /// last event, and hands the lines back: what `/events` serves,
+    /// byte for byte.
+    fn wait_for_the_run_to_end(world: &World, run: &str) -> Vec<String> {
+        let file = world
+            .store
+            .path()
+            .join("sessions")
+            .join(format!("{run}.jsonl"));
+        let deadline = std::time::Instant::now()
+            .checked_add(Duration::from_secs(10))
+            .expect("the bound fits the clock");
+        loop {
+            if let Ok(text) = std::fs::read_to_string(&file)
+                && text.contains("run.completed")
+            {
+                return text.lines().map(str::to_owned).collect();
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the run did not end inside the bound"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// `/cancel` during a long answer is 202, and the stream ends
+    /// with `run.completed` and status `stopped`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cancel_during_a_long_answer_is_202_and_the_stream_ends_stopped() {
+        let world = start().await;
+        // The pause is longer than everything this test does before
+        // the cancel, so the answer is long when the cancel lands.
+        world
+            .model
+            .script(slow_stream("He", "llo.", Duration::from_secs(5)));
+        let mut client = world.client();
+        assert_eq!(
+            start_run(&mut client, r#"{"prompt":"a long answer"}"#).status(),
+            200
+        );
+        let (events, _comments) =
+            read_stream_until_kind(&mut client, "message.delta").expect("the answer begins");
+        let run = run_of(&events);
+
+        let head = cancel_run(&world, &run);
+        assert_eq!(head.status(), 202);
+
+        let (rest, _comments) = read_stream(&mut client).expect("the rest is read");
+        let completed = rest.last().expect("run.completed is last");
+        assert_eq!(completed.event, "run.completed");
+        let body = completed.json();
+        assert_eq!(
+            body.get("status").and_then(Value::as_str),
+            Some("stopped"),
+            "the run ended stopped: {body}"
+        );
+    }
+
+    /// `/cancel` while a question waits: the question is denied, and
+    /// the run ends `stopped` (question 59, trap C).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cancel_while_a_question_waits_denies_it_and_the_run_ends_stopped() {
+        let world = start().await;
+        world.model.script(tool_call_stream(
+            "call_1",
+            "shell",
+            r#"{"command":"echo hi"}"#,
+        ));
+        let mut client = world.client();
+        assert_eq!(
+            start_run(&mut client, r#"{"prompt":"echo hi for me"}"#).status(),
+            200
+        );
+        let (events, _comments) =
+            read_stream_until_kind(&mut client, "permission.asked").expect("the question comes");
+        let run = run_of(&events);
+
+        let head = cancel_run(&world, &run);
+        assert_eq!(head.status(), 202);
+
+        let (rest, _comments) = read_stream(&mut client).expect("the rest is read");
+        let denied = rest
+            .iter()
+            .find(|event| event.event == "tool.denied")
+            .expect("the question was denied");
+        assert_eq!(
+            denied.json().get("by").and_then(Value::as_str),
+            Some("ask"),
+            "the question is denied the way an ask's deny is: {denied:?}"
+        );
+        let completed = rest.last().expect("run.completed is last");
+        assert_eq!(
+            completed.json().get("status").and_then(Value::as_str),
+            Some("stopped"),
+            "the run ends stopped"
+        );
+    }
+
+    /// A client that disconnects early does not stop the run: it ends
+    /// by itself, and the stored events hold all of it, which is what
+    /// `/events` serves.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_client_that_disconnects_early_does_not_stop_the_run() {
+        let world = start().await;
+        world.model.script(text_stream("All done."));
+        let mut client = world.client();
+        assert_eq!(
+            start_run(&mut client, r#"{"prompt":"gone soon"}"#).status(),
+            200
+        );
+        // Read the first event, then drop the connection.
+        let (events, _comments) =
+            read_stream_until_kind(&mut client, "run.started").expect("the run begins");
+        let run = run_of(&events);
+        drop(client);
+
+        let lines = wait_for_the_run_to_end(&world, &run);
+        let last: Value =
+            serde_json::from_str(lines.last().expect("the run's last event is stored"))
+                .expect("the last line is JSON");
+        assert_eq!(
+            last.get("status").and_then(Value::as_str),
+            Some("completed"),
+            "the run ended by itself, not stopped"
+        );
+        assert_eq!(
+            lines.len(),
+            6,
+            "every event of the run is stored: {lines:?}"
+        );
+    }
+
+    /// A client that disconnects while its run waits for an answer:
+    /// the call is denied with `by: "ask"`, and the run goes on
+    /// (trap C).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_client_that_disconnects_while_a_question_waits_denies_the_call() {
+        let world = start().await;
+        world.model.script(tool_call_stream(
+            "call_1",
+            "shell",
+            r#"{"command":"echo hi"}"#,
+        ));
+        world.model.script(text_stream("Done."));
+        let mut client = world.client();
+        assert_eq!(
+            start_run(&mut client, r#"{"prompt":"gone at the ask"}"#).status(),
+            200
+        );
+        let (events, _comments) =
+            read_stream_until_kind(&mut client, "permission.asked").expect("the question comes");
+        let run = run_of(&events);
+        drop(client);
+
+        let lines = wait_for_the_run_to_end(&world, &run);
+        let denied = lines
+            .iter()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .find(|event| event.get("kind").and_then(Value::as_str) == Some("tool.denied"))
+            .expect("the call was denied");
+        assert_eq!(
+            denied.get("by").and_then(Value::as_str),
+            Some("ask"),
+            "denied because nobody is there: {denied}"
+        );
+        let last =
+            serde_json::from_str::<Value>(lines.last().expect("the run's last event is stored"))
+                .expect("the last line is JSON");
+        assert_eq!(
+            last.get("status").and_then(Value::as_str),
+            Some("completed"),
+            "the run went on to its end"
+        );
     }
 }

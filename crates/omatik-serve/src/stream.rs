@@ -18,12 +18,15 @@
 //! as "nobody is listening", never as an error. The store keeps the
 //! run, and `/events` has the rest.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Body;
 use omatik_core::adapter::{AdapterError, BoxFut, EventSink};
 use omatik_core::event::{Event, EventError};
 use tokio::sync::mpsc;
+
+use crate::Inner;
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
 
@@ -93,30 +96,46 @@ impl EventSink for StreamSink {
 /// The body of one run's stream: what its sink hands over, with a
 /// comment line every `quiet_interval` while the run is quiet. The
 /// body ends when the run's task drops its sender, after
-/// `run.completed`, and it ends early when the client is gone, whose
-/// going never reaches the run.
-pub(crate) fn stream_body(events: mpsc::Receiver<String>, quiet_interval: Duration) -> Body {
+/// `run.completed`. A client that goes is never reached back: the
+/// run goes on without its stream.
+pub(crate) fn stream_body(
+    events: mpsc::Receiver<String>,
+    quiet_interval: Duration,
+    state: Arc<Inner>,
+    run: String,
+) -> Body {
     let (lines, lines_receiver) = mpsc::channel::<String>(32);
-    tokio::spawn(pump(events, lines, quiet_interval));
+    tokio::spawn(pump(events, lines, quiet_interval, state, run));
     Body::from_stream(ReceiverStream::new(lines_receiver).map(Ok::<_, std::io::Error>))
 }
 
 /// Carries the events of one run to its stream, one comment line each
-/// time the run is quiet for the interval, and stops when the run's
-/// sender is gone or the stream's client is: either way the run is
-/// not reached from here.
+/// time the run is quiet for the interval, and ends when the run's
+/// sender is gone, after `run.completed`. When the stream's client is
+/// gone, the listener is marked so and a question the run waits on is
+/// denied — no call is left waiting for a person who is not there —
+/// and from then on the events are taken and dropped: the sink
+/// answers them as taken, and the run never blocks on a listener
+/// that is not there.
 pub(crate) async fn pump(
     mut events: mpsc::Receiver<String>,
     lines: mpsc::Sender<String>,
     quiet_interval: Duration,
+    state: Arc<Inner>,
+    run: String,
 ) {
     loop {
         match tokio::time::timeout(quiet_interval, events.recv()).await {
             Ok(Some(text)) => {
                 if lines.send(text).await.is_err() {
-                    // The client is gone: the stream ends, the events'
-                    // receiver is dropped with it, and the run's sink
-                    // takes that as nobody listening.
+                    // The client is gone: the run goes on without its
+                    // stream.
+                    state.mark_listener_gone(&run);
+                    let _denied = state.deny_waiting_question(&run).await;
+                    while events.recv().await.is_some() {
+                        // Taken and dropped: the sink is answered,
+                        // and the run ends by itself.
+                    }
                     break;
                 }
             }
@@ -125,6 +144,11 @@ pub(crate) async fn pump(
             Ok(None) => break,
             Err(_quiet) => {
                 if lines.send(": keep-alive\n\n".to_owned()).await.is_err() {
+                    state.mark_listener_gone(&run);
+                    let _denied = state.deny_waiting_question(&run).await;
+                    while events.recv().await.is_some() {
+                        // Taken and dropped, to the run's end.
+                    }
                     break;
                 }
             }
@@ -257,6 +281,32 @@ mod tests {
         assert_eq!(data, line, "the whole object, unchanged");
     }
 
+    /// The state of a pump test: a server with an empty registry, so
+    /// the pump's one look at a run that is not there is answered and
+    /// never waited on.
+    fn an_empty_state() -> std::sync::Arc<crate::Inner> {
+        struct RefusingBuilder;
+        impl crate::AgentBuilder for RefusingBuilder {
+            fn build(
+                &self,
+                _cwd: &std::path::Path,
+            ) -> omatik_core::adapter::BoxFut<'static, Result<crate::BuiltAgent, String>>
+            {
+                Box::pin(std::future::ready(Err(
+                    "no test of this module builds an agent".to_owned(),
+                )))
+            }
+        }
+        let home = crate::testdir::TestDir::new();
+        std::sync::Arc::new(crate::Inner {
+            store: omatik_store::SessionStore::open(home.path()).expect("the store opens"),
+            builder: Box::new(RefusingBuilder),
+            token: None,
+            quiet_interval: Duration::from_millis(30),
+            runs: std::sync::Mutex::new(std::collections::HashMap::new()),
+        })
+    }
+
     /// While a run is quiet, a comment line goes out; the events go
     /// through in order; and when the run's sender is gone, the body
     /// ends after `run.completed`. Every wait has a bound: a wrong
@@ -269,6 +319,8 @@ mod tests {
             event_receiver,
             lines,
             Duration::from_millis(30),
+            an_empty_state(),
+            "no such run".to_owned(),
         ));
         // Nothing sent yet: the quiet line comes, inside the bound.
         let first = tokio::time::timeout(Duration::from_secs(2), lines_receiver.recv())
