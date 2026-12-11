@@ -379,6 +379,46 @@ impl crate::run::InterruptTarget for SessionTarget {
     }
 }
 
+/// The tokens and the cost of the session so far: the totals of its
+/// runs, added up. The cost of a run is its tokens at the prices of
+/// the policy file, the same numbers a run's own last line shows; with
+/// no price set, there is no cost.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct SessionUsage {
+    input: u64,
+    output: u64,
+    cost_micros: Option<u64>,
+}
+
+impl SessionUsage {
+    /// Adds one run's totals, at the session's prices.
+    fn add(&mut self, totals: &omatik_core::run::Totals, prices: Option<(u64, u64)>) {
+        self.input = self.input.saturating_add(totals.input);
+        self.output = self.output.saturating_add(totals.output);
+        self.cost_micros = match prices {
+            Some((input_price, output_price)) => Some(
+                self.cost_micros
+                    .unwrap_or_default()
+                    .saturating_add(crate::settings::cost_micros(totals.input, input_price))
+                    .saturating_add(crate::settings::cost_micros(totals.output, output_price)),
+            ),
+            None => None,
+        };
+    }
+
+    /// The line `/usage` writes.
+    fn line(&self) -> String {
+        let mut line = format!(
+            "tokens this session: in {}, out {}",
+            self.input, self.output
+        );
+        if let Some(cost) = self.cost_micros {
+            line.push_str(&format!(", cost ${}", crate::output::dollars(cost)));
+        }
+        line
+    }
+}
+
 /// One chat session: the parts that stay the same for every prompt,
 /// and the chain the prompts build.
 struct Session {
@@ -400,6 +440,8 @@ struct Session {
     reads: Arc<tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<Option<String>>>>,
     /// The calls `a` remembered, for the rest of the session.
     remembered: Arc<Mutex<Vec<ask::CallKey>>>,
+    /// The tokens and the cost of the session so far.
+    usage: SessionUsage,
     /// The conversation the next run starts from: what the last run
     /// ended with, whatever way it ended.
     conversation: Vec<Message>,
@@ -541,6 +583,7 @@ impl Session {
         }
         self.conversation = output.conversation;
         self.last_run = Some(run_id);
+        self.usage.add(&output.totals, self.prices);
     }
 
     /// The session: the banner, then, for every line, either a command
@@ -604,10 +647,20 @@ impl Session {
                     // (question 72).
                     self.conversation = Vec::new();
                     self.last_run = None;
+                    // The usage starts at zero again, the way the
+                    // session begins with nothing of the one before.
+                    self.usage = SessionUsage::default();
                     self.remembered
                         .lock()
                         .expect("the remembered lock holds")
                         .clear();
+                }
+                "/usage" => {
+                    let line = self.usage.line();
+                    self.router
+                        .lock()
+                        .expect("the router lock holds")
+                        .write_own(&line, None);
                 }
                 "/help" => {
                     let mut router = self.router.lock().expect("the router lock holds");
@@ -774,6 +827,7 @@ pub fn serve(
         outbox,
         reads,
         remembered: Arc::new(Mutex::new(Vec::new())),
+        usage: SessionUsage::default(),
         conversation: Vec::new(),
         last_run: None,
         ready: Some((agent, run_id)),
@@ -790,7 +844,8 @@ pub fn serve(
 
 #[cfg(test)]
 mod tests {
-    use super::{Out, Router};
+    use super::{Out, Router, SessionUsage};
+    use omatik_core::run::Totals;
 
     /// A router with the receiver of its own thread, and what came
     /// through as one text.
@@ -893,5 +948,57 @@ mod tests {
         let (mut router, inbox) = a_router(false, true);
         router.write_prompt();
         assert_eq!(taken(&inbox), ["\u{1b}[1m> \u{1b}[0m"]);
+    }
+}
+
+#[cfg(test)]
+mod usage_tests {
+    use super::SessionUsage;
+    use omatik_core::run::Totals;
+
+    /// Two runs of 1304 in and 150 out, at the prices of the example:
+    /// the tokens add up, and the costs add up to the runs' own.
+    #[test]
+    fn two_runs_add_up_in_tokens_and_in_cost() {
+        let mut usage = SessionUsage::default();
+        let totals = Totals {
+            input: 1304,
+            output: 150,
+            ..Default::default()
+        };
+        usage.add(&totals, Some((150_000, 600_000)));
+        usage.add(&totals, Some((150_000, 600_000)));
+        assert_eq!(usage.input, 2608);
+        assert_eq!(usage.output, 300);
+        assert_eq!(usage.cost_micros, Some(572));
+        assert_eq!(
+            usage.line(),
+            "tokens this session: in 2608, out 300, cost $0.000572"
+        );
+    }
+
+    /// With no price set, there is no cost, and the line names the
+    /// tokens alone.
+    #[test]
+    fn with_no_price_there_is_no_cost() {
+        let mut usage = SessionUsage::default();
+        usage.add(
+            &Totals {
+                input: 1304,
+                output: 150,
+                ..Default::default()
+            },
+            None,
+        );
+        assert_eq!(usage.cost_micros, None);
+        assert_eq!(usage.line(), "tokens this session: in 1304, out 150");
+    }
+
+    /// A session that begins again starts at zero: the default usage
+    /// holds nothing, and its line says so.
+    #[test]
+    fn a_session_that_begins_again_starts_at_zero() {
+        let usage = SessionUsage::default();
+        assert_eq!(usage.line(), "tokens this session: in 0, out 0");
     }
 }

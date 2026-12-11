@@ -81,10 +81,18 @@ impl TestLines {
             .clone()
     }
 
-    /// Waits, with a bound, until the transcript holds the piece.
-    fn wait_for(&self, piece: &str) {
+    /// Waits, with a bound, until the transcript holds the piece. A
+    /// session that has ended while the piece never came fails here,
+    /// instead of at the channel's bound.
+    fn wait_for(&self, piece: &str, ended: &std::sync::mpsc::Receiver<Result<u8, ChatError>>) {
         let deadline = Instant::now() + BOUND;
         while !self.transcript().contains(piece) {
+            if let Ok(result) = ended.try_recv() {
+                panic!(
+                    "the session ended without ever writing {piece:?}: {result:?}; {:?}",
+                    self.transcript()
+                );
+            }
             assert!(
                 Instant::now() < deadline,
                 "the transcript never held {piece:?}: {:?}",
@@ -744,7 +752,7 @@ fn y_runs_the_tool_and_the_answer_goes_on() {
         environment(&world, &server),
     );
     lines.feed("ask the tool");
-    lines.wait_for("y: allow once");
+    lines.wait_for("y: allow once", &done);
     lines.feed("y");
     lines.feed("/quit");
     assert_eq!(the_code(done), 0, "the session ends");
@@ -783,7 +791,7 @@ fn n_denies_the_call_and_the_answer_goes_on() {
         environment(&world, &server),
     );
     lines.feed("ask the tool");
-    lines.wait_for("y: allow once");
+    lines.wait_for("y: allow once", &done);
     lines.feed("n");
     lines.feed("/quit");
     assert_eq!(the_code(done), 0, "the session ends");
@@ -830,13 +838,13 @@ fn a_remembers_this_exact_call_for_the_rest_of_the_session() {
         environment(&world, &server),
     );
     lines.feed("first");
-    lines.wait_for("y: allow once");
+    lines.wait_for("y: allow once", &done);
     lines.feed("a");
-    lines.wait_for("the first answer.");
+    lines.wait_for("the first answer.", &done);
     lines.feed("second");
-    lines.wait_for("the second answer.");
+    lines.wait_for("the second answer.", &done);
     lines.feed("third");
-    lines.wait_for("y: allow once");
+    lines.wait_for("y: allow once", &done);
     lines.feed("y");
     lines.feed("/quit");
     assert_eq!(the_code(done), 0, "the session ends");
@@ -891,7 +899,7 @@ fn a_closed_input_at_a_question_denies_the_call() {
         environment(&world, &server),
     );
     lines.feed("ask the tool");
-    lines.wait_for("y: allow once");
+    lines.wait_for("y: allow once", &done);
     lines.close();
     assert_eq!(
         the_code(done),
@@ -931,7 +939,7 @@ fn a_stop_while_a_question_is_open_denies_the_call_and_ends_the_run_stopped() {
     );
     let done = serve_soon(request, world.work.clone(), environment(&world, &server));
     lines.feed("ask the tool");
-    lines.wait_for("y: allow once");
+    lines.wait_for("y: allow once", &done);
     // The stop, the way the watcher delivers one.
     stop.send(()).expect("the stop feed is open");
     // The run ends `stopped`, with the question denied and nothing of
@@ -972,8 +980,8 @@ fn a_stop_while_a_question_is_open_denies_the_call_and_ends_the_run_stopped() {
     // A line typed after the run has ended is the next prompt, and
     // the session's own lines go out with it.
     lines.feed("next");
-    lines.wait_for("the run was stopped.");
-    lines.wait_for("after the stop.");
+    lines.wait_for("the run was stopped.", &done);
+    lines.wait_for("after the stop.", &done);
     lines.feed("/quit");
     assert_eq!(the_code(done), 0, "the session ends");
     let transcript = lines.transcript();
@@ -1004,18 +1012,18 @@ fn new_forgets_the_calls_a_remembered() {
         environment(&world, &server),
     );
     lines.feed("first");
-    lines.wait_for("y: allow once");
+    lines.wait_for("y: allow once", &done);
     lines.feed("a");
-    lines.wait_for("the first answer.");
+    lines.wait_for("the first answer.", &done);
     // The same call in a later run: no question the second time.
     lines.feed("second");
-    lines.wait_for("the second answer.");
+    lines.wait_for("the second answer.", &done);
     // After `/new`, the same call is asked again, and `y` lets it run.
     lines.feed("/new");
     lines.feed("third");
-    lines.wait_for("y: allow once");
+    lines.wait_for("y: allow once", &done);
     lines.feed("y");
-    lines.wait_for("the third answer.");
+    lines.wait_for("the third answer.", &done);
     lines.feed("/quit");
     assert_eq!(the_code(done), 0, "the session ends");
     let transcript = lines.transcript();
@@ -1084,7 +1092,7 @@ fn a_stop_while_the_model_holds_its_answer_ends_the_run_stopped() {
         std::thread::sleep(Duration::from_millis(20));
     }
     stop.send(()).expect("the stop feed is open");
-    lines.wait_for("the run was stopped.");
+    lines.wait_for("the run was stopped.", &done);
     lines.feed("/quit");
     assert_eq!(the_code(done), 0, "the session ends");
     let files = session_files(&world);
@@ -1111,7 +1119,7 @@ fn a_stop_with_no_run_going_ends_the_session_with_130() {
     let done = serve_soon(request, world.work.clone(), environment(&world, &server));
     // The session is at its prompt line: the banner and the prompt
     // are written.
-    lines.wait_for("> ");
+    lines.wait_for("> ", &done);
     stop.send(()).expect("the stop feed is open");
     assert_eq!(
         the_code(done),
@@ -1152,10 +1160,10 @@ fn the_prompt_after_a_stopped_run_starts_a_run_resumed_from_it() {
         std::thread::sleep(Duration::from_millis(20));
     }
     stop.send(()).expect("the stop feed is open");
-    lines.wait_for("the run was stopped.");
+    lines.wait_for("the run was stopped.", &done);
     // The next prompt goes on from the stopped run.
     lines.feed("say something else");
-    lines.wait_for("the answer after the stop.");
+    lines.wait_for("the answer after the stop.", &done);
     lines.feed("/quit");
     assert_eq!(the_code(done), 0, "the session ends");
     let files = session_files(&world);
@@ -1180,5 +1188,190 @@ fn the_prompt_after_a_stopped_run_starts_a_run_resumed_from_it() {
     assert!(
         second.contains("say something"),
         "the conversation of the stopped run is in the request: {second}"
+    );
+}
+
+/// The policy file with both prices set, in the working directory the
+/// session reads it from.
+fn with_prices(world: &Sandbox) {
+    std::fs::write(
+        world.work.join("omatik.toml"),
+        "input_price = \"0.15\"\noutput_price = \"0.60\"\n",
+    )
+    .expect("the policy file is written");
+}
+
+/// `/usage` after two runs gives the sum of both, in tokens and in
+/// cost at the prices of `omatik.toml`; after `/new` it starts again
+/// at zero.
+#[test]
+fn usage_shows_the_tokens_and_the_cost_of_the_session_so_far() {
+    let world = sandbox();
+    with_prices(&world);
+    let server = start_server();
+    server.script(text_stream("the first answer."));
+    server.script(text_stream("the second answer."));
+    let lines = TestLines::new();
+    let done = serve_soon(
+        a_request(lines.clone(), None, Some("test-model".to_owned()), None),
+        world.work.clone(),
+        environment(&world, &server),
+    );
+    lines.feed("first");
+    lines.feed("second");
+    lines.feed("/usage");
+    lines.wait_for("tokens this session: in 2608, out 300", &done);
+    lines.feed("/new");
+    lines.feed("/usage");
+    lines.wait_for("tokens this session: in 0, out 0", &done);
+    lines.feed("/quit");
+    assert_eq!(the_code(done), 0, "the session ends");
+    let transcript = lines.transcript();
+    assert!(
+        transcript.contains("tokens this session: in 2608, out 300, cost $0.000572"),
+        "the tokens and the cost of two runs at the prices: {transcript:?}"
+    );
+    // After `/new` it starts again at zero: the tokens alone, and no
+    // cost after them.
+    assert!(
+        transcript.contains("tokens this session: in 0, out 0\n"),
+        "after /new the usage starts again at zero: {transcript:?}"
+    );
+}
+
+/// With no price set, `/usage` shows the tokens and no cost.
+#[test]
+fn usage_with_no_price_shows_the_tokens_and_no_cost() {
+    let world = sandbox();
+    let server = start_server();
+    server.script(text_stream("the first answer."));
+    server.script(text_stream("the second answer."));
+    let lines = TestLines::new();
+    let done = serve_soon(
+        a_request(lines.clone(), None, Some("test-model".to_owned()), None),
+        world.work.clone(),
+        environment(&world, &server),
+    );
+    lines.feed("first");
+    lines.feed("second");
+    lines.feed("/usage");
+    lines.wait_for("tokens this session: in 2608, out 300", &done);
+    lines.feed("/quit");
+    assert_eq!(the_code(done), 0, "the session ends");
+    let transcript = lines.transcript();
+    assert!(
+        transcript.contains("tokens this session: in 2608, out 300\n"),
+        "the tokens of two runs: {transcript:?}"
+    );
+    assert!(
+        !transcript.contains("cost"),
+        "no cost is shown when no price is set: {transcript:?}"
+    );
+}
+
+/// With colors off, no escape sequence is in anything written.
+#[test]
+fn with_colors_off_no_escape_sequence_is_written() {
+    let world = sandbox();
+    let server = start_server();
+    server.script(text_stream("All done."));
+    let lines = TestLines::new();
+    let done = serve_soon(
+        a_request(lines.clone(), None, Some("test-model".to_owned()), None),
+        world.work.clone(),
+        environment(&world, &server),
+    );
+    lines.feed("say something");
+    lines.wait_for("All done.", &done);
+    lines.feed("/quit");
+    assert_eq!(the_code(done), 0, "the session ends");
+    let transcript = lines.transcript();
+    assert!(
+        !transcript.contains('\u{1b}'),
+        "no escape sequence is written with colors off: {transcript:?}"
+    );
+}
+
+/// With colors on, every escape sequence written is one of the
+/// session's own: the prompt's bold, the question's yellow, a failed
+/// run's red, and the reset. The run here fails, so the red line is
+/// in what is written.
+#[test]
+fn with_colors_on_every_escape_sequence_is_one_of_the_session_s_own() {
+    const SESSION_S_ESCAPES: [&str; 4] = ["\u{1b}[1m", "\u{1b}[33m", "\u{1b}[31m", "\u{1b}[0m"];
+    let world = sandbox();
+    let server = start_server();
+    server.script(ScriptedResponse {
+        before: Duration::ZERO,
+        abort: false,
+        status: 500,
+        headers: vec![("content-type".to_owned(), "text/event-stream".to_owned())],
+        body: Vec::new(),
+    });
+    server.script(ScriptedResponse {
+        before: Duration::ZERO,
+        abort: false,
+        status: 500,
+        headers: vec![("content-type".to_owned(), "text/event-stream".to_owned())],
+        body: Vec::new(),
+    });
+    server.script(ScriptedResponse {
+        before: Duration::ZERO,
+        abort: false,
+        status: 500,
+        headers: vec![("content-type".to_owned(), "text/event-stream".to_owned())],
+        body: Vec::new(),
+    });
+    server.script(text_stream("after the failure."));
+    let lines = TestLines::new();
+    let request = ChatRequest {
+        lines: Box::new(lines.clone()),
+        out_is_terminal: false,
+        err_is_terminal: false,
+        colors: true,
+        flags: Flags {
+            model: Some("test-model".to_owned()),
+            ..Default::default()
+        },
+        resume: None,
+        continue_latest: false,
+        stop: None,
+    };
+    let done = serve_soon(request, world.work.clone(), environment(&world, &server));
+    lines.feed("say something");
+    lines.feed("say something else");
+    lines.wait_for("after the failure.", &done);
+    lines.feed("/quit");
+    assert_eq!(the_code(done), 0, "the session ends");
+    let transcript = lines.transcript();
+    assert!(
+        transcript.contains('\u{1b}'),
+        "colors are on, and the session writes some: {transcript:?}"
+    );
+    // Every escape sequence in what is written is one of the
+    // session's own.
+    let mut escapes = Vec::new();
+    let mut rest = transcript.as_str();
+    while let Some(position) = rest.find('\u{1b}') {
+        let tail = &rest[position..];
+        let end = tail
+            .find('m')
+            .expect("every escape the session writes is a color");
+        escapes.push(&tail[..=end]);
+        rest = &tail[end + 1..];
+    }
+    for escape in &escapes {
+        assert!(
+            SESSION_S_ESCAPES.contains(escape),
+            "an escape sequence the session does not own: {escape:?} in {transcript:?}"
+        );
+    }
+    assert!(
+        escapes.contains(&"\u{1b}[1m"),
+        "the prompt is bold: {transcript:?}"
+    );
+    assert!(
+        escapes.contains(&"\u{1b}[31m"),
+        "the failure line is red: {transcript:?}"
     );
 }

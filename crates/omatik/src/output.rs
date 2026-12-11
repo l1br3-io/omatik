@@ -298,7 +298,7 @@ pub fn for_stream(text: &str, is_terminal: bool) -> Cow<'_, str> {
 
 /// A cost in millionths of a dollar, as dollars with the six decimals
 /// the millionths name exactly: 286 is `$0.000286`.
-fn dollars(cost: u64) -> String {
+pub(crate) fn dollars(cost: u64) -> String {
     format!("{}.{:06}", cost / 1_000_000, cost % 1_000_000)
 }
 
