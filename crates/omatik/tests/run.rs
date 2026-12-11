@@ -2670,4 +2670,42 @@ mod mcp_end_to_end {
             "the script strips every value: {written:?}"
         );
     }
+
+    /// A `[[mcp.servers]]` table with neither `command` nor `url` is
+    /// exit 2, and nothing starts: no server, as there is no command to
+    /// start, and no model, as the run is refused when the agent is put
+    /// together, before the first request. The reason is one line on
+    /// standard error, with the mcp crate's own words for the server,
+    /// and nothing is written to standard output.
+    #[test]
+    fn a_server_with_neither_command_nor_url_exits_two_before_anything_starts() {
+        let world = sandbox();
+        std::fs::write(
+            world.work.join("omatik.toml"),
+            "[[mcp.servers]]\nname = \"docs\"\n",
+        )
+        .expect("the sandbox's omatik.toml is written");
+        let outcome = run_binary(
+            &["run", "--format", "json", "--model", "test-model", "Read."],
+            &[],
+            &world.work,
+            &world.home,
+            b"",
+        );
+        assert_eq!(
+            outcome.code, 2,
+            "a server that can never start is a usage error"
+        );
+        assert!(
+            outcome.stdout.is_empty(),
+            "nothing is written to standard output: {:?}",
+            String::from_utf8_lossy(&outcome.stdout)
+        );
+        let stderr = String::from_utf8(outcome.stderr).expect("the reason is text");
+        assert_eq!(
+            stderr,
+            "omatik: server `docs`: a server needs a `command` or a `url`, and has neither\n",
+            "one line, and the mcp crate's own words for the server"
+        );
+    }
 }
