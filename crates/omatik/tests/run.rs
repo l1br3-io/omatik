@@ -2836,7 +2836,10 @@ mod mcp_end_to_end {
     /// start, and no model, as the run is refused when the agent is put
     /// together, before the first request. The reason is one line on
     /// standard error, with the mcp crate's own words for the server,
-    /// and nothing is written to standard output.
+    /// and nothing is written to standard output. The address the model
+    /// would be asked at is an address nothing answers at: the refusal
+    /// holds before anything starts, and this way the test can never
+    /// reach a model server, whoever listens on the default address.
     #[test]
     fn a_server_with_neither_command_nor_url_exits_two_before_anything_starts() {
         let world = sandbox();
@@ -2845,8 +2848,18 @@ mod mcp_end_to_end {
             "[[mcp.servers]]\nname = \"docs\"\n",
         )
         .expect("the sandbox's omatik.toml is written");
+        let base_url = an_empty_address();
         let outcome = run_binary(
-            &["run", "--format", "json", "--model", "test-model", "Read."],
+            &[
+                "run",
+                "--format",
+                "json",
+                "--model",
+                "test-model",
+                "--base-url",
+                &base_url,
+                "Read.",
+            ],
             &[],
             &world.work,
             &world.home,
