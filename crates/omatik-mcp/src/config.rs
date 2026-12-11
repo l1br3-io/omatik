@@ -369,6 +369,9 @@ mod tests {
     /// feature on, beside the command one.
     #[test]
     fn a_command_server_is_read_in_both_builds_and_a_url_one_with_http() {
+        // The second server is written only with the `http` feature
+        // on; without it the mut has nothing to do.
+        #[cfg_attr(not(feature = "http"), allow(unused_mut))]
         let mut text = String::from(
             "model = \"qwen3:8b\"\n\n\
              [[mcp.servers]]\n\

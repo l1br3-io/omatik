@@ -856,6 +856,7 @@ name = "omatik-mcp"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "omatik-core",
  "omatik-mcp",
  "rmcp",
  "serde",

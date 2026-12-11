@@ -182,6 +182,30 @@ pub(crate) async fn connect(
     environment: &[(String, String)],
     limit: Duration,
 ) -> Result<ConnectedServer, ConnectError> {
+    // A server with a command is a child process. One with a `url` is
+    // reached over HTTP, in the full build only: the parse refuses a
+    // `url` without the feature, so this arm is out of reach there.
+    if server.url().is_some() {
+        #[cfg(feature = "http")]
+        return connect_http(server, limit).await;
+        #[cfg(not(feature = "http"))]
+        {
+            return Err(ConnectError::Spawn {
+                server: server.name().to_owned(),
+                cause: String::from("the server has a `url`, and this build has no HTTP transport"),
+            });
+        }
+    }
+    connect_child(server, environment, limit).await
+}
+
+/// Starts a server of the table as a child process and does the
+/// handshake with it, within the limit.
+async fn connect_child(
+    server: &Server,
+    environment: &[(String, String)],
+    limit: Duration,
+) -> Result<ConnectedServer, ConnectError> {
     let name = server.name().to_owned();
     let command = build_command(server, environment);
     let transport = TokioChildProcess::new(command).map_err(|cause| ConnectError::Spawn {
@@ -212,6 +236,45 @@ pub(crate) async fn connect(
         Ok(Ok(service)) => service,
     };
     Ok(ConnectedServer { service, pid })
+}
+
+/// Reaches a server of the table over the streamable HTTP transport,
+/// within the limit. That transport brings `reqwest`, which is why it
+/// is not in the default build (SPEC-mcp.md, "Two build shapes").
+#[cfg(feature = "http")]
+async fn connect_http(server: &Server, limit: Duration) -> Result<ConnectedServer, ConnectError> {
+    use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
+
+    let name = server.name().to_owned();
+    let url = server.url().expect("a url server has a url").to_owned();
+    // What a server sends is untrusted: the transport's own limits are
+    // ours, one mebibyte per message. (The child-process transport has
+    // no such knob - see the finding at the listing task.)
+    let mut config = StreamableHttpClientTransportConfig::with_uri(url);
+    // No session to establish: each request stands alone, the way the
+    // tests' scripted server answers.
+    config.allow_stateless = true;
+    config.max_json_response_size = crate::tools::MAX_MESSAGE_BYTES;
+    config.max_sse_event_size = crate::tools::MAX_MESSAGE_BYTES;
+    let transport = rmcp::transport::StreamableHttpClientTransport::from_config(config);
+    let service = match tokio::time::timeout(limit, serve_client(OmatikClient, transport)).await {
+        Err(_limit_over) => {
+            return Err(ConnectError::Timeout {
+                server: name,
+                limit,
+            });
+        }
+        Ok(Err(error)) => {
+            return Err(ConnectError::Handshake {
+                server: name,
+                cause: error.to_string(),
+            });
+        }
+        Ok(Ok(service)) => service,
+    };
+    // No process was started, so there is no group to kill: a stop
+    // closes the connection.
+    Ok(ConnectedServer { service, pid: None })
 }
 
 /// Lists the tools a connected server offers, within the limit, and
@@ -400,6 +463,272 @@ mod tests {
     /// A server that exits at once is a problem, and one that never
     /// answers ends at the limit. Neither is a failure of the run:
     /// both come back as errors, and the errors name the server.
+    /// A scripted HTTP server on 127.0.0.1 with port 0, answering
+    /// each request from a table. Built only for these tests: the
+    /// crate depends on no other adapter, so this test carries its own
+    /// (the fake model server of the `openai` crate is the pattern,
+    /// not a dependency).
+    #[cfg(all(test, feature = "http"))]
+    mod http_tests {
+        use std::io::{Read, Write};
+        use std::net::{SocketAddr, TcpListener, TcpStream};
+        use std::time::Duration;
+
+        use crate::config::ServerList;
+        use crate::testdir::TestDir;
+
+        /// The runtime one test holds: the service a connect spawns
+        /// lives only while the runtime that polled it lives.
+        fn a_runtime() -> tokio::runtime::Runtime {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("the test runtime builds")
+        }
+
+        /// The id a request body carries, as text.
+        fn id_of(body: &str) -> Option<String> {
+            let start = body.find("\"id\":")? + 5;
+            let digits: String = body[start..]
+                .chars()
+                .take_while(|character| character.is_ascii_digit())
+                .collect();
+            if digits.is_empty() {
+                None
+            } else {
+                Some(digits)
+            }
+        }
+
+        /// One scripted HTTP server: a table of answers, one request
+        /// at a time. `silent` accepts and never answers.
+        struct FakeHttpMcp {
+            address: SocketAddr,
+        }
+
+        impl FakeHttpMcp {
+            fn start(mode: &'static str) -> Self {
+                let listener = TcpListener::bind(("127.0.0.1", 0)).expect("the listener binds");
+                let address = listener.local_addr().expect("the address is known");
+                std::thread::spawn(move || {
+                    // The accept loop ends when the listener closes,
+                    // which is when the test process ends.
+                    while let Ok((stream, _)) = listener.accept() {
+                        std::thread::spawn(move || serve(stream, mode));
+                    }
+                });
+                Self { address }
+            }
+
+            /// The address as the `url` of a server table names it.
+            fn url(&self) -> String {
+                format!("http://{}:{}/mcp", self.address.ip(), self.address.port())
+            }
+        }
+
+        /// Reads one request: the head to the blank line, then the
+        /// body as its content-length names. None when nothing whole
+        /// came in.
+        fn read_request(stream: &mut TcpStream) -> Option<(String, String)> {
+            let mut raw = Vec::new();
+            let mut buffer = [0_u8; 4096];
+            let head_end = loop {
+                if let Some(at) = raw.windows(4).position(|window| window == b"\r\n\r\n") {
+                    break at;
+                }
+                let read = stream.read(&mut buffer).ok()?;
+                if read == 0 {
+                    return None;
+                }
+                raw.extend_from_slice(&buffer[..read]);
+            };
+            let head = String::from_utf8_lossy(&raw[..head_end]).into_owned();
+            let length = head
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.trim_ascii()
+                        .eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim_ascii().parse::<usize>().ok())?
+                })
+                .unwrap_or(0);
+            let mut body = raw[head_end + 4..].to_vec();
+            while body.len() < length {
+                let read = stream.read(&mut buffer).ok()?;
+                if read == 0 {
+                    break;
+                }
+                body.extend_from_slice(&buffer[..read]);
+            }
+            body.truncate(length);
+            Some((head, String::from_utf8_lossy(&body).into_owned()))
+        }
+
+        /// One answer of the table: status, headers, body.
+        fn answer(method_in_body: Option<&str>, body: &str) -> Vec<u8> {
+            let payload = match method_in_body {
+                Some("initialize") => {
+                    let id = id_of(body).unwrap_or_else(|| String::from("0"));
+                    format!(
+                        "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"protocolVersion\":\"2025-11-25\",                         \"capabilities\":{{\"tools\":{{}}}},\"serverInfo\":{{\"name\":\"fake-http\",\"version\":\"1.0.0\"}}}}}}"
+                    )
+                }
+                Some("tools/list") => {
+                    let id = id_of(body).unwrap_or_else(|| String::from("0"));
+                    // The two tools, as raw text: the same table the
+                    // fake `sh` server answers from.
+                    let tools = concat!(
+                        r#"{"name":"search","description":"Search the fake docs","inputSchema":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}},"#,
+                        r#"{"name":"lookup","description":"Look up one entry","inputSchema":{"type":"object","properties":{"key":{"type":"string"}}},"annotations":{"readOnlyHint":true}}"#,
+                    );
+                    format!(
+                        "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"tools\":[{tools}]}}}}"
+                    )
+                }
+                Some("tools/call") => {
+                    let id = id_of(body).unwrap_or_else(|| String::from("0"));
+                    format!(
+                        "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":\"found\"}},                         {{\"type\":\"text\",\"text\":\"also found\"}}]}}}}"
+                    )
+                }
+                // A notification carries no id: accepted, no answer.
+                _ => String::new(),
+            };
+            if payload.is_empty() {
+                return b"HTTP/1.1 202 Accepted\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                    .to_vec();
+            }
+            let mut answer = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                payload.len()
+            )
+            .into_bytes();
+            answer.extend_from_slice(payload.as_bytes());
+            answer
+        }
+
+        /// Serves one connection: reads the request, answers from the
+        /// table, closes. `silent` never answers.
+        fn serve(mut stream: TcpStream, mode: &str) {
+            if mode == "silent" {
+                // The test's own bound ends the wait; this thread
+                // holds the connection open and says nothing.
+                std::thread::sleep(Duration::from_secs(120));
+                return;
+            }
+            let Some((head, body)) = read_request(&mut stream) else {
+                return;
+            };
+            let is_request_line = head.lines().next().unwrap_or_default().starts_with("POST");
+            let method = if is_request_line {
+                ["initialize", "tools/list", "tools/call"]
+                    .into_iter()
+                    .find(|method| body.contains(&format!("\"method\":\"{method}\"")))
+            } else {
+                // A GET or DELETE of the session: refused like a
+                // server that supports none of it.
+                let _ = &stream;
+                let _ = stream
+                    .write_all(b"HTTP/1.1 405 Method Not Allowed\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+                return;
+            };
+            let _ = stream.write_all(&answer(method, &body));
+            let _ = stream.flush();
+        }
+
+        /// A connected HTTP server of the mode a test names.
+        async fn connected(name: &str, mode: &'static str) -> crate::connect::ConnectedServer {
+            let fake = FakeHttpMcp::start(mode);
+            let text = format!(
+                "[[mcp.servers]]\nname = \"{name}\"\nurl = \"{}\"\n",
+                fake.url()
+            );
+            let server = ServerList::parse(&text)
+                .expect("the server parses")
+                .servers()
+                .first()
+                .expect("the one server")
+                .clone();
+            crate::connect::connect(&server, &[], Duration::from_secs(10))
+                .await
+                .expect("the server answers")
+        }
+
+        /// Over HTTP: the tools are listed under
+        /// `mcp__<server>__<tool>`, and a call is answered.
+        #[test]
+        fn over_http_tools_are_listed_and_a_call_is_answered() {
+            let outcome = a_runtime().block_on(async {
+                let server = connected("remote", "none").await;
+                let specs = crate::connect::list_tools(&server, "remote", Duration::from_secs(5))
+                    .await
+                    .expect("the listing");
+                let mut arguments = serde_json::Map::new();
+                arguments.insert(String::from("query"), serde_json::Value::from("docs"));
+                let outcome = crate::tools::call_tool(
+                    &server,
+                    "search",
+                    arguments,
+                    Duration::from_secs(120),
+                    &omatik_core::adapter::Cancel::new(),
+                )
+                .await;
+                server.stop().await;
+                (specs, outcome)
+            });
+            let mut names: Vec<&str> = outcome.0.iter().map(|spec| spec.name.as_str()).collect();
+            names.sort_unstable();
+            assert_eq!(
+                names,
+                ["mcp__remote__lookup", "mcp__remote__search"],
+                "the tools over HTTP"
+            );
+            let lookup = outcome
+                .0
+                .iter()
+                .find(|spec| spec.name == "mcp__remote__lookup")
+                .expect("lookup");
+            assert!(lookup.read_only, "the mark came over HTTP");
+            assert_eq!(outcome.1.error, None, "{:?}", outcome.1);
+            assert_eq!(outcome.1.output, "found\nalso found");
+        }
+
+        /// Over HTTP: a server that will not answer is a problem, at
+        /// the limit, and not a failure of the run.
+        #[test]
+        fn over_http_a_server_that_will_not_answer_is_a_problem() {
+            let started = std::time::Instant::now();
+            let fake = FakeHttpMcp::start("silent");
+            let text = format!(
+                "[[mcp.servers]]\nname = \"far\"\nurl = \"{}\"\n",
+                fake.url()
+            );
+            let server = ServerList::parse(&text)
+                .expect("the server parses")
+                .servers()
+                .first()
+                .expect("the one server")
+                .clone();
+            let error = a_runtime()
+                .block_on(crate::connect::connect(
+                    &server,
+                    &[],
+                    Duration::from_secs(1),
+                ))
+                .expect_err("no answer is a problem");
+            let waited = started.elapsed();
+            assert!(
+                waited >= Duration::from_secs(1) && waited < Duration::from_secs(5),
+                "the wait ended at the limit: {waited:?}"
+            );
+            let shown = error.to_string();
+            assert!(
+                shown.contains("far") && shown.contains("1 second"),
+                "the error names the server and the limit: {shown}"
+            );
+        }
+    }
+
     #[test]
     fn exit_and_silent_are_problems_and_the_second_ends_at_the_limit() {
         let dir = TestDir::new();
