@@ -7,8 +7,9 @@
 mod harness;
 
 use harness::{
-    FakeModelServer, Piece, RunOutcome, ScriptedResponse, run_binary, run_binary_with_environment,
-    sandbox, spawn_binary, start_server, text_stream, tool_call_stream,
+    FakeModelServer, KillOnDrop, Piece, RunOutcome, ScriptedResponse, a_process_is_alive,
+    run_binary, run_binary_with_environment, sandbox, spawn_binary, start_server, text_stream,
+    tool_call_stream,
 };
 use std::path::Path;
 
@@ -2411,29 +2412,6 @@ mod mcp_end_to_end {
             binary_dir.display().to_string(),
             "the server did not run in the binary's own directory: {first:?}"
         );
-    }
-
-    /// Kills the process ids it holds, when it drops: a red run's
-    /// clean-up, so no test leaves a server or its sleeper behind.
-    struct KillOnDrop(Vec<i32>);
-
-    impl Drop for KillOnDrop {
-        fn drop(&mut self) {
-            for pid in &self.0 {
-                let _ = std::process::Command::new("/bin/kill")
-                    .args(["-s", "KILL", &pid.to_string()])
-                    .status();
-            }
-        }
-    }
-
-    /// Whether the process is there: asked by signal 0, which changes
-    /// nothing.
-    fn a_process_is_alive(pid: i32) -> bool {
-        std::process::Command::new("/bin/kill")
-            .args(["-0", &pid.to_string()])
-            .status()
-            .is_ok_and(|status| status.success())
     }
 
     /// Question 78, end to end: a first Ctrl-C while a server is

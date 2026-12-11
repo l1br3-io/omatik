@@ -1264,19 +1264,7 @@ fn a_stop_while_a_server_is_starting_ends_the_run_stopped() {
         std::thread::sleep(Duration::from_millis(20));
     };
     // Guards on both, so a red run leaves nothing behind.
-    struct KillOnDrop(Vec<i32>);
-
-    impl Drop for KillOnDrop {
-        fn drop(&mut self) {
-            for pid in &self.0 {
-                let _ = std::process::Command::new("/bin/kill")
-                    .args(["-s", "KILL", &pid.to_string()])
-                    .status();
-            }
-        }
-    }
-
-    let _cleanup = KillOnDrop(vec![pids.0, pids.1]);
+    let _cleanup = harness::KillOnDrop(vec![pids.0, pids.1]);
 
     // The stop, one and a half seconds after the ids are in the log.
     std::thread::sleep(Duration::from_millis(1500));
@@ -1306,14 +1294,8 @@ fn a_stop_while_a_server_is_starting_ends_the_run_stopped() {
     // prompt, so the child the piece spawned is reaped there.
     let started = Instant::now();
     loop {
-        let script_alive = std::process::Command::new("/bin/kill")
-            .args(["-0", &pids.0.to_string()])
-            .status()
-            .is_ok_and(|status| status.success());
-        let sleeper_alive = std::process::Command::new("/bin/kill")
-            .args(["-0", &pids.1.to_string()])
-            .status()
-            .is_ok_and(|status| status.success());
+        let script_alive = harness::a_process_is_alive(pids.0);
+        let sleeper_alive = harness::a_process_is_alive(pids.1);
         if !script_alive && !sleeper_alive {
             break;
         }

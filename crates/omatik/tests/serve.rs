@@ -19,7 +19,10 @@ use std::process::Child;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use harness::{ScriptedResponse, run_binary, sandbox, spawn_binary, start_server};
+use harness::{
+    KillOnDrop, ScriptedResponse, a_process_is_alive, run_binary, sandbox, spawn_binary,
+    start_server,
+};
 use omatik_serve::tcp::Client;
 
 /// The bound on one wait of these tests: the listening line, a whole
@@ -990,29 +993,6 @@ fn a_first_ctrl_c_cancels_two_runs_and_the_command_ends_130() {
             "{name} run's own end"
         );
     }
-}
-
-/// Kills the process ids it holds, when it drops: a red run's
-/// clean-up, so no test leaves a server or its sleeper behind.
-struct KillOnDrop(Vec<i32>);
-
-impl Drop for KillOnDrop {
-    fn drop(&mut self) {
-        for pid in &self.0 {
-            let _ = std::process::Command::new("/bin/kill")
-                .args(["-s", "KILL", &pid.to_string()])
-                .status();
-        }
-    }
-}
-
-/// Whether the process is there: asked by signal 0, which changes
-/// nothing.
-fn a_process_is_alive(pid: i32) -> bool {
-    std::process::Command::new("/bin/kill")
-        .args(["-0", &pid.to_string()])
-        .status()
-        .is_ok_and(|status| status.success())
 }
 
 /// Question 78, over HTTP: the cancel route ends a run whose server
