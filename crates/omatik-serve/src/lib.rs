@@ -99,14 +99,20 @@ impl ServeControl {
     /// Cancels every run in progress, the way `/cancel` cancels one:
     /// each run's ask refuses, the run reaches its next step and ends
     /// `stopped` — a run whose client reads nothing ends too
-    /// (question 74).
+    /// (question 74). A request asked before the server serves is
+    /// stored, not lost: the applier reads the value it starts from,
+    /// not only the changes after it (fix round three).
     pub fn cancel_all_runs(&self) {
-        let _sent = self.cancel_all.send(true);
+        // `send_replace` stores the value whether a receiver is there
+        // or not: the request is never dropped for having come early.
+        self.cancel_all.send_replace(true);
     }
 
-    /// Ends serving: the server stops taking requests and returns.
+    /// Ends serving: the server stops taking requests and returns. A
+    /// stop asked before the server serves is stored, not lost, the
+    /// same way (fix round three).
     pub fn stop_serving(&self) {
-        let _sent = self.stop.send(true);
+        self.stop.send_replace(true);
     }
 
     /// A receiver of the cancel-every-run request, for a test that
@@ -116,9 +122,14 @@ impl ServeControl {
         self.cancel_all.subscribe()
     }
 
-    /// Waits until the host stops serving.
+    /// Waits until the host stops serving. The value is looked at
+    /// first: a stop asked before this wait began ends it at once,
+    /// not only a change after it (fix round three).
     pub(crate) async fn wait_for_stop(&self) {
         let mut stop = self.stop.subscribe();
+        if *stop.borrow_and_update() {
+            return;
+        }
         let _changed = stop.changed().await;
     }
 
@@ -243,6 +254,30 @@ pub enum ServeError {
 /// [`ServeError::Refusal`] before anything is served, and
 /// [`ServeError::Io`] when the address cannot be read or serving
 /// stops.
+/// Applies the cancel-every-run request once: every run in progress
+/// is marked cancelled and its cancel handle set, the way `/cancel`
+/// marks and cancels one, and the question each waits on is refused.
+/// The marks go on and the handles come out under one hold of the
+/// lock; the cancels and the denies happen after it, so the future is
+/// one another thread can drive.
+async fn apply_cancel_all(state: &Arc<Inner>) {
+    let (cancels, runs) = {
+        let mut runs = state.runs.lock().expect("the runs lock holds");
+        let mut cancels = Vec::new();
+        for (run, entry) in runs.iter_mut() {
+            entry.cancelled = true;
+            cancels.push((run.clone(), entry.cancel.clone()));
+        }
+        (cancels, runs.keys().cloned().collect::<Vec<_>>())
+    };
+    for (_, cancel) in &cancels {
+        cancel.cancel();
+    }
+    for run in &runs {
+        let _denied = state.deny_waiting_question(run).await;
+    }
+}
+
 pub async fn serve(listener: tokio::net::TcpListener, parts: ServeParts) -> Result<(), ServeError> {
     // The guard decides before anything is served: an address that is
     // not loopback and was given no token is a refusal.
@@ -263,24 +298,15 @@ pub async fn serve(listener: tokio::net::TcpListener, parts: ServeParts) -> Resu
     let applier_state = Arc::clone(&state);
     let mut cancel_all = state.cancel_all.clone();
     tokio::spawn(async move {
-        while cancel_all.changed().await.is_ok() {
-            // The marks go on and the handles come out under one hold
-            // of the lock; the cancels and the denies happen after it,
-            // so the future is one another thread can drive.
-            let (cancels, runs) = {
-                let mut runs = applier_state.runs.lock().expect("the runs lock holds");
-                let mut cancels = Vec::new();
-                for (run, entry) in runs.iter_mut() {
-                    entry.cancelled = true;
-                    cancels.push((run.clone(), entry.cancel.clone()));
-                }
-                (cancels, runs.keys().cloned().collect::<Vec<_>>())
-            };
-            for (_, cancel) in &cancels {
-                cancel.cancel();
+        loop {
+            // A cancel-all asked before the server served stands: the
+            // value is looked at before the wait, not only the
+            // changes after it (fix round three).
+            if *cancel_all.borrow_and_update() {
+                apply_cancel_all(&applier_state).await;
             }
-            for run in &runs {
-                let _denied = applier_state.deny_waiting_question(run).await;
+            if cancel_all.changed().await.is_err() {
+                break;
             }
         }
     });
@@ -672,6 +698,40 @@ mod tests {
         fn drop(&mut self) {
             self.task.abort();
         }
+    }
+
+    /// A stop asked before the server serves is not lost: the
+    /// interrupt watcher can land between `ServeControl::new()` and
+    /// `serve`, and a Ctrl-C there cancels nothing (no run can be in
+    /// progress) and asks for the stop at once. The server ends (fix
+    /// round three).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stop_asked_before_serving_ends_the_server() {
+        let home = TestDir::new();
+        let store = SessionStore::open(home.path()).expect("the store opens");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("the listener binds");
+        let control = crate::ServeControl::new();
+        control.stop_serving();
+        let serving = tokio::spawn(serve(
+            listener,
+            ServeParts {
+                store,
+                builder: Box::new(NoBuilder),
+                token: None,
+                quiet_interval: QUIET,
+                control,
+            },
+        ));
+        let ended = tokio::time::timeout(Duration::from_secs(2), serving).await;
+        assert!(
+            ended.is_ok(),
+            "the server ended at once: the stop asked before serving is not lost"
+        );
+        ended
+            .expect("the task joined")
+            .expect("the server ended without an error");
     }
 
     /// Starts the server on 127.0.0.1 with port 0: no token, or one.
