@@ -727,8 +727,8 @@ mod tests {
         let ended = tokio::time::timeout(Duration::from_secs(2), serving).await;
         match ended {
             Ok(Ok(Ok(()))) => {}
-            Ok(Ok(Err(error))) => panic!("the server ended without an error: {error}"),
-            Ok(Err(join)) => panic!("the serving task did not fail: {join}"),
+            Ok(Ok(Err(error))) => panic!("the server ended with an error: {error}"),
+            Ok(Err(join)) => panic!("the serving task panicked or was cancelled: {join}"),
             Err(_elapsed) => {
                 panic!("the stop asked before serving is not lost: the server did not end")
             }
