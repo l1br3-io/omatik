@@ -163,7 +163,9 @@ pub fn assemble(
     environment: Vec<(String, String)>,
     run: &RunId,
     extra_secrets: &[String],
-    cancel: Cancel,
+    // The light build holds no servers, so the flag has no reader
+    // there; the attribute keeps the parameter name in both shapes.
+    #[cfg_attr(not(feature = "mcp"), allow(unused_variables))] cancel: Cancel,
 ) -> Result<Agent, AssembleError> {
     // The provider's own settings, resolved once more for their checks:
     // the winners of the order are handed over as the flag level, so no
