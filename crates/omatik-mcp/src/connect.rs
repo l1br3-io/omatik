@@ -202,8 +202,9 @@ impl ConnectedServer {
         let closed = close_ended(self.service.close(), STOP_WAIT).await;
         // The close ended: the child is reaped. The guard is armed off,
         // so its drop never signals a group whose number another
-        // process may hold by then. A close that hung leaves the guard
-        // armed, and its drop signals once more.
+        // process may hold by then. A close that hung, and one that
+        // answered with an error, leave the guard armed, and its drop
+        // signals once more.
         if closed {
             self.group.pid = None;
         }

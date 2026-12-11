@@ -60,11 +60,11 @@ omatik-tools = { path = "../omatik-tools" }
 # The policy of the tests' builder, from `omatik.toml` text.
 omatik-policy = { path = "../omatik-policy" }
 # The test attribute builds a runtime for the tests that hold the
-# server and a run at once. `io-util` is the TCP client of `tcp.rs`,
-# which writes to and reads a tokio stream.
+# server and a run at once. Nothing else of tokio is wanted here: the
+# TCP client of `tcp.rs` talks over a `std::net::TcpStream` with
+# `std::io::Read` and `Write`, and needs no tokio IO.
 tokio = { version = "1.54.1", default-features = false, features = [
     "macros",
-    "io-util",
 ] }
 
 [features]
