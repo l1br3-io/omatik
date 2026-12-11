@@ -81,6 +81,43 @@ impl TestLines {
             .clone()
     }
 
+    /// How much has been written so far: a mark that a later wait
+    /// starts from, so a piece that came before it is not mistaken
+    /// for the one being waited for.
+    fn written(&self) -> usize {
+        self.transcript().len()
+    }
+
+    /// Waits, with a bound, until the transcript holds the piece
+    /// written after the mark. A session that has ended while the
+    /// piece never came fails here, instead of at the channel's bound.
+    fn wait_after(
+        &self,
+        mark: usize,
+        piece: &str,
+        ended: &std::sync::mpsc::Receiver<Result<u8, ChatError>>,
+    ) {
+        let deadline = Instant::now() + BOUND;
+        loop {
+            let transcript = self.transcript();
+            if transcript.len() >= mark && transcript[mark..].contains(piece) {
+                return;
+            }
+            if let Ok(result) = ended.try_recv() {
+                panic!(
+                    "the session ended without ever writing {piece:?} after the mark: {result:?}; {:?}",
+                    self.transcript()
+                );
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the transcript never held {piece:?} after the mark: {:?}",
+                self.transcript()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     /// Waits, with a bound, until the transcript holds the piece. A
     /// session that has ended while the piece never came fails here,
     /// instead of at the channel's bound.
@@ -761,6 +798,18 @@ fn y_runs_the_tool_and_the_answer_goes_on() {
         transcript.contains("the answer goes on."),
         "the answer goes on after the call: {transcript:?}"
     );
+    // The question is the two lines of the spec, and nothing of text
+    // mode's line about nobody being here.
+    assert!(
+        !transcript.contains("needs an answer"),
+        "text mode's nobody line is not written in a chat: {transcript:?}"
+    );
+    assert!(
+        transcript.contains(
+            "? shell: echo asked\n  y: allow once   n: deny   a: allow this same call for the rest of the session\n"
+        ),
+        "the question is the two lines, whole: {transcript:?}"
+    );
     // The tool ran, and the model got what it printed.
     let second = request_body(&server, 1);
     assert!(
@@ -843,8 +892,9 @@ fn a_remembers_this_exact_call_for_the_rest_of_the_session() {
     lines.wait_for("the first answer.", &done);
     lines.feed("second");
     lines.wait_for("the second answer.", &done);
+    let mark = lines.written();
     lines.feed("third");
-    lines.wait_for("y: allow once", &done);
+    lines.wait_after(mark, "y: allow once", &done);
     lines.feed("y");
     lines.feed("/quit");
     assert_eq!(the_code(done), 0, "the session ends");
@@ -953,10 +1003,11 @@ fn a_stop_while_a_question_is_open_denies_the_call_and_ends_the_run_stopped() {
             .iter()
             .map(|path| std::fs::read_to_string(path).expect("the session is readable"))
             .find(|session| session.contains(r#""status":"stopped""#));
-        if let Some(stopped) = stopped {
+        if stopped.is_some() {
+            let stopped = stopped.expect("the stopped session is there");
             assert!(
-                stopped.contains(r#""kind":"tool.denied""#),
-                "the question was denied: {stopped}"
+                stopped.contains(r#""kind":"tool.denied""#) && stopped.contains(r#""by":"ask""#),
+                "the question was denied by ask: {stopped}"
             );
             assert!(
                 !stopped.contains(r#""kind":"tool.result""#),
@@ -967,7 +1018,7 @@ fn a_stop_while_a_question_is_open_denies_the_call_and_ends_the_run_stopped() {
                 1,
                 "one run, the stopped one, saved on its own"
             );
-            break stopped;
+            break;
         }
         assert!(
             Instant::now() < deadline,
@@ -976,7 +1027,6 @@ fn a_stop_while_a_question_is_open_denies_the_call_and_ends_the_run_stopped() {
         );
         std::thread::sleep(Duration::from_millis(20));
     };
-    let _ = stopped_session;
     // A line typed after the run has ended is the next prompt, and
     // the session's own lines go out with it.
     lines.feed("next");
@@ -1019,11 +1069,12 @@ fn new_forgets_the_calls_a_remembered() {
     lines.feed("second");
     lines.wait_for("the second answer.", &done);
     // After `/new`, the same call is asked again, and `y` lets it run.
+    let mark = lines.written();
     lines.feed("/new");
     lines.feed("third");
-    lines.wait_for("y: allow once", &done);
+    lines.wait_after(mark, "y: allow once", &done);
     lines.feed("y");
-    lines.wait_for("the third answer.", &done);
+    lines.wait_after(mark, "the third answer.", &done);
     lines.feed("/quit");
     assert_eq!(the_code(done), 0, "the session ends");
     let transcript = lines.transcript();
@@ -1424,5 +1475,69 @@ fn the_warnings_of_the_policy_file_are_written_once_on_standard_error() {
     assert!(
         stdout.starts_with("omatik chat. Type /help for the commands."),
         "the banner opens the session on the lines: {stdout:?}"
+    );
+}
+
+/// The question line is masked like the events are: a secret in an
+/// argument does not reach the question a person judges.
+#[test]
+fn the_question_line_is_masked() {
+    let world = sandbox();
+    let server = start_server();
+    server.script(echo_call(r#"{"command":"echo a-key-that-is-not-real"}"#));
+    server.script(text_stream("the answer goes on."));
+    let lines = TestLines::new();
+    let done = serve_soon(
+        a_request(lines.clone(), None, Some("test-model".to_owned()), None),
+        world.work.clone(),
+        environment(&world, &server),
+    );
+    lines.feed("ask the tool");
+    lines.wait_for("y: allow once", &done);
+    lines.feed("y");
+    lines.feed("/quit");
+    assert_eq!(the_code(done), 0, "the session ends");
+    let transcript = lines.transcript();
+    assert!(
+        transcript.contains("? shell: echo ***\n"),
+        "the question shows the masked arguments: {transcript:?}"
+    );
+    assert!(
+        !transcript.contains("a-key-that-is-not-real"),
+        "the secret is nowhere in what is written: {transcript:?}"
+    );
+}
+
+/// Another word at a question asks again: the question is written
+/// again, whole, and the run still waits for its answer.
+#[test]
+fn another_word_at_a_question_asks_again() {
+    let world = sandbox();
+    let server = start_server();
+    server.script(echo_call(r#"{"command":"echo asked"}"#));
+    server.script(text_stream("the answer goes on."));
+    let lines = TestLines::new();
+    let done = serve_soon(
+        a_request(lines.clone(), None, Some("test-model".to_owned()), None),
+        world.work.clone(),
+        environment(&world, &server),
+    );
+    lines.feed("ask the tool");
+    lines.wait_for("y: allow once", &done);
+    let mark = lines.written();
+    lines.feed("maybe");
+    lines.wait_after(
+        mark,
+        "? shell: echo asked\n  y: allow once   n: deny   a: allow this same call for the rest of the session\n",
+        &done,
+    );
+    lines.feed("y");
+    lines.wait_for("the answer goes on.", &done);
+    lines.feed("/quit");
+    assert_eq!(the_code(done), 0, "the session ends");
+    assert_eq!(
+        server.requests().len(),
+        2,
+        "the call and the turn after it asked the model"
     );
 }

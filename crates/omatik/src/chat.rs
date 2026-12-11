@@ -19,9 +19,10 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 
-use omatik_core::adapter::Cancel;
+use omatik_core::adapter::{AdapterError, Cancel, EventSink};
 use omatik_core::conversation::Message;
-use omatik_core::event::RunStatus;
+use omatik_core::event::{Event, Kind, RunStatus};
+use omatik_core::prelude::BoxFut;
 use omatik_core::run::{RunId, RunInput};
 
 use crate::assemble::{Agent, AssembleError, assemble};
@@ -484,10 +485,29 @@ pub(crate) fn session_sink(
     )
 }
 
+/// The sink of the session's runs: the session's text sink, with the
+/// one line a chat does not say. Text mode's `?` line says nobody is
+/// here to give an answer; in a chat the session is the run's ask,
+/// and the question is the two lines of the spec.
+struct ChatSink {
+    inner: TextSink<ModelText, ActivityLines>,
+}
+
+impl EventSink for ChatSink {
+    fn sink(&self, event: &Event) -> BoxFut<'static, Result<(), AdapterError>> {
+        if matches!(event.kind(), Kind::PermissionAsked(_)) {
+            return Box::pin(std::future::ready(Ok(())));
+        }
+        self.inner.sink(event)
+    }
+}
+
 impl Session {
     /// The sink of one run.
-    fn sink(&self) -> TextSink<ModelText, ActivityLines> {
-        session_sink(&self.router, self.out_is_terminal, self.prices)
+    fn sink(&self) -> ChatSink {
+        ChatSink {
+            inner: session_sink(&self.router, self.out_is_terminal, self.prices),
+        }
     }
 
     /// One prompt, one run. The run writes through the session's sink
@@ -506,7 +526,7 @@ impl Session {
             Some(ready) => ready,
             None => {
                 let run_id = RunId::random();
-                let sink = Box::new(self.sink());
+                let sink: Box<dyn EventSink> = Box::new(self.sink());
                 match assemble(
                     &self.settings,
                     self.file_text.as_ref(),
@@ -554,12 +574,14 @@ impl Session {
             Arc::clone(&self.remembered),
         )) as Box<dyn omatik_core::adapter::Policy>);
         // The session is the run's ask: the question and its three
-        // answers, with the stop of this run at hand.
+        // answers, with the stop of this run at hand and the run's own
+        // secrets, so the question is masked like the events are.
         adapters.ask = Some(Box::new(ask::AskLines::new(
             Arc::clone(&self.router),
             self.outbox.clone(),
             Arc::clone(&self.reads),
             cancel.clone(),
+            secrets.clone(),
             stop_asked,
             Arc::clone(&self.remembered),
         )));
@@ -779,7 +801,9 @@ pub fn serve(
     // and its run id is the first prompt's.
     let prices = settings::prices(&file_settings);
     let run_id = RunId::random();
-    let sink = Box::new(session_sink(&router, request.out_is_terminal, prices));
+    let sink: Box<dyn EventSink> = Box::new(ChatSink {
+        inner: session_sink(&router, request.out_is_terminal, prices),
+    });
     let agent = assemble(
         &resolved,
         file_text.as_ref(),

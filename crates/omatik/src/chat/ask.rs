@@ -17,6 +17,7 @@
 use omatik_core::adapter::{AdapterError, Ask, AskQuestion, CallRequest, Cancel, Decision, Policy};
 use omatik_core::event::{AllowedBy, Answer};
 use omatik_core::prelude::BoxFut;
+use omatik_core::secrets::Secrets;
 use std::sync::{Arc, Mutex};
 
 use super::{Out, Router, YELLOW};
@@ -105,6 +106,10 @@ struct AskInner {
     /// The run's cancel flag: a stop that landed before the question
     /// was written is seen here.
     cancel: Cancel,
+    /// The run's secrets: the question is masked like the events are,
+    /// so a secret in an argument does not reach the line a person
+    /// judges.
+    secrets: Secrets,
     /// Where the stop tells the question it came. The gate holds the
     /// sending end, and fires it once per run.
     stop: tokio::sync::watch::Receiver<bool>,
@@ -113,11 +118,13 @@ struct AskInner {
 
 impl AskLines {
     /// The session's ask, over the pieces the session shares.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         router: Arc<Mutex<Router>>,
         outbox: std::sync::mpsc::Sender<Out>,
         reads: Arc<tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<Option<String>>>>,
         cancel: Cancel,
+        secrets: Secrets,
         stop: tokio::sync::watch::Receiver<bool>,
         remembered: Arc<Mutex<Vec<CallKey>>>,
     ) -> Self {
@@ -127,6 +134,7 @@ impl AskLines {
                 outbox,
                 reads,
                 cancel,
+                secrets,
                 stop,
                 remembered,
             }),
@@ -198,11 +206,19 @@ impl AskInner {
     /// gets the same care: escaped first, then the color of the
     /// session's own around it.
     fn show(&self, question: &AskQuestion) {
+        // The arguments are masked before the line is built: the core
+        // hands the ask the call as the model wrote it, and the line a
+        // person judges shows no more than the events show.
+        let mut arguments = serde_json::Value::Object(question.request.arguments.clone());
+        self.secrets.mask_json(&mut arguments);
+        let arguments = arguments
+            .as_object()
+            .expect("the arguments of a call are an object");
         let mut router = self.router.lock().expect("the router lock holds");
         router.write_own(
             &format!(
                 "? {}",
-                crate::output::call_shape(&question.request.tool, &question.request.arguments)
+                crate::output::call_shape(&question.request.tool, arguments)
             ),
             Some(YELLOW),
         );
