@@ -404,13 +404,22 @@ fn a_failed_run_writes_its_failure_and_the_session_goes_on() {
     lines.feed("/quit");
     assert_eq!(the_code(done), 0, "a failed run does not end the session");
     let transcript = lines.transcript();
-    let failure = transcript
+    // The failure is written once, in one line that names the reason.
+    let failures: Vec<&str> = transcript
         .split('\n')
-        .find(|line| line.starts_with("error: "))
-        .expect("the failure is one line on its own");
+        .filter(|line| line.starts_with("error: "))
+        .collect();
+    // The failure is written once: the sink's line and the session's
+    // line carry the same text, and a duplicate reads as two.
+    assert_eq!(
+        transcript.matches("the endpoint answered 500").count(),
+        1,
+        "the failure is written once: {transcript:?}"
+    );
     assert!(
-        !failure.is_empty(),
-        "the failure line names the reason: {failure:?}"
+        failures[0].len() > "error: ".len(),
+        "the failure line names the reason: {:?}",
+        failures[0]
     );
     assert!(
         transcript.contains("After the failure."),
@@ -420,6 +429,23 @@ fn a_failed_run_writes_its_failure_and_the_session_goes_on() {
         server.requests().len(),
         4,
         "the failed run tried three times, the one after it once"
+    );
+    // The run after the failure resumes the failed one.
+    let files = session_files(&world);
+    assert_eq!(files.len(), 2, "two runs, saved on their own");
+    let resumed: Vec<Option<String>> = files
+        .iter()
+        .map(|path| resumed_of(path).expect("every run starts"))
+        .collect();
+    assert_eq!(
+        resumed.iter().filter(|one| one.is_none()).count(),
+        1,
+        "one run begins from nothing: {resumed:?}"
+    );
+    assert_eq!(
+        resumed.iter().filter(|one| one.is_some()).count(),
+        1,
+        "the run after the failure resumes: {resumed:?}"
     );
 }
 
@@ -998,7 +1024,7 @@ fn a_stop_while_a_question_is_open_denies_the_call_and_ends_the_run_stopped() {
     // run's end is watched in its session file before the next line
     // is typed.
     let deadline = Instant::now() + BOUND;
-    let stopped_session = loop {
+    loop {
         let stopped = session_files(&world)
             .iter()
             .map(|path| std::fs::read_to_string(path).expect("the session is readable"))
@@ -1026,7 +1052,7 @@ fn a_stop_while_a_question_is_open_denies_the_call_and_ends_the_run_stopped() {
             session_files(&world)
         );
         std::thread::sleep(Duration::from_millis(20));
-    };
+    }
     // A line typed after the run has ended is the next prompt, and
     // the session's own lines go out with it.
     lines.feed("next");
@@ -1114,9 +1140,10 @@ fn a_stop_while_the_model_holds_its_answer_ends_the_run_stopped() {
     let world = sandbox();
     let server = start_server();
     // The model holds its answer: nothing is written until long after
-    // the test has stopped the run.
+    // the test has stopped the run, so a stalled machine cannot let
+    // the answer arrive before the stop does.
     server.script(ScriptedResponse {
-        before: Duration::from_secs(60),
+        before: Duration::from_secs(600),
         abort: false,
         status: 200,
         headers: vec![("content-type".to_owned(), "text/event-stream".to_owned())],
@@ -1185,7 +1212,7 @@ fn the_prompt_after_a_stopped_run_starts_a_run_resumed_from_it() {
     let world = sandbox();
     let server = start_server();
     server.script(ScriptedResponse {
-        before: Duration::from_secs(60),
+        before: Duration::from_secs(600),
         abort: false,
         status: 200,
         headers: vec![("content-type".to_owned(), "text/event-stream".to_owned())],
@@ -1539,5 +1566,32 @@ fn another_word_at_a_question_asks_again() {
         server.requests().len(),
         2,
         "the call and the turn after it asked the model"
+    );
+}
+
+/// A run at its turn limit says so: one line of the session's own on
+/// why the answer ended, and the run is back at the prompt line.
+#[test]
+fn a_run_at_its_turn_limit_says_so() {
+    let world = sandbox();
+    let server = start_server();
+    server.script(harness::tool_call_stream(
+        "call_1",
+        "read_file",
+        r#"{"path":"notes.txt"}"#,
+    ));
+    let lines = TestLines::new();
+    let mut request = a_request(lines.clone(), None, Some("test-model".to_owned()), None);
+    request.flags.max_turns = Some(1);
+    let done = serve_soon(request, world.work.clone(), environment(&world, &server));
+    lines.feed("read the notes");
+    lines.wait_for("the run reached its turn limit.", &done);
+    lines.feed("/quit");
+    assert_eq!(the_code(done), 0, "the session ends");
+    let files = session_files(&world);
+    let session = std::fs::read_to_string(&files[0]).expect("the session is readable");
+    assert!(
+        session.contains(r#""status":"limit""#),
+        "the run ended at the limit: {session}"
     );
 }
