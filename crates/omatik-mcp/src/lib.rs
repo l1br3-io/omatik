@@ -149,10 +149,25 @@ impl omatik_core::adapter::Tools for Mcp {
         let environment = self.environment.clone();
         let connect_limit = self.connect_limit;
         let cwd = self.cwd.clone();
+        let cancel = self.cancel.clone();
         let slots = Arc::clone(&self.slots);
         let specs = Arc::clone(&self.specs);
         Box::pin(async move {
-            let mut tools = Vec::new();
+            // A cancel while a server is still starting ends the wait
+            // at once (question 78): the work is dropped, so every
+            // guard it holds is dropped and every group is killed. The
+            // piece hands back no tool and no problem — the run goes on
+            // to its stopped end as after any cancel, and no line says
+            // the handshake timed out.
+            tokio::select! {
+                _ = crate::tools::watch_cancel(&cancel) => {
+                    ToolsReady {
+                        tools: Vec::new(),
+                        problems: Vec::new(),
+                    }
+                }
+                ready = async {
+                    let mut tools = Vec::new();
             let mut problems = Vec::new();
             let mut found = Vec::new();
             for server in servers.servers() {
@@ -188,13 +203,15 @@ impl omatik_core::adapter::Tools for Mcp {
                     }
                 }
             }
-            if let Ok(mut taken) = slots.lock() {
-                *taken = found;
+                    if let Ok(mut taken) = slots.lock() {
+                        *taken = found;
+                    }
+                    if let Ok(mut taken) = specs.lock() {
+                        *taken = tools.clone();
+                    }
+                    ToolsReady { tools, problems }
+                } => ready,
             }
-            if let Ok(mut taken) = specs.lock() {
-                *taken = tools.clone();
-            }
-            ToolsReady { tools, problems }
         })
     }
 
@@ -376,15 +393,19 @@ mod tests {
         assert!(ready.tools.is_empty(), "no tool: {:?}", ready.tools);
         // The server and its sleeper are gone, the way the group
         // guard's test checks: asked by signal 0, until both say no.
+        // The wait sits on the runtime, so the child the piece
+        // spawned is reaped while the test looks: an unreaped child
+        // still answers signal 0 as a zombie.
         let mut gone = false;
         for _ in 0..100 {
-            let script_alive = unsafe { libc::kill(pids.0, 0) } == 0;
-            let sleeper_alive = unsafe { libc::kill(pids.1, 0) } == 0;
-            if !script_alive && !sleeper_alive {
+            let any_alive = runtime.block_on(async {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                (unsafe { libc::kill(pids.0, 0) }) == 0 || (unsafe { libc::kill(pids.1, 0) }) == 0
+            });
+            if !any_alive {
                 gone = true;
                 break;
             }
-            std::thread::sleep(Duration::from_millis(20));
         }
         assert!(gone, "the server and its sleeper are gone");
     }
