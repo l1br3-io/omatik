@@ -1479,6 +1479,12 @@ fn with_colors_on_every_escape_sequence_is_one_of_the_session_s_own() {
 
 /// The warnings of the policy file are written once, on standard
 /// error, before the banner, the way `run` writes them.
+///
+/// The light build is the one build with a warning to write: a build
+/// that knows the servers reads the table and warns of nothing. `just
+/// check` runs the default build and all features, so this test runs
+/// only by hand, with `--no-default-features`.
+#[cfg(not(feature = "mcp"))]
 #[test]
 fn the_warnings_of_the_policy_file_are_written_once_on_standard_error() {
     let world = sandbox();
@@ -1496,6 +1502,34 @@ fn the_warnings_of_the_policy_file_are_written_once_on_standard_error() {
         stderr.matches("the mcp table is ignored").count(),
         1,
         "the warning is written once: {stderr}"
+    );
+    let stdout = String::from_utf8_lossy(&outcome.stdout);
+    assert!(
+        stdout.starts_with("omatik chat. Type /help for the commands."),
+        "the banner opens the session on the lines: {stdout:?}"
+    );
+}
+
+/// In a build that knows the servers, a `[mcp]` table in the policy
+/// file is known and gives no warning: the session's standard error
+/// names no mcp table, and the banner opens the session as usual.
+#[cfg(feature = "mcp")]
+#[test]
+fn an_mcp_table_in_chat_gives_no_warning() {
+    let world = sandbox();
+    std::fs::write(world.work.join("omatik.toml"), "[mcp]\n").expect("the policy file is written");
+    let outcome = harness::run_binary(
+        &["chat", "--model", "test-model"],
+        &[],
+        &world.work,
+        &world.home,
+        b"/quit\n",
+    );
+    assert_eq!(outcome.code, 0, "the session ends");
+    let stderr = String::from_utf8_lossy(&outcome.stderr);
+    assert!(
+        !stderr.contains("mcp table"),
+        "no line names the mcp table: {stderr}"
     );
     let stdout = String::from_utf8_lossy(&outcome.stdout);
     assert!(
