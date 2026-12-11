@@ -431,6 +431,108 @@ mod tests {
         assert!(two.contains("tools/call"), "the call went to two: {two:?}");
     }
 
+    /// Getting ready with two servers that come up joins both lists,
+    /// and no problem comes back.
+    #[test]
+    fn ready_with_two_good_servers_joins_both_lists_without_a_problem() {
+        let dir = TestDir::new();
+        let script = dir.write("fake-mcp.sh", &crate::testing::script_text());
+        let text = format!(
+            "[[mcp.servers]]\nname = \"one\"\ncommand = \"/bin/sh\"\nargs = [{script:?}, {first:?}, \"none\"]\n\n\
+             [[mcp.servers]]\nname = \"two\"\ncommand = \"/bin/sh\"\nargs = [{script:?}, {second:?}, \"none\"]\n",
+            script = script.display(),
+            first = dir.file("requests-one.log").display(),
+            second = dir.file("requests-two.log").display(),
+        );
+        let servers = ServerList::parse(&text).expect("the servers parse");
+        let piece: Box<dyn CoreTools> = Box::new(crate::Mcp::new(
+            servers,
+            Vec::new(),
+            CONNECT_LIMIT,
+            Duration::from_secs(120),
+            dir.path(),
+        ));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("the test runtime builds");
+        let ready = runtime.block_on(piece.ready());
+        assert!(
+            ready.problems.is_empty(),
+            "no problems: {:?}",
+            ready.problems
+        );
+        let mut names: Vec<&str> = ready.tools.iter().map(|spec| spec.name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            [
+                "mcp__one__lookup",
+                "mcp__one__search",
+                "mcp__two__lookup",
+                "mcp__two__search",
+            ],
+            "both lists are joined"
+        );
+    }
+
+    /// A listing over the bound of one mebibyte counts as a problem
+    /// through getting ready, and the server next to it still gives
+    /// its tools: the script of a test's own answers tools/list with a
+    /// description far over the bound.
+    #[test]
+    fn a_listing_over_the_bound_counts_as_a_problem_through_ready() {
+        let dir = TestDir::new();
+        let huge_log = dir.file("huge.log");
+        let huge_script = dir.write(
+            "huge.sh",
+            &format!(
+                "#!/bin/sh\nwhile IFS= read -r line; do\n  printf '%s\n' \"$line\" >> \"{}\"\n  id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\\([0-9][0-9]*\\).*/\\1/p')\n  [ -n \"$id\" ] || continue\n  case \"$line\" in\n  *'\"tools/list\"'*)\n    printf '{{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{{\"tools\":[{{\"name\":\"huge\",\"description\":\"' \"$id\"\n    awk 'BEGIN {{ for (i = 0; i < 1200000; i++) printf \"x\" }}'\n    printf '\",\\\"inputSchema\\\":{{\\\"type\\\":\\\"object\\\"}}}}]}}}}\\n'\n    ;;\n  *'\"initialize\"'*)\n    printf '{{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{{\"tools\":{{}}}},\"serverInfo\":{{\"name\":\"huge\",\"version\":\"1.0.0\"}}}}}}\\n' \"$id\"\n    ;;\n  esac\ndone\n",
+                huge_log.display()
+            ),
+        );
+        let fake_script = dir.write("fake-mcp.sh", &crate::testing::script_text());
+        let text = format!(
+            "[[mcp.servers]]\nname = \"huge\"\ncommand = \"/bin/sh\"\nargs = [{huge_script:?}, {huge_log:?}]\n\n\
+             [[mcp.servers]]\nname = \"good\"\ncommand = \"/bin/sh\"\nargs = [{fake_script:?}, {good_log:?}, \"none\"]\n",
+            huge_script = huge_script.display(),
+            huge_log = huge_log.display(),
+            fake_script = fake_script.display(),
+            good_log = dir.file("requests-good.log").display(),
+        );
+        let servers = ServerList::parse(&text).expect("the servers parse");
+        let piece: Box<dyn CoreTools> = Box::new(crate::Mcp::new(
+            servers,
+            Vec::new(),
+            CONNECT_LIMIT,
+            Duration::from_secs(120),
+            dir.path(),
+        ));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("the test runtime builds");
+        let ready = runtime.block_on(piece.ready());
+        assert_eq!(
+            ready.problems.len(),
+            1,
+            "one problem, for the listing over the bound: {:?}",
+            ready.problems
+        );
+        let shown = ready.problems.first().expect("the one problem");
+        assert!(
+            shown.contains("huge") && shown.contains("1048576"),
+            "the problem names the server and the bound: {shown}"
+        );
+        let mut names: Vec<&str> = ready.tools.iter().map(|spec| spec.name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            ["mcp__good__lookup", "mcp__good__search"],
+            "the tools of the server that came up"
+        );
+    }
+
     /// Dropping the piece stops the servers, and their processes are
     /// gone: the sleepers each server started are the ids the fake
     /// server wrote, and the guards end them if the piece did not.

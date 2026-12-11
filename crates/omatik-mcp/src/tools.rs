@@ -492,6 +492,12 @@ mod tests {
             .find(|spec| spec.name == "mcp__docs__lookup")
             .expect("docs' lookup");
         assert_eq!(lookup.description, "Look up one entry");
+        let key = lookup
+            .schema
+            .get("properties")
+            .and_then(|properties| properties.get("key"))
+            .expect("the schema the server gave lookup");
+        assert_eq!(key.get("type"), Some(&serde_json::Value::from("string")));
     }
 
     /// `lookup` carries the read-only mark its server gave, and
@@ -610,6 +616,40 @@ mod tests {
         let (specs, problems) = super::tool_specs("docs", &[exact]).expect("the listing is taken");
         assert!(problems.is_empty(), "nothing is refused: {problems:?}");
         assert_eq!(specs.len(), 1, "the tool stays");
+    }
+
+    /// The bound is exact: a listing of exactly the bound is taken,
+    /// and one byte more is refused.
+    #[test]
+    fn a_listing_of_exactly_the_bound_is_taken_and_one_byte_more_is_refused() {
+        // The bytes of one tool with an empty description, so the
+        // test can fill a description up to the bound exactly. One
+        // separator byte is counted with each tool.
+        let base = {
+            let mut tool = rmcp::model::Tool::default();
+            tool.name = "search".into();
+            tool.description = Some(String::new().into());
+            serde_json::to_vec(&tool)
+                .expect("the tool serializes")
+                .len()
+        };
+        let fill = MAX_MESSAGE_BYTES.saturating_sub(1).saturating_sub(base);
+        let mut exact = rmcp::model::Tool::default();
+        exact.name = "search".into();
+        exact.description = Some("x".repeat(fill).into());
+        let (specs, problems) =
+            super::tool_specs("docs", &[exact]).expect("a listing at the bound is taken");
+        assert!(problems.is_empty(), "nothing is left out: {problems:?}");
+        assert_eq!(specs.len(), 1, "the tool at the bound stays");
+
+        let mut over = rmcp::model::Tool::default();
+        over.name = "search".into();
+        over.description = Some("x".repeat(fill.saturating_add(1)).into());
+        let error = super::tool_specs("docs", &[over]).expect_err("one byte more is refused");
+        assert!(
+            error.to_string().contains(&MAX_MESSAGE_BYTES.to_string()),
+            "the error names the bound: {error}"
+        );
     }
 
     /// A call of `search` goes to the server with the arguments the
