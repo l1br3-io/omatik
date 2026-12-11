@@ -1143,6 +1143,79 @@ mod tests {
         );
     }
 
+    /// The round of a chain of links: the working directory `wd7` of
+    /// `dangling_round` with `count` links in it, `link1` to `linkN`,
+    /// each pointing at the next by a relative target and the last at a
+    /// file in the folder the rules deny, `out7`. The file is not there
+    /// yet, so no link of the chain can be read by the disk, and the
+    /// lookup has to follow the chain link by link to learn where it
+    /// ends. The links are made from the last one back, each pointing
+    /// at the link made before it.
+    #[cfg(unix)]
+    fn link_chain(dir: &TestDir, count: usize) -> Policy {
+        let policy = dangling_round(dir);
+        let wd = dir.file("wd7");
+        let mut target = String::from("../out7/victim");
+        for number in (1..=count).rev() {
+            let name = format!("link{number}");
+            std::os::unix::fs::symlink(&target, wd.join(&name)).expect("the link is made");
+            target = name;
+        }
+        policy
+    }
+
+    /// The real path the lookup reads behind the first link of the
+    /// chain that `link_chain` made in `dir`.
+    #[cfg(unix)]
+    fn real_path_of_the_chain(dir: &TestDir) -> Option<String> {
+        let head = dir.file("wd7").join("link1");
+        real_path_text(head.to_str().expect("a text path"), "/")
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_chain_of_40_links_is_followed_to_its_end_and_the_call_is_denied_there() {
+        // Forty links are inside the cap: the lookup follows the chain to
+        // the last link, reads the denied folder behind it, and judges the
+        // call there.
+        let dir = TestDir::new();
+        let policy = link_chain(&dir, 40);
+        let denied = std::fs::canonicalize(dir.file("out7")).expect("the folder outside is real");
+        assert_eq!(
+            real_path_of_the_chain(&dir),
+            Some(format!("{}/victim", denied.to_str().expect("a text path"))),
+            "the real path is the file behind the last link"
+        );
+        assert_eq!(
+            policy.decide(&call("write_file", &[("path", "link1")]), false),
+            Decision::Deny {
+                reason: String::from("denied by rule 2")
+            }
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_chain_of_41_links_stops_at_the_cap_and_the_call_is_judged_once_on_the_text_as_given() {
+        // One link more than the cap: the lookup follows the last link
+        // and stops there, so the real path is none, and the call is
+        // judged once, on the text as given — the first link's own name
+        // in the working directory, which the rules allow.
+        let dir = TestDir::new();
+        let policy = link_chain(&dir, 41);
+        assert_eq!(
+            real_path_of_the_chain(&dir),
+            None,
+            "the real path is not read past the cap"
+        );
+        assert_eq!(
+            policy.decide(&call("write_file", &[("path", "link1")]), false),
+            Decision::Allow {
+                allowed_by: AllowedBy::Rule
+            }
+        );
+    }
+
     #[test]
     #[cfg(unix)]
     fn a_working_directory_reached_through_a_link_is_judged_by_both_spellings() {
