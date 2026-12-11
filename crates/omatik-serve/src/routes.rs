@@ -48,6 +48,7 @@ pub(crate) fn router(state: Arc<Inner>) -> Router {
         .route("/v1/runs", axum::routing::post(start_run))
         .route("/v1/runs/{run_id}/answer", axum::routing::post(answer))
         .route("/v1/runs/{run_id}/cancel", axum::routing::post(cancel))
+        .route("/v1/runs/{run_id}/events", axum::routing::get(run_events))
         .layer(middleware::from_fn_with_state(state.clone(), check_token))
         .layer(middleware::from_fn_with_state(state.clone(), check_host))
         .layer(middleware::from_fn(server_header))
@@ -307,13 +308,54 @@ async fn cancel(State(state): State<Arc<Inner>>, Path(run_id): Path<String>) -> 
     StatusCode::ACCEPTED.into_response()
 }
 
-/// `GET /v1/runs`: the list of the store. Newest first from sv-5 on;
-/// the order is that task's to settle, with its test.
+/// `GET /v1/runs`: the list of the store, newest first. The store
+/// lists oldest first; a client reads a run's page from the newest
+/// down.
 async fn list_runs(State(state): State<Arc<Inner>>) -> Response {
     match state.store.list() {
-        Ok(runs) => Json(runs_json(&runs)).into_response(),
+        Ok(mut runs) => {
+            runs.reverse();
+            Json(runs_json(&runs)).into_response()
+        }
         Err(error) => error_json(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
     }
+}
+
+/// `GET /v1/runs/{run id}/events`: the stored events of one run, one
+/// JSON per line, byte for byte what its session file holds — for a
+/// client that lost the stream. The lines come through the core's
+/// `Store` trait; the store's own reader is private to that crate.
+async fn run_events(State(state): State<Arc<Inner>>, Path(run_id): Path<String>) -> Response {
+    // A run id of another shape is 400.
+    let Some(run_id) = RunId::from_text(&run_id) else {
+        return error_json(StatusCode::BAD_REQUEST, "not a run id");
+    };
+    // A well-shaped id of a run the store does not list is 404. The
+    // list is the store's own existence answer; a run it lists and
+    // still cannot read back is the server's fault, and says so.
+    let listed = match state.store.list() {
+        Ok(runs) => runs.iter().any(|run| run.id == run_id.as_str()),
+        Err(error) => {
+            return error_json(StatusCode::INTERNAL_SERVER_ERROR, error.to_string());
+        }
+    };
+    if !listed {
+        return error_json(StatusCode::NOT_FOUND, "no such run");
+    }
+    let lines = match omatik_core::adapter::Store::lines(&state.store, run_id.as_str()).await {
+        Ok(lines) => lines,
+        Err(error) => {
+            return error_json(StatusCode::INTERNAL_SERVER_ERROR, error.message);
+        }
+    };
+    let mut body = lines.join("\n");
+    body.push('\n');
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+        body,
+    )
+        .into_response()
 }
 
 /// The list of runs, as the client reads it: what the store's list
@@ -385,12 +427,20 @@ mod tests {
     /// alone, against a lookup that has nothing to give.
     struct TestBuilder {
         address: SocketAddr,
+        /// Each run's events are stamped with a moment 1,000 ms after
+        /// the one the run before it got, so two runs in one store
+        /// sort newest first by a difference the test made, not by a
+        /// race.
+        steps: std::sync::atomic::AtomicU64,
     }
 
     impl AgentBuilder for TestBuilder {
         fn build(&self, cwd: &Path) -> BoxFut<'static, Result<BuiltAgent, String>> {
             let address = self.address;
             let cwd = cwd.to_path_buf();
+            let step = self
+                .steps
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Box::pin(async move {
                 let provider = OpenAiProvider::new(
                     Settings::resolve(
@@ -429,20 +479,25 @@ mod tests {
                     model: "test-model".to_owned(),
                     turn_limit: 8,
                     secrets: Secrets::new(Vec::<String>::new()),
-                    clock: Box::new(TestClock),
+                    clock: Box::new(TestClock(
+                        1_765_300_000_000_u64
+                            .checked_add(step.saturating_mul(1_000))
+                            .expect("the test's moments fit the clock"),
+                    )),
                 })
             })
         }
     }
 
-    /// The clock of the tests: every event of every run is stamped
-    /// with the same moment, so a test reads them without knowing
-    /// when it ran (the trait is one method).
-    struct TestClock;
+    /// The clock of the tests: every event of one run is stamped with
+    /// the same moment, so a test reads them without knowing when it
+    /// ran (the trait is one method). Which moment is the builder's
+    /// to say: the runs of one test each get their own.
+    struct TestClock(u64);
 
     impl Clock for TestClock {
         fn now_ms(&self) -> u64 {
-            1_765_300_000_000
+            self.0
         }
     }
 
@@ -498,6 +553,7 @@ mod tests {
                 store: store_open,
                 builder: Box::new(TestBuilder {
                     address: model.address(),
+                    steps: std::sync::atomic::AtomicU64::new(0),
                 }),
                 token: None,
                 quiet_interval: QUIET,
@@ -1394,5 +1450,121 @@ mod tests {
             Some("completed"),
             "the run went on to its end"
         );
+    }
+
+    /// Runs one run to its end, on a connection of its own, and hands
+    /// its id back.
+    fn run_to_the_end(world: &World, prompt: &str) -> String {
+        let mut client = world.client();
+        let head = start_run(&mut client, &format!(r#"{{"prompt":"{prompt}"}}"#));
+        assert_eq!(head.status(), 200, "{prompt}");
+        let (events, _comments) = read_stream(&mut client).expect("the run is read");
+        run_of(&events)
+    }
+
+    /// After two runs, `GET /v1/runs` lists both, newest first, with
+    /// what the store's list gives.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn after_two_runs_the_list_is_newest_first_with_what_the_store_gives() {
+        let world = start().await;
+        world.model.script(text_stream("First."));
+        world.model.script(text_stream("Second."));
+        let run_first = run_to_the_end(&world, "the first run");
+        let run_second = run_to_the_end(&world, "the second run");
+        wait_for_the_run_to_end(&world, &run_first);
+        wait_for_the_run_to_end(&world, &run_second);
+
+        let mut client = world.client();
+        let head = client
+            .request("GET", "/v1/runs", None, None, None)
+            .expect("the head is read");
+        assert_eq!(head.status(), 200);
+        let body = client.body_bytes().expect("the body is read");
+        let listed: Vec<Value> = serde_json::from_slice(&body).expect("the list is JSON");
+        assert_eq!(
+            listed
+                .iter()
+                .map(|run| run.get("id").and_then(Value::as_str))
+                .collect::<Vec<_>>(),
+            vec![Some(run_second.as_str()), Some(run_first.as_str())],
+            "newest first"
+        );
+        // What the store's list gives: the working directory, the
+        // model, and the status, and the moments a step apart.
+        let second = listed.first().expect("the newest run is listed");
+        assert_eq!(
+            second.get("model").and_then(Value::as_str),
+            Some("test-model")
+        );
+        assert_eq!(
+            second.get("cwd").and_then(Value::as_str),
+            Some(
+                std::env::current_dir()
+                    .expect("the directory is known")
+                    .display()
+                    .to_string()
+                    .as_str()
+            )
+        );
+        assert_eq!(
+            second.get("status").and_then(Value::as_str),
+            Some("completed")
+        );
+        let first = listed.last().expect("the older run is listed");
+        let first_at = first.get("started_at").and_then(Value::as_u64);
+        let second_at = second.get("started_at").and_then(Value::as_u64);
+        assert!(
+            second_at.unwrap_or_default() > first_at.unwrap_or_default(),
+            "the newer run started after the older one: {first_at:?} then {second_at:?}"
+        );
+    }
+
+    /// `GET /v1/runs/{run id}/events` equals the session file, byte
+    /// for byte.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_events_of_one_run_equal_its_session_file_byte_for_byte() {
+        let world = start().await;
+        world.model.script(text_stream("All done."));
+        let run = run_to_the_end(&world, "read me back");
+        wait_for_the_run_to_end(&world, &run);
+
+        let mut client = world.client();
+        let head = client
+            .request("GET", &format!("/v1/runs/{run}/events"), None, None, None)
+            .expect("the head is read");
+        assert_eq!(head.status(), 200);
+        let body = client.body_bytes().expect("the body is read");
+        let file = std::fs::read(
+            world
+                .store
+                .path()
+                .join("sessions")
+                .join(format!("{run}.jsonl")),
+        )
+        .expect("the session file is read");
+        assert_eq!(body, file, "byte for byte");
+    }
+
+    /// A run id of another shape is 400; a well-shaped id of a run
+    /// that does not exist is 404.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_run_id_of_another_shape_is_400_and_a_missing_one_is_404() {
+        let world = start().await;
+        let mut client = world.client();
+        let head = client
+            .request("GET", "/v1/runs/nope/events", None, None, None)
+            .expect("the head is read");
+        assert_eq!(head.status(), 400, "not a run id");
+        let missing = format!("{}22", "2".repeat(30));
+        let head = client
+            .request(
+                "GET",
+                &format!("/v1/runs/{missing}/events"),
+                None,
+                None,
+                None,
+            )
+            .expect("the head is read");
+        assert_eq!(head.status(), 404, "no such run");
     }
 }
