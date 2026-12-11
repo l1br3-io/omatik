@@ -2186,12 +2186,18 @@ fn an_mcp_read_only_tool_is_allowed_by_the_default() {
 }
 
 /// Case mcp-2: a call a rule denies gives `tool.denied` with
-/// `by: "policy"`, and the server's log holds no call: the server is
-/// never asked. A server that exits at once gives an `error` event
-/// that is not fatal, and the run goes on to its answer.
+/// `by: "policy"`, and the server is never asked the call: its log
+/// holds what the server was asked before the call (the handshake and
+/// the listing) and no `tools/call`. The rules go in first; the mcp
+/// table is appended to the same file after them.
 #[test]
-fn a_denied_mcp_call_reaches_no_server_and_an_exit_server_is_not_fatal() {
+fn a_denied_mcp_call_reaches_no_server() {
     let world = sandbox();
+    std::fs::write(
+        world.work.join("omatik.toml"),
+        "[[rules]]\ntool = \"mcp__docs__*\"\ndecision = \"deny\"\n",
+    )
+    .expect("the sandbox's omatik.toml is written");
     let log = write_mcp_server(&world, "none");
     let server = start_server();
     server.script(tool_call_stream(
@@ -2200,11 +2206,6 @@ fn a_denied_mcp_call_reaches_no_server_and_an_exit_server_is_not_fatal() {
         r#"{"query":"x"}"#,
     ));
     server.script(text_stream("The call was denied, so I stopped."));
-    std::fs::write(
-        world.work.join("omatik.toml"),
-        "[[rules]]\ntool = \"mcp__docs__*\"\ndecision = \"deny\"\n",
-    )
-    .expect("the sandbox's omatik.toml is written");
     let args = json_run(&server, "Search the docs.");
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let outcome = run_binary(&refs, &[], &world.work, &world.home, b"");
@@ -2219,8 +2220,12 @@ fn a_denied_mcp_call_reaches_no_server_and_an_exit_server_is_not_fatal() {
     );
     let written = std::fs::read_to_string(&log).expect("the log is written");
     assert!(
+        written.contains("initialize") && written.contains("tools/list"),
+        "the server came up and was listed: {written:?}"
+    );
+    assert!(
         !written.contains("tools/call"),
-        "the server was never asked: {written:?}"
+        "the server was never asked the call: {written:?}"
     );
 }
 
