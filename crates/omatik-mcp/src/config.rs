@@ -297,11 +297,11 @@ fn server_from_table(mut table: toml::Table, index: u32) -> Result<Server, Serve
             }
         },
     };
-    let mut had_args = false;
+    let mut _had_args = false;
     let args = match table.remove("args") {
         None => Vec::new(),
         Some(value) => {
-            had_args = true;
+            _had_args = true;
             match value.as_array() {
                 Some(values) => {
                     let mut args = Vec::with_capacity(values.len());
@@ -337,7 +337,7 @@ fn server_from_table(mut table: toml::Table, index: u32) -> Result<Server, Serve
                 return Err(ServerError::UrlNeedsFullBuild { server: name });
             }
             #[cfg(feature = "http")]
-            if had_args {
+            if _had_args {
                 return Err(ServerError::ArgsWithUrl { server: name });
             }
         }

@@ -26,16 +26,17 @@ rmcp = { version = "=3.12.1", default-features = false, features = [
 ] }
 # The arguments and results of a tool call, as one JSON object.
 serde_json = { workspace = true }
+# Servers are child processes with their own process group, and the
+# handshake and a call wait within a limit.
+tokio = { version = "1.54.1", default-features = false, features = [
+    "rt",
+    "process",
+    "time",
+] }
+# A server's whole process group is killed with SIGKILL.
+libc = "0.2.191"
 
 [dev-dependencies]
 # The crate itself, with the `testing` feature on, so the tests of the
 # fake server in `testing.rs` run.
 omatik-mcp = { path = ".", features = ["testing"] }
-# The loop that runs one future in a test, and the time driver it
-# enables.
-tokio = { version = "1.54.1", default-features = false, features = [
-    "rt",
-    "time",
-] }
-# `EndByPid` ends a test's sleeper by its pid.
-libc = "0.2.191"
