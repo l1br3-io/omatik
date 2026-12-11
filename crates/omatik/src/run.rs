@@ -382,10 +382,14 @@ pub(crate) fn watch_interrupt(
         interrupt.recv().await;
         target.interrupt();
         // The second Ctrl-C ends the process at once, with the exit
-        // code of an interrupted run. It has no test: nothing in this
-        // build ignores a cancel for long, so the path cannot be
-        // reached in a test. It is read at review and is on the
-        // findings list.
+        // code of an interrupted run. It has no test: every wait of
+        // this build watches the flag — a model turn (the provider
+        // selects against it), a hook and a shell call and a server's
+        // call (each ends on the flag), and a server's start (the mcp
+        // piece's ready watches it, question 78) — so the first
+        // Ctrl-C ends the run within a poll slice, and the path
+        // cannot be reached in a test. It is read at review and is on
+        // the findings list.
         interrupt.recv().await;
         std::process::exit(130);
     });
