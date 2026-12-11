@@ -80,7 +80,8 @@ check:
 
 # The two static Linux binaries, built with cargo-zigbuild and zig.
 # Fails when a build fails or a binary is missing or not statically
-# linked. That the binaries run is not shown here (open question 13).
+# linked. That the binaries run is not shown here: no walk is made
+# (question 13, the owner's answer of 2026-12-09).
 build-linux:
     #!/usr/bin/env bash
     set -euo pipefail
