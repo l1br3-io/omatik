@@ -235,11 +235,28 @@ where
 /// The shape of a call as the activity lines spell it: `shell: <command>`
 /// for a shell call, the tool's name and its arguments as JSON for
 /// every other tool.
-fn call_shape(tool: &str, arguments: &serde_json::Map<String, serde_json::Value>) -> String {
+pub(crate) fn call_shape(
+    tool: &str,
+    arguments: &serde_json::Map<String, serde_json::Value>,
+) -> String {
     if tool == "shell"
         && let Some(command) = arguments.get("command").and_then(serde_json::Value::as_str)
     {
-        return format!("shell: {command}");
+        // The call is named whole: two calls that print the same line
+        // are the same call, and a person who answers judges by the
+        // line. The command, and the directory and the time limit when
+        // the call sets them.
+        let mut qualifiers: Vec<String> = Vec::new();
+        if let Some(cwd) = arguments.get("cwd").and_then(serde_json::Value::as_str) {
+            qualifiers.push(format!("in {cwd}"));
+        }
+        if let Some(timeout) = arguments.get("timeout").and_then(serde_json::Value::as_u64) {
+            qualifiers.push(format!("at most {timeout}s"));
+        }
+        if qualifiers.is_empty() {
+            return format!("shell: {command}");
+        }
+        return format!("shell: {command} ({})", qualifiers.join(", "));
     }
     let arguments = serde_json::Value::Object(arguments.clone()).to_string();
     format!("{tool} {arguments}")
@@ -295,13 +312,13 @@ pub fn for_stream(text: &str, is_terminal: bool) -> Cow<'_, str> {
 
 /// A cost in millionths of a dollar, as dollars with the six decimals
 /// the millionths name exactly: 286 is `$0.000286`.
-fn dollars(cost: u64) -> String {
+pub(crate) fn dollars(cost: u64) -> String {
     format!("{}.{:06}", cost / 1_000_000, cost % 1_000_000)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{JsonSink, TextSink, dollars, escape_for_terminal, for_stream};
+    use super::{JsonSink, TextSink, call_shape, dollars, escape_for_terminal, for_stream};
     use omatik_core::event::EXAMPLE_RUN;
     use omatik_core::event::{Event, EventError, Kind, MessageDelta};
     use omatik_core::prelude::EventSink;
@@ -534,6 +551,40 @@ mod tests {
             taken(&err),
             "> shell: echo \u{1b}m\r\n",
             "to a file the bytes come out as they came"
+        );
+    }
+
+    /// A shell call that sets its directory and its time limit names
+    /// them: two calls that print the same line are the same call, and
+    /// a person who answers judges by the line.
+    #[test]
+    fn a_shell_call_names_its_directory_and_its_time_limit() {
+        let shape = |command: &str, cwd: Option<&str>, timeout: Option<u64>| {
+            let mut arguments = serde_json::Map::new();
+            arguments.insert(
+                "command".to_owned(),
+                serde_json::Value::String(command.to_owned()),
+            );
+            if let Some(cwd) = cwd {
+                arguments.insert("cwd".to_owned(), serde_json::Value::String(cwd.to_owned()));
+            }
+            if let Some(timeout) = timeout {
+                arguments.insert("timeout".to_owned(), serde_json::Value::from(timeout));
+            }
+            call_shape("shell", &arguments)
+        };
+        assert_eq!(shape("cargo test", None, None), "shell: cargo test");
+        assert_eq!(
+            shape("cargo test", Some("deploy"), None),
+            "shell: cargo test (in deploy)"
+        );
+        assert_eq!(
+            shape("cargo test", None, Some(45)),
+            "shell: cargo test (at most 45s)"
+        );
+        assert_eq!(
+            shape("cargo test", Some("deploy"), Some(45)),
+            "shell: cargo test (in deploy, at most 45s)"
         );
     }
 

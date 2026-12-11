@@ -10,6 +10,7 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
+use omatik_core::conversation::{Message, from_events};
 use omatik_core::event::{Event, Kind, RunStatus};
 use omatik_core::run::RunId;
 
@@ -568,6 +569,89 @@ impl SessionStore {
         }
         Ok(lines)
     }
+
+    /// The line of runs a resumed run continues, oldest first, read
+    /// back into one conversation: the walk `omatik run --resume`
+    /// does. The id is checked before the store reads anything; each
+    /// run's events go through the core's `from_events` on their own,
+    /// so a call with no result sits where that run ended; the line is
+    /// followed through `run.started.resumed`; a run met twice, or one
+    /// the store no longer has, ends the walk without a word; and the
+    /// run the caller named must be readable. The run's own id comes
+    /// back with the conversation, for the `run.started` of the run
+    /// that continues it.
+    ///
+    /// First written as `resume_from` in `crates/omatik/src/run.rs`,
+    /// private to the `omatik` crate, which covered it end to end
+    /// only. This crate is the one copy from here on (question 71 of
+    /// `SPEC-serve.md`): the `serve` library needs the walk, and a
+    /// dependency on `omatik` is a cycle. The binary's copy stays
+    /// until a follow-up makes `omatik run` and the chat call this one
+    /// and deletes it.
+    ///
+    /// # Errors
+    /// `StoreError::NotARunId` when the text is not a run id;
+    /// the store's own error when the run the caller named cannot be
+    /// read; `StoreError::UnreadableConversation` when a run of the
+    /// line is there and still cannot be read back into a
+    /// conversation.
+    pub fn resume_from(&self, resume: &str) -> Result<(RunId, Vec<Message>), StoreError> {
+        // The run id is checked before the store reads: what keeps the
+        // run safe is plain in the order, and no text outside
+        // `sessions/` is opened for a text that was never a run id.
+        let id = RunId::from_text(resume).ok_or_else(|| StoreError::NotARunId {
+            resume: resume.to_owned(),
+        })?;
+        // Each run's events are read through `from_events` on their
+        // own, so the message it gives a call with no result sits
+        // where that run ended, right after the call, and not after
+        // the later runs.
+        let mut pieces: Vec<Vec<Message>> = Vec::new();
+        let mut seen: std::collections::HashSet<RunId> = std::collections::HashSet::new();
+        let mut current = Some(id.clone());
+        let mut named = true;
+        while let Some(one) = current {
+            if !seen.insert(one.clone()) {
+                // A run met twice is a line someone edited into a
+                // loop: the walk stops before that run is read again.
+                break;
+            }
+            let events = match self.read(one.as_str()) {
+                Ok(events) => events,
+                Err(error) => {
+                    // The run the caller named must be readable: a
+                    // run that cannot be found is an error here. A run
+                    // further back that the store no longer has ends
+                    // the walk there.
+                    if named {
+                        return Err(error);
+                    }
+                    break;
+                }
+            };
+            let resumed = events.iter().find_map(|event| match event.kind() {
+                Kind::RunStarted(started) => started.resumed.clone(),
+                _ => None,
+            });
+            let conversation =
+                from_events(&events).map_err(|source| StoreError::UnreadableConversation {
+                    run: one.as_str().to_owned(),
+                    source,
+                })?;
+            pieces.push(conversation);
+            // Only a text that is a run id is followed; anything else
+            // ends the line.
+            current = resumed.as_deref().and_then(RunId::from_text);
+            named = false;
+        }
+        // The pieces were collected newest first, so the oldest run's
+        // messages go into the conversation first.
+        let mut conversation = Vec::new();
+        for piece in pieces.into_iter().rev() {
+            conversation.extend(piece);
+        }
+        Ok((id, conversation))
+    }
 }
 
 #[cfg(test)]
@@ -579,8 +663,10 @@ mod tests {
     use std::thread;
 
     use omatik_core::adapter::Store;
+    use omatik_core::conversation::{Message, Part};
     use omatik_core::event::{
-        EXAMPLE_RUN, Event, Kind, Prompt, Role, RunCompleted, RunStarted, RunStatus,
+        EXAMPLE_RUN, Event, Kind, MessageCompleted, Prompt, Role, RunCompleted, RunStarted,
+        RunStatus,
     };
 
     use crate::testdir::TestDir;
@@ -1355,6 +1441,229 @@ mod tests {
         assert_eq!(
             lines.first().unwrap(),
             &events.first().unwrap().to_line().unwrap()
+        );
+    }
+
+    /// A user's `prompt` event.
+    fn prompted(run: &str, seq: u64, at: u64, text: &str) -> Event {
+        Event::new(
+            run,
+            seq,
+            at,
+            Kind::Prompt(Prompt {
+                role: Role::User,
+                text: text.to_owned(),
+            }),
+        )
+    }
+
+    /// A `message.completed` event of the model's text.
+    fn message_completed(run: &str, seq: u64, at: u64, text: &str) -> Event {
+        Event::new(
+            run,
+            seq,
+            at,
+            Kind::MessageCompleted(MessageCompleted {
+                text: text.to_owned(),
+            }),
+        )
+    }
+
+    /// A `run.started` that names the run it continues.
+    fn started_resuming(run: &str, at: u64, cwd: &str, resumed: Option<&str>) -> Event {
+        Event::new(
+            run,
+            1,
+            at,
+            Kind::RunStarted(RunStarted {
+                cwd: cwd.to_owned(),
+                model: "qwen3:8b".to_owned(),
+                resumed: resumed.map(str::to_owned),
+            }),
+        )
+    }
+
+    /// The user's prompt and the model's answer of one run, as the
+    /// conversation read back holds them.
+    fn a_run_of_two_messages(
+        store: &SessionStore,
+        run: &str,
+        at: u64,
+        prompt: &str,
+        answer: &str,
+        resumed: Option<&str>,
+    ) {
+        store
+            .append(&started_resuming(run, at, "/home/me/app", resumed))
+            .unwrap();
+        store
+            .append(&prompted(run, 2, at.saturating_add(1), prompt))
+            .unwrap();
+        store
+            .append(&message_completed(run, 3, at.saturating_add(2), answer))
+            .unwrap();
+        store
+            .append(&completed(run, 4, at.saturating_add(3)))
+            .unwrap();
+    }
+
+    /// The line of two runs comes back oldest first: each run's
+    /// messages in the order that run said them, the older run's
+    /// before the newer's, and the id of the run the caller named.
+    #[test]
+    fn the_line_of_two_runs_comes_back_oldest_first_with_the_named_id() {
+        let dir = TestDir::new();
+        let store = SessionStore::open(dir.path()).unwrap();
+        let run_old = "a".repeat(32);
+        let run_new = "b".repeat(32);
+        a_run_of_two_messages(
+            &store,
+            &run_old,
+            10,
+            "Fix the failing test",
+            "It passes now.",
+            None,
+        );
+        a_run_of_two_messages(
+            &store,
+            &run_new,
+            20,
+            "Run it once more",
+            "Done.",
+            Some(&run_old),
+        );
+
+        let (id, conversation) = store.resume_from(&run_new).unwrap();
+        assert_eq!(id.as_str(), run_new);
+        use omatik_core::conversation::Role as ConversationRole;
+        let message = |role: ConversationRole, text: &str| Message {
+            role,
+            parts: vec![Part::Text {
+                text: text.to_owned(),
+            }],
+        };
+        // The older run's two messages first, then the newer run's
+        // two, each in the order its run said them.
+        assert_eq!(
+            conversation,
+            vec![
+                message(ConversationRole::User, "Fix the failing test"),
+                message(ConversationRole::Assistant, "It passes now."),
+                message(ConversationRole::User, "Run it once more"),
+                message(ConversationRole::Assistant, "Done."),
+            ]
+        );
+    }
+
+    /// A run met twice ends the walk: a line someone edited into a
+    /// loop is read once, each run's messages once, and the walk does
+    /// not come back.
+    #[test]
+    fn a_run_met_twice_ends_the_walk_and_each_run_is_read_once() {
+        let dir = TestDir::new();
+        let store = SessionStore::open(dir.path()).unwrap();
+        let run_a = "c".repeat(32);
+        let run_b = "d".repeat(32);
+        // Each names the other as the run it continues: a line someone
+        // edited into a loop.
+        a_run_of_two_messages(&store, &run_a, 10, "one", "two", Some(&run_b));
+        a_run_of_two_messages(&store, &run_b, 20, "three", "four", Some(&run_a));
+
+        // A deadline: when the walk's stop at a run met twice is
+        // undone, the walk loops for ever, and this test fails at the
+        // bound instead of hanging.
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let walk_store = store.clone();
+        std::thread::spawn(move || {
+            let outcome = walk_store.resume_from(&run_a);
+            let _ = sender.send(outcome.map(|(_, conversation)| conversation));
+        });
+        let conversation = receiver
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the walk ends inside the bound")
+            .expect("the walk of two good runs answers");
+        assert_eq!(
+            conversation.len(),
+            4,
+            "two runs of two messages, each read once: {conversation:?}"
+        );
+    }
+
+    /// A run further back that the store no longer has ends the walk
+    /// without a word: what is there is still read back, and the id
+    /// the caller named comes back all the same.
+    #[test]
+    fn a_run_of_the_line_that_is_gone_ends_the_walk_without_a_word() {
+        let dir = TestDir::new();
+        let store = SessionStore::open(dir.path()).unwrap();
+        let run_gone = "e".repeat(32);
+        let run_new = "f".repeat(32);
+        a_run_of_two_messages(&store, &run_new, 20, "again", "Ok.", Some(&run_gone));
+
+        let (id, conversation) = store.resume_from(&run_new).unwrap();
+        assert_eq!(id.as_str(), run_new);
+        assert_eq!(
+            conversation.len(),
+            2,
+            "only the run that is there: {conversation:?}"
+        );
+    }
+
+    /// The run the caller named must be readable: a text that is no
+    /// run id is an error, and so is a run id the store has no file
+    /// for. Neither is a walk that comes back empty.
+    #[test]
+    fn a_text_that_is_no_run_id_is_an_error_and_a_missing_named_run_is_one_too() {
+        let dir = TestDir::new();
+        let store = SessionStore::open(dir.path()).unwrap();
+        let run = "1".repeat(32);
+        a_run_of_two_messages(&store, &run, 10, "one", "two", None);
+
+        let error = store.resume_from("no run id").unwrap_err();
+        assert!(
+            matches!(error, StoreError::NotARunId { .. }),
+            "the text is no run id: {error}"
+        );
+        assert!(error.to_string().contains("not a run id"), "{error}");
+
+        let run_missing = "2".repeat(32);
+        let error = store.resume_from(&run_missing).unwrap_err();
+        assert!(
+            matches!(error, StoreError::Io { .. }),
+            "the named run cannot be read: {error}"
+        );
+    }
+
+    /// A run of the line that is there and still cannot be read back
+    /// into a conversation is heard: a damaged store is an error that
+    /// names the run, while a run of the line that is gone would have
+    /// ended the walk without a word.
+    #[test]
+    fn a_run_that_is_there_and_holds_no_conversation_is_an_error() {
+        let dir = TestDir::new();
+        let store = SessionStore::open(dir.path()).unwrap();
+        let run_damaged = "7".repeat(32);
+        let run_new = "8".repeat(32);
+        // A run whose first line is a tool call: no message of the
+        // model came before it, so the events hold no conversation
+        // this build can read. The line is written as it stands in a
+        // session file, the way a damaged store has it.
+        let line = format!(
+            "{{\"v\":1,\"run\":\"{run_damaged}\",\"seq\":1,\"at\":10,\
+             \"kind\":\"tool.call\",\"call\":\"call_1\",\"tool\":\"shell\",\
+             \"arguments\":{{\"command\":\"ls\"}}}}\n"
+        );
+        fs::write(session_file(&dir, &run_damaged), line).unwrap();
+        a_run_of_two_messages(&store, &run_new, 20, "again", "Ok.", Some(&run_damaged));
+
+        let error = store.resume_from(&run_new).unwrap_err();
+        assert!(
+            matches!(error, StoreError::UnreadableConversation { .. }),
+            "a run that is there and holds no conversation: {error}"
+        );
+        assert!(
+            error.to_string().contains(&run_damaged),
+            "the error names the run: {error}"
         );
     }
 }

@@ -94,6 +94,29 @@ pub enum StoreError {
         /// The line's number, counting from 1.
         line: u64,
     },
+    /// The text a resumed run names is not a run id: 32 lower-case hex
+    /// characters, so no line of runs can be walked from it. What the
+    /// error shows of the text is cut to 240 characters and has its
+    /// control characters written as their escapes, the way `BadRunId`
+    /// shows one.
+    #[error("not a run id: {}", sanitized(resume))]
+    NotARunId {
+        /// The text that is not a run id.
+        resume: String,
+    },
+    /// A run of the line of resumed runs is there and still cannot be
+    /// read back into a conversation: a damaged store is heard, the
+    /// way the cli hears one. A run of the line that is gone is a
+    /// normal thing, and ends the walk without a word; a run that is
+    /// there and still cannot be read back is this error.
+    #[error("{run}: the events do not hold a conversation: {source}")]
+    UnreadableConversation {
+        /// The run whose events hold no conversation.
+        run: String,
+        /// Why the events hold no conversation.
+        #[source]
+        source: omatik_core::conversation::ConversationError,
+    },
     /// The run's file ends behind a half line, and nothing is appended
     /// behind one: a line written there would leave the half line in
     /// the middle of the file, and the run could not be read from that

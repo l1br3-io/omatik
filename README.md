@@ -15,3 +15,5 @@ The agent works on a codebase through built-in tools (read a file, write or edit
 - [Instructions](docs/instructions.md) — the `AGENTS.md` files and skills the model is told of: where to put them, the order they are read in, and the caps.
 - [Sessions](docs/sessions.md) — where runs are kept, what is in a session file, how to resume one, and that nothing is deleted.
 - [Hooks](docs/hooks.md) — your own scripts at the four moments of a run: what a hook is given, what its exit code means, and its time limit.
+- [The chat](docs/chat.md) — `omatik chat`: the session line by line, the question and its three answers, the commands, and Ctrl-C.
+- [The serve](docs/serve.md) — `omatik serve`: the routes a client drives runs over, the stream of events, the token and where it listens.

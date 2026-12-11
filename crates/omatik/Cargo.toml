@@ -18,11 +18,16 @@ toml = "1.2.3"
 # The events' arguments, and the JSON of a tool call's line.
 serde_json.workspace = true
 # The runtime that runs the core's futures, with all of its drivers,
-# and the watch on the interrupt signal.
+# the watch on the interrupt signal, and the channels the chat session
+# hands its lines and its stops across (`sync`). No new crate, and the
+# lock file does not change: it holds versions, not features.
 [dependencies.tokio]
 version = "1"
 default-features = false
-features = ["rt-multi-thread", "time", "signal"]
+# `net` is the serve command's listener; `macros` is the serve
+# command's `select!` between serving and the host's stop (both the
+# command's own code, every build — no feature guards the command).
+features = ["rt-multi-thread", "time", "signal", "sync", "net", "macros"]
 
 # The core: the sinks fill its EventSink slot, and the events drive them.
 [dependencies.omatik-core]
@@ -44,6 +49,11 @@ path = "../omatik-policy"
 [dependencies.omatik-store]
 path = "../omatik-store"
 
+# The server the `serve` command starts: the builder door hands it the
+# agent of each run.
+[dependencies.omatik-serve]
+path = "../omatik-serve"
+
 # The instructions piece: the base text, the `AGENTS.md` files and the
 # skills of the working directory.
 [dependencies.omatik-instructions]
@@ -57,6 +67,9 @@ path = "../omatik-hooks"
 # The fake model server the end-to-end tests start, built only with the
 # `testing` feature on. The normal build keeps the feature off.
 omatik-provider-openai = { path = "../omatik-provider-openai", features = ["testing"] }
+# The TCP client of the serve tests, built only with the `testing`
+# feature on here too. The normal build keeps the feature off.
+omatik-serve = { path = "../omatik-serve", features = ["testing"] }
 # The sinks' tests bring a runtime up for their futures.
 [dev-dependencies.tokio]
 version = "1"

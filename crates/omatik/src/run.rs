@@ -7,6 +7,7 @@
 
 use std::path::Path;
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use omatik_core::adapter::{Cancel, Clock};
@@ -160,13 +161,27 @@ pub fn run(
             .map(|file| file.warnings.as_slice())
             .unwrap_or(&[]);
         let _ = write_warnings(&mut std::io::stderr(), warnings, request.err_is_terminal);
+        // The sink is this command's to give: what text or JSON mode
+        // has always handed, on the standard streams. The cost on a
+        // text mode's last line is shown when both prices are set in
+        // the policy file, which is read here already.
+        let sink: Box<dyn omatik_core::adapter::EventSink> = match request.mode {
+            Mode::Text { out_is_terminal } => Box::new(crate::output::TextSink::new(
+                std::io::stdout(),
+                std::io::stderr(),
+                out_is_terminal,
+                request.err_is_terminal,
+                settings::prices(&file_settings),
+            )),
+            Mode::Json => Box::new(crate::output::JsonSink::new(std::io::stdout())),
+        };
         assemble(
             &resolved,
             file_text.as_ref(),
-            request.mode,
-            request.err_is_terminal,
+            sink,
             environment,
             &run_id,
+            &[],
         )?
     };
     let (conversation, resumed) = resumed
@@ -183,11 +198,13 @@ pub fn run(
 }
 
 /// Writes each warning of the policy file as one line on `err`,
-/// starting with `omatik: `, each with its line break.
+/// starting with `omatik: `, each with its line break. The chat
+/// session writes its own file's warnings with it, once, before the
+/// banner.
 ///
 /// # Errors
 /// When the writer cannot take a line.
-fn write_warnings<W: std::io::Write>(
+pub(crate) fn write_warnings<W: std::io::Write>(
     err: &mut W,
     warnings: &[String],
     err_is_terminal: bool,
@@ -210,7 +227,8 @@ fn write_warnings<W: std::io::Write>(
 /// line is walked back run by run, oldest first. A run further back
 /// that the store no longer has ends the walk there, and so does a run
 /// met twice; nothing is said. The run the new one names in its own
-/// `resumed` is the one the flag named.
+/// `resumed` is the one the flag named. The chat session walks the
+/// same line, so this one function is the only copy of the walk.
 ///
 /// # Errors
 /// `RunError::Resume` when the run is not a run id, when the run the
@@ -219,7 +237,10 @@ fn write_warnings<W: std::io::Write>(
 /// of the line that is gone is a normal thing, and the walk ends there
 /// without a word, but a run that is there and still cannot be read
 /// back is a damaged store, and it is heard.
-fn resume_from(store: &SessionStore, id: &str) -> Result<(RunId, Vec<Message>), RunError> {
+pub(crate) fn resume_from(
+    store: &SessionStore,
+    id: &str,
+) -> Result<(RunId, Vec<Message>), RunError> {
     // The run id is checked before the store reads: what keeps the run
     // safe is plain in the order, and no text outside `sessions/` is
     // opened for a text that was never a run id.
@@ -288,9 +309,10 @@ fn run_agent(
         .map_err(RunError::Runtime)?;
     // The interrupt: the first Ctrl-C sets the cancel flag, so the run
     // ends stopped at its next step; a second one ends the process at
-    // once. The watcher lives on the run's runtime and goes with it.
+    // once. The watcher lives on the run's runtime and goes with it,
+    // and this command's run is the target it is handed.
     let cancel = Cancel::new();
-    watch_interrupt(&runtime, cancel.clone());
+    watch_interrupt(&runtime, Arc::new(RunTarget(cancel.clone())));
     let output = runtime.block_on(omatik_core::run::run(RunInput {
         adapters: agent.adapters,
         conversation,
@@ -313,13 +335,36 @@ fn run_agent(
     Ok(ExitCode::from(exit_code(&output)))
 }
 
-/// Watches the interrupt signal on the runtime while a run goes on:
-/// the first Ctrl-C sets the cancel flag, so the run ends stopped at
-/// its next step, and a second one ends the process at once. The
-/// watcher lives until the runtime does. When the signal cannot be
-/// watched, the run goes on without this one: nothing else is here to
-/// stop it.
-fn watch_interrupt(runtime: &tokio::runtime::Runtime, cancel: Cancel) {
+/// What the first Ctrl-C drives: the piece that watches the signal is
+/// one, and the target is what changes (design B of the chunk). `run`
+/// hands the watcher its own run, and the chat session hands itself.
+pub(crate) trait InterruptTarget: Send + Sync + 'static {
+    /// The first interrupt: stop what is going on — the run in
+    /// progress, its open question included — or, with nothing going,
+    /// end what is watching.
+    fn interrupt(&self);
+}
+
+/// The run of `omatik run`, as the watcher's target: the first Ctrl-C
+/// sets the run's cancel flag, so the run ends stopped at its next
+/// step.
+struct RunTarget(Cancel);
+
+impl InterruptTarget for RunTarget {
+    fn interrupt(&self) {
+        self.0.cancel();
+    }
+}
+
+/// Watches the interrupt signal on the runtime while its target has
+/// work: the first Ctrl-C stops what is going on through the target,
+/// and a second one ends the process at once. The watcher lives until
+/// the runtime does. When the signal cannot be watched, the work goes
+/// on without this one: nothing else is here to stop it.
+pub(crate) fn watch_interrupt(
+    runtime: &tokio::runtime::Runtime,
+    target: std::sync::Arc<dyn InterruptTarget>,
+) {
     runtime.spawn(async move {
         let Ok(mut interrupt) =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
@@ -327,7 +372,7 @@ fn watch_interrupt(runtime: &tokio::runtime::Runtime, cancel: Cancel) {
             return;
         };
         interrupt.recv().await;
-        cancel.cancel();
+        target.interrupt();
         // The second Ctrl-C ends the process at once, with the exit
         // code of an interrupted run. It has no test: nothing in this
         // build ignores a cancel for long, so the path cannot be
@@ -351,8 +396,9 @@ fn exit_code(output: &RunOutput) -> u8 {
     }
 }
 
-/// The wall clock of the machine, for the events' moments.
-struct WallClock;
+/// The wall clock of the machine, for the events' moments. The chat
+/// session stamps its runs with it too, one clock, one place.
+pub(crate) struct WallClock;
 
 impl Clock for WallClock {
     fn now_ms(&self) -> u64 {
