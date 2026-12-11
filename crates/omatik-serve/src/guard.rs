@@ -198,4 +198,31 @@ mod tests {
             );
         }
     }
+
+    /// A token that shares its first characters with the right one is
+    /// refused, whatever its length: shorter, longer, or cut mid-word,
+    /// it is the wrong token.
+    #[test]
+    fn a_token_that_shares_its_first_characters_is_refused_whatever_its_length() {
+        let expected = "a-long-token-value";
+        for presented in [
+            "",
+            "a",
+            "a-",
+            "a-long",
+            "a-long-token",
+            "a-long-token-",
+            "a-long-token-values",
+            "a-long-token-value-and-more",
+        ] {
+            assert!(
+                !authorizes(expected, Some(&format!("Bearer {presented}"))),
+                "the token {presented:?} is not the right one"
+            );
+        }
+        assert!(
+            authorizes(expected, Some("Bearer a-long-token-value")),
+            "the right token is taken, once, for the record"
+        );
+    }
 }

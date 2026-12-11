@@ -144,6 +144,21 @@ impl Client {
         self.read_head()
     }
 
+    /// Sends one request the test wrote itself, and reads the answer's
+    /// head back: a header a test wants spelled its own way (a
+    /// content type that is not JSON, say), spelled here.
+    ///
+    /// # Errors
+    /// The same as [`Client::request`].
+    pub fn send_raw(&mut self, request: &str) -> io::Result<Head> {
+        if self.pending {
+            while self.next_byte()?.is_some() {}
+            self.pending = false;
+        }
+        self.wire.stream.write_all(request.as_bytes()).ok();
+        self.read_head()
+    }
+
     /// Reads the head: the status line, then the headers up to the
     /// empty line, and takes the body's framing from them.
     fn read_head(&mut self) -> io::Result<Head> {

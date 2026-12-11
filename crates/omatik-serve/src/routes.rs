@@ -549,6 +549,45 @@ mod tests {
     async fn start() -> World {
         let model =
             FakeModelServer::start(Duration::from_secs(30)).expect("the fake model server starts");
+        let builder = TestBuilder {
+            address: model.address(),
+            steps: std::sync::atomic::AtomicU64::new(0),
+            asked: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+        };
+        let asked_ids = std::sync::Arc::clone(&builder.asked);
+        start_with_parts(model, asked_ids, Box::new(builder)).await
+    }
+
+    /// Starts the server whose builder refuses every ask, with the
+    /// message the refusals carry: what a client sees when the run
+    /// cannot start (no model set, in the real binary).
+    async fn start_refusing(message: &'static str) -> World {
+        let model =
+            FakeModelServer::start(Duration::from_secs(30)).expect("the fake model server starts");
+        start_with_parts(
+            model,
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            Box::new(RefusingBuilder(message)),
+        )
+        .await
+    }
+
+    /// A builder that refuses, for the test of a refusal.
+    struct RefusingBuilder(&'static str);
+
+    impl AgentBuilder for RefusingBuilder {
+        fn build(&self, _run: &RunId, _cwd: &Path) -> BoxFut<'static, Result<BuiltAgent, String>> {
+            Box::pin(std::future::ready(Err(self.0.to_owned())))
+        }
+    }
+
+    /// Starts the server on 127.0.0.1 with port 0, with the parts a
+    /// test put together.
+    async fn start_with_parts(
+        model: FakeModelServer,
+        asked_ids: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        builder: Box<dyn AgentBuilder>,
+    ) -> World {
         let store = TestDir::new();
         let store_open = SessionStore::open(store.path()).expect("the store opens");
         let work_dir = TestDir::new();
@@ -557,17 +596,11 @@ mod tests {
             .await
             .expect("the listener binds");
         let address = listener.local_addr().expect("the address is read");
-        let builder = TestBuilder {
-            address: model.address(),
-            steps: std::sync::atomic::AtomicU64::new(0),
-            asked: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
-        };
-        let asked_ids = std::sync::Arc::clone(&builder.asked);
         let task = tokio::spawn(serve(
             listener,
             ServeParts {
                 store: store_open,
-                builder: Box::new(builder),
+                builder,
                 token: None,
                 quiet_interval: QUIET,
             },
@@ -589,7 +622,7 @@ mod tests {
         let payload = serde_json::json!({
             "choices": [{ "delta": { "content": text } }],
         });
-        format!("data: {payload}\n").into_bytes()
+        format!("data: {payload}\n\n").into_bytes()
     }
 
     /// The usage chunk of a stream: the tokens of the turn.
@@ -602,7 +635,7 @@ mod tests {
                 "total_tokens": input.saturating_add(output),
             },
         });
-        format!("data: {payload}\n").into_bytes()
+        format!("data: {payload}\n\n").into_bytes()
     }
 
     /// A plain streamed answer: one chunk with the whole text, the
@@ -1042,7 +1075,7 @@ mod tests {
             body: vec![
                 Piece {
                     delay: Duration::ZERO,
-                    bytes: format!("data: {payload}\n").into_bytes(),
+                    bytes: format!("data: {payload}\n\n").into_bytes(),
                 },
                 Piece {
                     delay: Duration::ZERO,
@@ -1615,5 +1648,111 @@ mod tests {
             stored.contains("run.started"),
             "the events of the run are under the id: {file:?}"
         );
+    }
+
+    /// A body that is not JSON is 400, with a JSON message.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_body_that_is_not_json_is_400() {
+        let world = start().await;
+        let mut client = world.client();
+        let head = client
+            .request(
+                "POST",
+                "/v1/runs",
+                None,
+                Some("this is not json at all"),
+                None,
+            )
+            .expect("the head is read");
+        assert_eq!(head.status(), 400);
+        assert_eq!(
+            head.header("content-type"),
+            Some("application/json"),
+            "a message, not a stream"
+        );
+        let message = String::from_utf8(client.body_bytes().expect("the body is read"))
+            .expect("the body is text");
+        assert!(message.contains("error"), "{message}");
+    }
+
+    /// A body over 1 MiB is 413, before a handler sees any of it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_body_over_1_mib_is_413() {
+        let world = start().await;
+        let mut client = world.client();
+        // The prompt alone is 100 KiB past the limit, so the whole
+        // body is over it whatever the rest carries.
+        let body = format!("{}{}", r#"{"prompt":""#, "a".repeat(1_100_000));
+        let head = client
+            .request("POST", "/v1/runs", None, Some(&body), None)
+            .expect("the head is read");
+        assert_eq!(head.status(), 413);
+        assert_eq!(
+            head.header("content-type"),
+            Some("application/json"),
+            "a message, not a stream"
+        );
+    }
+
+    /// A body whose content type is not JSON is 415, as axum gives
+    /// it: the request is spelled by hand, the way [`Client::send_raw`]
+    /// allows.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_body_of_a_content_type_that_is_not_json_is_415() {
+        let world = start().await;
+        let mut client = world.client();
+        let request = "POST /v1/runs HTTP/1.1\r\n\
+             host: 127.0.0.1\r\n\
+             content-type: text/plain\r\n\
+             content-length: 13\r\n\
+             \r\n\
+             not json here";
+        let head = client.send_raw(request).expect("the head is read");
+        assert_eq!(head.status(), 415);
+        let _ = client.body_bytes().expect("the body is read");
+    }
+
+    /// A builder that refuses gives 400 with its message, and no
+    /// stream: the builder is asked before the first byte of the 200
+    /// goes out (trap D).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_builder_that_refuses_gives_400_with_its_message_and_no_stream() {
+        let world = start_refusing(
+            "no model is set anywhere: set --model, OMATIK_MODEL, or model in omatik.toml",
+        )
+        .await;
+        let mut client = world.client();
+        let head = client
+            .request(
+                "POST",
+                "/v1/runs",
+                None,
+                Some(r#"{"prompt":"say hello"}"#),
+                None,
+            )
+            .expect("the head is read");
+        assert_eq!(head.status(), 400);
+        assert_eq!(
+            head.header("content-type"),
+            Some("application/json"),
+            "the message, not a stream"
+        );
+        let message = String::from_utf8(client.body_bytes().expect("the body is read"))
+            .expect("the body is text");
+        assert!(
+            message.contains("no model is set anywhere"),
+            "the builder's own message: {message}"
+        );
+        // Nothing started: no run is in the store, and the server
+        // still serves.
+        assert!(
+            !world.task.is_finished(),
+            "the server still serves: no handler failed"
+        );
+        let head = client
+            .request("GET", "/v1/runs", None, None, None)
+            .expect("the head is read");
+        assert_eq!(head.status(), 200);
+        assert_eq!(client.body_bytes().expect("the body is read"), b"[]");
     }
 }
