@@ -2176,11 +2176,7 @@ mod mcp_end_to_end {
     /// does not read (a directory name with a zero-width space comes
     /// out `\u{200b}`), while the toml crate writes the characters as
     /// themselves.
-    fn write_mcp_server(
-        world: &harness::Sandbox,
-        dir: &std::path::Path,
-        mode: &str,
-    ) -> std::path::PathBuf {
+    fn write_mcp_server(dir: &std::path::Path, mode: &str) -> std::path::PathBuf {
         let script = dir.join("fake-mcp.sh");
         std::fs::write(&script, mcp_script_text()).expect("the MCP script is written");
         let log = dir.join("mcp-requests.log");
@@ -2221,7 +2217,7 @@ mod mcp_end_to_end {
             "[[rules]]\ntool = \"mcp__docs__search\"\ndecision = \"allow\"\n",
         )
         .expect("the sandbox's omatik.toml is written");
-        let _log = write_mcp_server(&world, &world.work, "none");
+        let _log = write_mcp_server(&world.work, "none");
         let server = start_server();
         server.script(tool_call_stream(
             "call_1",
@@ -2257,7 +2253,7 @@ mod mcp_end_to_end {
     #[test]
     fn an_mcp_read_only_tool_is_allowed_by_the_default() {
         let world = sandbox();
-        let _log = write_mcp_server(&world, &world.work, "none");
+        let _log = write_mcp_server(&world.work, "none");
         let server = start_server();
         server.script(tool_call_stream("call_1", "mcp__docs__lookup", "{}"));
         server.script(text_stream("Looked it up."));
@@ -2296,7 +2292,7 @@ mod mcp_end_to_end {
             "[[rules]]\ntool = \"mcp__docs__*\"\ndecision = \"deny\"\n",
         )
         .expect("the sandbox's omatik.toml is written");
-        let log = write_mcp_server(&world, &world.work, "none");
+        let log = write_mcp_server(&world.work, "none");
         let server = start_server();
         server.script(tool_call_stream(
             "call_1",
@@ -2330,7 +2326,7 @@ mod mcp_end_to_end {
     #[test]
     fn an_mcp_server_that_exits_at_once_is_an_error_that_is_not_fatal() {
         let world = sandbox();
-        let _log = write_mcp_server(&world, &world.work, "exit");
+        let _log = write_mcp_server(&world.work, "exit");
         let server = start_server();
         server.script(text_stream(
             "The server was down, so I answered from what I know.",
@@ -2378,7 +2374,7 @@ mod mcp_end_to_end {
             .expect("the run directory's .git is written");
         std::fs::write(run_dir.join("omatik.toml"), "")
             .expect("the run directory's omatik.toml is written");
-        let log = write_mcp_server(&world, &run_dir, "where");
+        let log = write_mcp_server(&run_dir, "where");
         let canonical = std::fs::canonicalize(&run_dir).expect("the run directory resolves");
         let binary_dir = std::fs::canonicalize(&world.work).expect("the sandbox resolves");
         let server = start_server();

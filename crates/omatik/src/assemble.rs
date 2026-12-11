@@ -88,17 +88,20 @@ impl omatik_core::adapter::Tools for CombinedTools {
     /// are always ready, so their list is asked first only for the
     /// order of the problems.
     fn ready(&self) -> omatik_core::adapter::BoxFut<'static, omatik_core::adapter::ToolsReady> {
+        // In a build with `mcp` this block is the body's last
+        // expression and the run below is compiled out; in the light
+        // build the block is compiled out and the run is all there is.
         #[cfg(feature = "mcp")]
         {
             let built_in = self.built_in.ready();
             let mcp = self.mcp.ready();
-            return Box::pin(async move {
+            Box::pin(async move {
                 let mut built = built_in.await;
                 let mcp_ready = mcp.await;
                 built.tools.extend(mcp_ready.tools);
                 built.problems.extend(mcp_ready.problems);
                 built
-            });
+            })
         }
         #[cfg(not(feature = "mcp"))]
         self.built_in.ready()
