@@ -22,6 +22,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Body;
+use omatik_core::adapter::Cancel;
 use omatik_core::adapter::{AdapterError, BoxFut, EventSink};
 use omatik_core::event::{Event, EventError};
 use tokio::sync::mpsc;
@@ -103,9 +104,10 @@ pub(crate) fn stream_body(
     quiet_interval: Duration,
     state: Arc<Inner>,
     run: String,
+    cancel: Cancel,
 ) -> Body {
     let (lines, lines_receiver) = mpsc::channel::<String>(32);
-    tokio::spawn(pump(events, lines, quiet_interval, state, run));
+    tokio::spawn(pump(events, lines, quiet_interval, state, run, cancel));
     Body::from_stream(ReceiverStream::new(lines_receiver).map(Ok::<_, std::io::Error>))
 }
 
@@ -123,19 +125,16 @@ pub(crate) async fn pump(
     quiet_interval: Duration,
     state: Arc<Inner>,
     run: String,
+    cancel: Cancel,
 ) {
     loop {
         match tokio::time::timeout(quiet_interval, events.recv()).await {
             Ok(Some(text)) => {
-                if lines.send(text).await.is_err() {
-                    // The client is gone: the run goes on without its
-                    // stream.
-                    state.mark_listener_gone(&run);
-                    let _denied = state.deny_waiting_question(&run).await;
-                    while events.recv().await.is_some() {
-                        // Taken and dropped: the sink is answered,
-                        // and the run ends by itself.
-                    }
+                if forward(text, &lines, &cancel, state.clone(), run.clone()).await {
+                    // The listener counts as gone: its events are
+                    // dropped from here on, and the sink is answered
+                    // to the run's end.
+                    while events.recv().await.is_some() {}
                     break;
                 }
             }
@@ -143,17 +142,74 @@ pub(crate) async fn pump(
             // out, and the stream ends after it.
             Ok(None) => break,
             Err(_quiet) => {
-                if lines.send(": keep-alive\n\n".to_owned()).await.is_err() {
-                    state.mark_listener_gone(&run);
-                    let _denied = state.deny_waiting_question(&run).await;
-                    while events.recv().await.is_some() {
-                        // Taken and dropped, to the run's end.
-                    }
+                let text = ": keep-alive\n\n".to_owned();
+                if forward(text, &lines, &cancel, state.clone(), run.clone()).await {
+                    while events.recv().await.is_some() {}
                     break;
                 }
             }
         }
     }
+}
+
+/// How long one send may wait after the run's cancel: long enough
+/// that a client reading at any pace takes the event, short enough
+/// that a cancel is never delayed past it (question 74).
+const SEND_BOUND: Duration = Duration::from_secs(1);
+
+/// How often the send looks at the run's cancel flag while it waits.
+const CANCEL_POLL: Duration = Duration::from_millis(50);
+
+/// Waits until the run's cancel flag is set. The core has no watch
+/// to hand out, so the wait looks at the flag from time to time.
+async fn when_cancelled(cancel: &Cancel) {
+    loop {
+        if cancel.is_cancelled() {
+            return;
+        }
+        tokio::time::sleep(CANCEL_POLL).await;
+    }
+}
+
+/// Carries one event (or one quiet line) to the stream, and answers
+/// whether the pump is over. The send waits for its reader and, at
+/// the same time, for the run's cancel; when the signal comes first,
+/// the same send gets the bound of [`SEND_BOUND`] — the event is
+/// neither lost nor doubled, the future that holds it is kept. When
+/// the bound passes, the listener counts as gone: its events are
+/// dropped from here on, and the run reaches its next step and ends
+/// `stopped`, whatever its client does (question 74).
+async fn forward(
+    text: String,
+    lines: &mpsc::Sender<String>,
+    cancel: &Cancel,
+    state: Arc<Inner>,
+    run: String,
+) -> bool {
+    let mut send = Box::pin(lines.send(text));
+    let sent = tokio::select! {
+        sent = send.as_mut() => Some(sent),
+        _ = when_cancelled(cancel) => None,
+    };
+    let sent = match sent {
+        Some(sent) => sent,
+        // The cancel came first: the send is bounded now.
+        None => match tokio::time::timeout(SEND_BOUND, send.as_mut()).await {
+            Ok(sent) => sent,
+            Err(_bound) => {
+                state.mark_listener_gone(&run);
+                let _denied = state.deny_waiting_question(&run).await;
+                return true;
+            }
+        },
+    };
+    if sent.is_err() {
+        // The client is gone: the run goes on without its stream.
+        state.mark_listener_gone(&run);
+        let _denied = state.deny_waiting_question(&run).await;
+        return true;
+    }
+    false
 }
 
 #[cfg(test)]
@@ -322,6 +378,7 @@ mod tests {
             Duration::from_millis(30),
             an_empty_state(),
             "no such run".to_owned(),
+            omatik_core::adapter::Cancel::new(),
         ));
         // Nothing sent yet: the quiet line comes, inside the bound.
         let first = tokio::time::timeout(Duration::from_secs(2), lines_receiver.recv())

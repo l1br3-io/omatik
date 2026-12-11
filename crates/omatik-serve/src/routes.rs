@@ -184,6 +184,7 @@ async fn start_run(State(state): State<Arc<Inner>>, Body(body): Body<RunBody>) -
     // to ask: the server is the run's `Ask`, and it ends the wait of
     // a question whose listener is gone itself (trap C).
     let (events, event_receiver) = mpsc::channel::<String>(32);
+    let stream_cancel = cancel.clone();
     let mut adapters = built.adapters;
     adapters.sinks.push(Box::new(StreamSink::new(events)));
     adapters.store = Box::new(state.store.clone());
@@ -226,6 +227,7 @@ async fn start_run(State(state): State<Arc<Inner>>, Body(body): Body<RunBody>) -
             state.quiet_interval,
             Arc::clone(&state),
             run.as_str().to_owned(),
+            stream_cancel,
         ),
     )
         .into_response()

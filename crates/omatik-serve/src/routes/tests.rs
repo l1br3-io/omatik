@@ -1362,3 +1362,98 @@ async fn a_builder_that_refuses_gives_400_with_its_message_and_no_stream() {
     assert_eq!(head.status(), 200);
     assert_eq!(client.body_bytes().expect("the body is read"), b"[]");
 }
+
+/// Question 74, of the shape the coordinator measured: a client
+/// that stays connected and reads nothing holds its run from
+/// about 3,500 events on; `/cancel` answers 202; the run still
+/// ends `stopped` inside a bound, while that client is connected
+/// and reads nothing. Every wait has a bound.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancel_ends_the_run_while_its_client_reads_nothing() {
+    let world = start().await;
+    // 20,000 small deltas: far more than any socket holds, so the
+    // client that never reads holds the run long before the turn
+    // is over.
+    let deltas: Vec<Piece> = (0..20_000)
+        .map(|_| Piece {
+            delay: Duration::ZERO,
+            bytes: text_chunk("x"),
+        })
+        .collect();
+    world.model.script(ScriptedResponse {
+        before: Duration::ZERO,
+        abort: false,
+        status: 200,
+        headers: vec![("content-type".to_owned(), "text/event-stream".to_owned())],
+        body: deltas,
+    });
+
+    // A client of plain `std::net::TcpStream`: it writes the
+    // request and never reads.
+    let mut silent = std::net::TcpStream::connect(world.address).expect("it connects");
+    let body = r#"{"prompt":"a long answer nobody reads"}"#;
+    let request = format!(
+        "POST /v1/runs HTTP/1.1\r\nhost: 127.0.0.1\r\n\
+             content-type: application/json\r\ncontent-length: {}\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    io::Write::write_all(&mut silent, request.as_bytes()).expect("the request is written");
+
+    // The run is the one session in the store. Wait, with a
+    // bound, until its file stops growing: the client holds the
+    // run from there on.
+    let file_of = |run: &str| {
+        world
+            .store
+            .path()
+            .join("sessions")
+            .join(format!("{run}.jsonl"))
+    };
+    let started = std::time::Instant::now();
+    let run = loop {
+        let sessions = world.store.path().join("sessions");
+        let found = std::fs::read_dir(&sessions)
+            .expect("the sessions directory is read")
+            .flatten()
+            .find_map(|entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                name.strip_suffix(".jsonl").map(str::to_owned)
+            });
+        if let Some(run) = found {
+            let file = file_of(&run);
+            let first = std::fs::read_to_string(&file)
+                .unwrap_or_default()
+                .lines()
+                .count();
+            std::thread::sleep(Duration::from_millis(1_000));
+            let second = std::fs::read_to_string(&file)
+                .unwrap_or_default()
+                .lines()
+                .count();
+            if first == second && first > 0 {
+                break run;
+            }
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "the run never stalled under the silent client"
+        );
+    };
+
+    let head = cancel_run(&world, &run);
+    assert_eq!(head.status(), 202);
+
+    // The client stays connected and reads nothing: `silent` is
+    // still in scope and untouched. The run ends `stopped`
+    // inside a bound.
+    let ended = wait_for_the_run_to_end(&world, &run);
+    let completed: Value = serde_json::from_str(ended.last().expect("the run's last event"))
+        .expect("the last line is JSON");
+    assert_eq!(
+        completed.get("status").and_then(Value::as_str),
+        Some("stopped"),
+        "the run ended stopped while its client read nothing: {completed}"
+    );
+    drop(silent);
+}
