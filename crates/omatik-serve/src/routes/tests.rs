@@ -1457,3 +1457,69 @@ async fn a_cancel_ends_the_run_while_its_client_reads_nothing() {
     );
     drop(silent);
 }
+
+/// A client that disconnects while a question waits, with a
+/// second call still to come: the first call is denied with
+/// `by: "ask"`, and the second ask is refused without waiting —
+/// nobody is there — so the run ends by itself. This is the test
+/// that pins the pump's `mark_listener_gone` (the tests reader,
+/// item 9, second half; taken from the reader, of that shape):
+/// without it the second ask waits forever and the run never
+/// ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_gone_after_one_question_the_run_asks_again_and_ends() {
+    let world = start().await;
+    world.model.script(tool_call_stream(
+        "call_1",
+        "shell",
+        r#"{"command":"echo hi"}"#,
+    ));
+    world.model.script(tool_call_stream(
+        "call_2",
+        "shell",
+        r#"{"command":"echo again"}"#,
+    ));
+    world.model.script(text_stream("Done."));
+    let mut client = world.client();
+    assert_eq!(
+        start_run(&mut client, r#"{"prompt":"two calls"}"#).status(),
+        200
+    );
+    let (events, _comments) =
+        read_stream_until_kind(&mut client, "permission.asked").expect("the question comes");
+    let run = run_of(&events);
+    drop(client);
+
+    let lines = wait_for_the_run_to_end(&world, &run);
+    let parsed: Vec<Value> = lines
+        .iter()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect();
+    let denied = parsed
+        .iter()
+        .find(|event| event.get("kind").and_then(Value::as_str) == Some("tool.denied"))
+        .expect("the first call was denied");
+    assert_eq!(
+        denied.get("by").and_then(Value::as_str),
+        Some("ask"),
+        "the first call is denied because nobody is there: {denied}"
+    );
+    assert!(
+        !lines.iter().any(|line| line.contains("tool.result")),
+        "neither call ran: {lines:?}"
+    );
+    let denied_twice = parsed
+        .iter()
+        .filter(|event| event.get("kind").and_then(Value::as_str) == Some("tool.denied"))
+        .count();
+    assert_eq!(
+        denied_twice, 2,
+        "the second ask is refused the way an ask's deny is: {lines:?}"
+    );
+    let last = parsed.last().expect("the run's last event");
+    assert_eq!(
+        last.get("status").and_then(Value::as_str),
+        Some("completed"),
+        "the run went on to its end: {last}"
+    );
+}

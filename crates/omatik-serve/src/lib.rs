@@ -713,4 +713,28 @@ mod tests {
             "the question in the mailbox is denied"
         );
     }
+
+    /// `/answer` waits a bounded time for a question still on its
+    /// way: one lands during the wait, and the taker holds it. With
+    /// the bound gone — `QUESTION_WAIT` at zero — the question that
+    /// arrives during the wait is missed, and this test fails (the
+    /// tests reader, item 9, first half).
+    #[tokio::test]
+    async fn the_answer_waits_for_a_question_still_on_its_way() {
+        let state = a_state();
+        let run = "c".repeat(32);
+        let (questions, question_receiver) = mpsc::channel(1);
+        a_run_entry(&run, &state, question_receiver);
+        // The question lands a moment after the taker starts: the
+        // core hands it over just after `permission.asked` goes out,
+        // and a client's `/answer` can be there before it.
+        let taker = state.take_question(&run);
+        let putter = async move {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            let (answer, _answer_receiver) = mpsc::channel(1);
+            let _ = questions.send(WaitingQuestion { answer }).await;
+        };
+        let (_put, taken) = tokio::join!(putter, taker);
+        assert!(taken.is_some(), "the question on its way is taken");
+    }
 }

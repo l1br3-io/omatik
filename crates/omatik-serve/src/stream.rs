@@ -197,7 +197,7 @@ async fn forward(
         None => match tokio::time::timeout(SEND_BOUND, send.as_mut()).await {
             Ok(sent) => sent,
             Err(_bound) => {
-                state.mark_listener_gone(&run);
+                                                                state.mark_listener_gone(&run);
                 let _denied = state.deny_waiting_question(&run).await;
                 return true;
             }
@@ -205,7 +205,7 @@ async fn forward(
     };
     if sent.is_err() {
         // The client is gone: the run goes on without its stream.
-        state.mark_listener_gone(&run);
+                                state.mark_listener_gone(&run);
         let _denied = state.deny_waiting_question(&run).await;
         return true;
     }
