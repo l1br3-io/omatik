@@ -432,6 +432,10 @@ fn a_run_in_a_directory_whose_file_does_not_read_is_400_without_the_file_s_line(
         .expect("the body is text");
     assert!(body.contains("error"), "the body names the mistake: {body}");
     assert!(
+        body.contains("TOML parse error at line 1, column"),
+        "the body names the line and the column: {body}"
+    );
+    assert!(
         !body.contains("api_key") && !body.contains("fake-key-with-no-end"),
         "neither the key's name nor its value is shown: {body}"
     );

@@ -28,8 +28,22 @@ pub const MAX_TIMEOUT_SECS: u64 = 3_600;
 /// so the shape is repeated here.
 fn not_valid_toml_message(error: &toml::de::Error) -> String {
     let whole = error.to_string();
-    let header = whole.lines().next().unwrap_or("TOML parse error");
-    format!("{header}: {}", without_value(error.message()))
+    // The first line of the display is the header, `TOML parse error
+    // at line L, column C`, for every error that carries a span and
+    // its input; the readers of this workspace read a whole text, so
+    // every error they hand back carries both. An error that carries
+    // neither shows the message alone: taking the first line then
+    // would give the message, and the message again. One such error
+    // can be made by hand (serde's `custom`), and none is known to
+    // come out of a reader here; the guard is there for one that does.
+    match whole.lines().next() {
+        Some(header) if header.starts_with("TOML parse error") => {
+            format!("{header}: {}", without_value(error.message()))
+        }
+        // A message made by hand can end in a line break; a message of
+        // a reader is one line, and ends in none.
+        _ => without_value(whole.trim_end()),
+    }
 }
 
 /// The reason of a TOML error, with the value of a wrong type cut. The
@@ -313,6 +327,35 @@ mod tests {
         assert!(
             !shown.contains("command ="),
             "the file's own line is not shown: {shown}"
+        );
+    }
+
+    /// The cut of the copy: `not_valid_toml_message` takes a TOML
+    /// error whose reason echoes a wrong-typed value, and the value is
+    /// not in what it gives. A wrong type cannot reach the TOML reader
+    /// through `parse` (the document holds its one key in any shape),
+    /// so the error is read here into a struct of the test's own.
+    #[test]
+    fn the_cut_takes_the_value_of_a_wrong_type_out() {
+        #[derive(Debug, serde::Deserialize)]
+        #[allow(dead_code, reason = "the field is named so the key is read")]
+        struct Typed {
+            timeout_s: Vec<String>,
+        }
+        let error = toml::from_str::<Typed>("timeout_s = \"FAKE-0123456789\"")
+            .expect_err("a string where a list belongs is a type error");
+        let shown = super::not_valid_toml_message(&error);
+        assert!(
+            shown.contains("TOML parse error at line 1, column"),
+            "the line and the column are named: {shown}"
+        );
+        assert!(
+            shown.contains("invalid type"),
+            "the reason is named: {shown}"
+        );
+        assert!(
+            !shown.contains("FAKE-0123456789"),
+            "the value is not shown: {shown}"
         );
     }
 

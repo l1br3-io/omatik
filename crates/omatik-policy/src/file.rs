@@ -13,12 +13,13 @@ use serde::Deserialize;
 /// What a reader of `omatik.toml` says for text that is not valid
 /// TOML: the first line of the TOML reader's own display, which names
 /// the line and the column, and the reason, with the line of the file
-/// left out. A slip on a line that holds a key must not print the
-/// line, to a terminal, a log or a client; and a reason of a wrong
-/// type carries the value that was read, so the kind is kept and the
-/// value is cut: an argument of a server may hold a token. The other
-/// kinds of reason name a value where a value of its kind belongs, and
-/// a key by its name; they stand.
+/// left out. The first line of the display is that header for every
+/// error these readers see. A slip on a line that holds a key must not
+/// print the line, to a terminal, a log or a client; and a reason of a
+/// wrong type carries the value that was read, so the kind is kept and
+/// the value is cut: an argument of a server may hold a token. The
+/// other kinds of reason name a value where a value of its kind
+/// belongs, and a key by its name; they stand.
 ///
 /// The first copy of this function is this one. `crates/omatik/src/
 /// settings.rs` calls it from here; `omatik-hooks` and `omatik-mcp`
@@ -27,8 +28,22 @@ use serde::Deserialize;
 /// own on the TOML reader.
 pub fn not_valid_toml_message(error: &toml::de::Error) -> String {
     let whole = error.to_string();
-    let header = whole.lines().next().unwrap_or("TOML parse error");
-    format!("{header}: {}", without_value(error.message()))
+    // The first line of the display is the header, `TOML parse error
+    // at line L, column C`, for every error that carries a span and
+    // its input; the readers of this workspace read a whole text, so
+    // every error they hand back carries both. An error that carries
+    // neither shows the message alone: taking the first line then
+    // would give the message, and the message again. One such error
+    // can be made by hand (serde's `custom`), and none is known to
+    // come out of a reader here; the guard is there for one that does.
+    match whole.lines().next() {
+        Some(header) if header.starts_with("TOML parse error") => {
+            format!("{header}: {}", without_value(error.message()))
+        }
+        // A message made by hand can end in a line break; a message of
+        // a reader is one line, and ends in none.
+        _ => without_value(whole.trim_end()),
+    }
 }
 
 /// The reason of a TOML error, with the value of a wrong type cut:
@@ -416,6 +431,25 @@ mod tests {
         assert!(
             !shown.contains("rules ="),
             "the file's own line is not shown: {shown}"
+        );
+    }
+
+    /// An error that carries no span and no input shows the message
+    /// alone, with no header: such an error is given once, and the
+    /// value of a wrong type is cut in it all the same. The reader of
+    /// this workspace always answers with a header, for it reads a
+    /// whole text; the error here is one made by hand, the way serde's
+    /// `custom` makes one.
+    #[test]
+    fn an_error_without_a_span_is_not_doubled() {
+        use serde::de::Error as _;
+        let error = toml::de::Error::custom(
+            "invalid type: string \"FAKE-0123456789\", expected a sequence",
+        );
+        let shown = super::not_valid_toml_message(&error);
+        assert_eq!(
+            shown, "invalid type: string, expected a sequence",
+            "the message once, with the value cut: {shown}"
         );
     }
 
