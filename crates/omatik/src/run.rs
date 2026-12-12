@@ -71,9 +71,10 @@ pub enum RunError {
     #[error(transparent)]
     Assemble(#[from] crate::assemble::AssembleError),
     /// The run to resume cannot be read: it is not a run id, it is not
-    /// in the store, or no run started in the directory. The text is
-    /// the store's own for the first two, and this command's for the
-    /// last.
+    /// in the store, a run of its line is there and still cannot be
+    /// read back into a conversation, or no run started in the
+    /// directory. The text is the store's own for the first three, and
+    /// this command's for the last.
     #[error("this run cannot be resumed: {0}")]
     Resume(String),
     /// The store could not open for the run to resume.
