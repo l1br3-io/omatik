@@ -409,6 +409,40 @@ fn the_listening_line_is_the_one_line_and_names_the_bound_address() {
     );
 }
 
+/// A run started in a directory whose `omatik.toml` does not read is
+/// answered 400, and the body of the answer says where and why, and
+/// shows neither the key's name on the broken line nor the value a
+/// test made up that rides on it.
+#[test]
+fn a_run_in_a_directory_whose_file_does_not_read_is_400_without_the_file_s_line() {
+    let world = World::start();
+    std::fs::write(
+        world.sandbox.work.join("omatik.toml"),
+        "api_key = \"fake-key-with-no-end\n",
+    )
+    .expect("the policy file is written");
+    let mut child = world.serve(&[], &[]);
+    let lines = StderrLines::start(&mut child.child);
+    let address = listening_line(&lines);
+
+    let mut client = connect_client(address);
+    let head = start_run(&mut client, None, r#"{"prompt":"Say hello."}"#);
+    assert_eq!(head.status(), 400, "a file that does not read is a refusal");
+    let body = String::from_utf8(client.body_bytes().expect("the body is read"))
+        .expect("the body is text");
+    assert!(body.contains("error"), "the body names the mistake: {body}");
+    assert!(
+        body.contains("TOML parse error at line 1, column"),
+        "the body names the line and the column: {body}"
+    );
+    assert!(
+        !body.contains("api_key") && !body.contains("fake-key-with-no-end"),
+        "neither the key's name nor its value is shown: {body}"
+    );
+
+    interrupt_and_wait(&mut child.child);
+}
+
 /// A run over HTTP streams whole to its end, one server-sent event
 /// per happening: the run's id names it in every event, and the same
 /// run is in the store, the way a client that keeps nothing of the

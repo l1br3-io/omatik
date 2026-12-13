@@ -10,12 +10,84 @@
 
 use serde::Deserialize;
 
+/// What a reader of `omatik.toml` says for text that is not valid
+/// TOML: the first line of the TOML reader's own display, which names
+/// the line and the column, and the reason, with the line of the file
+/// left out. The first line of the display is that header for every
+/// error these readers see. A slip on a line that holds a key must not
+/// print the line, to a terminal, a log or a client; and a reason of a
+/// wrong type carries the value that was read, so the kind is kept and
+/// the value is cut: an argument of a server may hold a token. The
+/// other kinds of reason name a value where a value of its kind
+/// belongs, and a key by its name; they stand.
+///
+/// The first copy of this function is this one. `crates/omatik/src/
+/// settings.rs` calls it from here; `omatik-hooks` and `omatik-mcp`
+/// carry their own, because neither may depend on this crate, and
+/// `omatik-core` could not hold one copy without a dependency of its
+/// own on the TOML reader.
+pub fn not_valid_toml_message(error: &toml::de::Error) -> String {
+    let whole = error.to_string();
+    // The first line of the display is the header, `TOML parse error
+    // at line L, column C`, for every error that carries a span and
+    // its input; the readers of this workspace read a whole text, so
+    // every error they hand back carries both. An error that carries
+    // neither shows the message alone: taking the first line then
+    // would give the message, and the message again. One such error
+    // can be made by hand (serde's `custom`), and none is known to
+    // come out of a reader here; the guard is there for one that does.
+    match whole.lines().next() {
+        Some(header) if header.starts_with("TOML parse error") => {
+            format!("{header}: {}", without_value(error.message()))
+        }
+        // A message made by hand can end in a line break; a message of
+        // a reader is one line, and ends in none.
+        _ => without_value(whole.trim_end()),
+    }
+}
+
+/// The reason of a TOML error, with the value of a wrong type or of a
+/// value that is not one cut: `invalid type: integer \`3\`, expected a
+/// sequence` and `invalid value: integer \`999...\`, expected u32` are
+/// answered with the kind and the expectation, and no value. Any other
+/// reason stands as the reader wrote it.
+fn without_value(reason: &str) -> String {
+    let cut = |kind: &str, rest: &str| {
+        // The separator is the last ", expected": the value the reader
+        // echoes sits before it, and what follows it holds no such
+        // words.
+        let Some(at) = rest.rfind(", expected") else {
+            return format!("{kind}: {rest}");
+        };
+        // The kind is what stands before the value the reader quotes: a
+        // kind that carries no quoted value (`sequence`, `unit value`)
+        // stands whole.
+        let kind_of_value = rest
+            .get(..at)
+            .unwrap_or(rest)
+            .split(['`', '"'])
+            .next()
+            .unwrap_or_default()
+            .trim_end();
+        let expected = rest.get(at..).unwrap_or(rest);
+        format!("{kind}: {kind_of_value}{expected}")
+    };
+    if let Some(rest) = reason.strip_prefix("invalid type: ") {
+        cut("invalid type", rest)
+    } else if let Some(rest) = reason.strip_prefix("invalid value: ") {
+        cut("invalid value", rest)
+    } else {
+        reason.to_owned()
+    }
+}
+
 /// What went wrong while reading the policy text.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum PolicyError {
-    /// The text is not valid TOML.
-    #[error("omatik.toml is not valid TOML: {0}")]
+    /// The text is not valid TOML. The message names the line, the
+    /// column and the reason, and shows no line of the file.
+    #[error("omatik.toml is not valid TOML: {}", not_valid_toml_message(.0))]
     Toml(#[from] toml::de::Error),
     /// Rule `index`: the rule has no `tool`.
     #[error("rule {index}: the rule has no `tool`")]
@@ -35,8 +107,11 @@ pub enum PolicyError {
         /// The rule's number, counting from 1.
         index: u32,
     },
-    /// Rule `index`: the decision is none of the three words.
-    #[error("rule {index}: unknown decision `{decision}`")]
+    /// Rule `index`: the decision is none of the three words. The value
+    /// the file wrote is held on the variant, for a caller that reads
+    /// it, and is not in the message: a value a file wrote is not
+    /// printed back.
+    #[error("rule {index}: unknown decision: the decision is one of allow, ask and deny")]
     UnknownDecision {
         /// The rule's number, counting from 1.
         index: u32,
@@ -342,6 +417,98 @@ fn pattern_from_table(
 mod tests {
     use super::{Policy, PolicyError};
 
+    /// A parse error says where and why, and shows no line of the file:
+    /// the wrong-typed value of `rules` is in the reason, and it is on
+    /// the file's line too, and neither is shown. A slip on a line that
+    /// holds a key must not print the line, to a terminal, a log or a
+    /// client.
+    #[test]
+    fn a_parse_error_says_where_and_why_and_no_line_of_the_file() {
+        let error = Policy::parse("rules = \"FAKE-0123456789\"")
+            .expect_err("a wrong-typed key is an error");
+        let shown = error.to_string();
+        assert!(
+            shown.contains("TOML parse error at line 1, column"),
+            "the line and the column are named: {shown}"
+        );
+        assert!(
+            shown.contains("invalid type"),
+            "the reason is named: {shown}"
+        );
+        assert!(
+            !shown.contains("FAKE-0123456789"),
+            "the value is not shown, from the line or the reason: {shown}"
+        );
+        assert!(
+            !shown.contains("rules ="),
+            "the file's own line is not shown: {shown}"
+        );
+    }
+
+    /// An unknown decision is named by its rule's number and by the
+    /// words a decision takes, and the value the file wrote is not
+    /// repeated: a value a file wrote is not printed back.
+    #[test]
+    fn an_unknown_decision_names_the_accepted_words_and_not_the_value() {
+        let error = Policy::parse(&format!(
+            "{THREE_RULES}[[rules]]\ntool = \"shell\"\ndecision = \"FAKE-0123456789\""
+        ))
+        .expect_err("a decision that is none of the three words is an error");
+        let shown = error.to_string();
+        assert!(
+            shown.contains("rule 4"),
+            "the rule is named by its number: {shown}"
+        );
+        assert!(
+            shown.contains("allow") && shown.contains("ask") && shown.contains("deny"),
+            "the accepted words are named: {shown}"
+        );
+        assert!(
+            !shown.contains("FAKE-0123456789"),
+            "the value the file wrote is not repeated: {shown}"
+        );
+    }
+
+    /// An error that carries no span and no input shows the message
+    /// alone, with no header: such an error is given once, and the
+    /// value of a wrong type is cut in it all the same. The reader of
+    /// this workspace always answers with a header, for it reads a
+    /// whole text; the error here is one made by hand, the way serde's
+    /// `custom` makes one.
+    #[test]
+    fn an_error_without_a_span_is_not_doubled() {
+        use serde::de::Error as _;
+        let error = toml::de::Error::custom(
+            "invalid type: string \"FAKE-0123456789\", expected a sequence",
+        );
+        let shown = super::not_valid_toml_message(&error);
+        assert_eq!(
+            shown, "invalid type: string, expected a sequence",
+            "the message once, with the value cut: {shown}"
+        );
+    }
+
+    /// An `invalid value` reason is cut of its value too: the kind and
+    /// the expectation are named, the digits are not. The reader of
+    /// this workspace cannot hand back an `invalid value` reason (its
+    /// fields are containers and text), so the error here is one made
+    /// by hand, the way serde's `custom` makes one.
+    #[test]
+    fn an_invalid_value_reason_is_cut_of_its_value_too() {
+        use serde::de::Error as _;
+        let error =
+            toml::de::Error::custom("invalid value: integer `99999999999999999`, expected u32");
+        let shown = super::not_valid_toml_message(&error);
+        assert!(
+            shown.contains("invalid value") && shown.contains("expected u32"),
+            "the kind and the expectation are named: {shown}"
+        );
+        assert!(
+            !shown.contains("99999999999999999"),
+            "the value is not shown: {shown}"
+        );
+    }
+
     /// The head of a file with three good rules; every break test
     /// appends the rule under test as the fourth.
     const THREE_RULES: &str = "\
@@ -483,8 +650,7 @@ decision = \"ask\"
         assert!(matches!(
             parse_fourth("decision = \"allow\""),
             PolicyError::MissingTool { index: 4 }
-        ));
-        // A `command` pattern on a tool that runs no commands.
+        )); // A `command` pattern on a tool that runs no commands.
         assert!(matches!(
             parse_fourth("tool = \"read_file\"\ncommand = \"x\"\ndecision = \"allow\""),
             PolicyError::CommandOnFileTool { index: 4, ref tool } if tool == "read_file"

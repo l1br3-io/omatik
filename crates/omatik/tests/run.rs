@@ -7,8 +7,9 @@
 mod harness;
 
 use harness::{
-    FakeModelServer, Piece, RunOutcome, ScriptedResponse, run_binary, run_binary_with_environment,
-    sandbox, spawn_binary, start_server, text_stream, tool_call_stream,
+    FakeModelServer, Piece, RunOutcome, ScriptedResponse, cleared_command, run_binary,
+    run_binary_with_environment, sandbox, spawn_binary, start_server, text_stream,
+    tool_call_stream,
 };
 // The two helpers of the mcp shape's tests: used by `mcp_end_to_end`
 // alone, so they are imported only where that module exists.
@@ -72,6 +73,39 @@ fn an_unknown_flag_exits_two_printing_nothing_on_standard_output() {
         outcome.stdout.is_empty(),
         "nothing is printed on standard output: {:?}",
         outcome.stdout
+    );
+}
+
+/// A child the harness starts gets an environment of the test's own,
+/// and nothing of the machine's. The one function that builds a cleared
+/// command starts `env` here, with no argument, so it prints what it
+/// was given. Each line is split at its first `=`, and only the name is
+/// kept: the message of the assertion prints names, never a value.
+#[test]
+fn a_child_gets_the_environment_of_the_test_and_nothing_of_the_machine() {
+    let world = sandbox();
+    let environment = [
+        ("OMATIK_HOME".to_owned(), world.home.display().to_string()),
+        ("OMATIK_TEST_EXTRA".to_owned(), String::from("one")),
+    ];
+    let output = cleared_command("/usr/bin/env", &[], &world.work, &environment)
+        .output()
+        .expect("`env` runs and ends");
+    assert!(
+        output.status.success(),
+        "`env` ends well: {}",
+        output.status
+    );
+    let stdout = String::from_utf8(output.stdout).expect("`env` prints text");
+    let mut names: Vec<&str> = stdout
+        .lines()
+        .filter_map(|line| line.split_once('=').map(|(name, _)| name))
+        .collect();
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        ["OMATIK_HOME", "OMATIK_TEST_EXTRA", "PATH"],
+        "the names of the child's environment, and no others: {names:?}"
     );
 }
 
@@ -380,7 +414,8 @@ fn a_missing_policy_file_is_one_line_with_the_reason_once() {
 
 /// An `omatik.toml` that does not parse prints the parser's message
 /// once: exit 2, nothing on standard output, and `TOML parse error` on
-/// standard error once, in the few lines the parser writes.
+/// standard error once, in one line — the header, which names the line
+/// and the column, and the reason.
 #[test]
 fn a_file_that_does_not_parse_prints_the_parsers_message_once() {
     let world = sandbox();
@@ -409,9 +444,109 @@ fn a_file_that_does_not_parse_prints_the_parsers_message_once() {
     assert!(stderr.contains("modle"), "names the key: {stderr}");
 }
 
+/// A file whose one line does not parse, and the line holds a key
+/// (`api_key` is refused in this file, so a slip on it must not print
+/// it): exit 2, nothing on standard output, and a standard error that
+/// says where and why, and shows neither the key's name nor the line
+/// of the file. The base URL is an address nothing answers at, so the
+/// test can never reach a model server, whoever listens on the default
+/// address.
+#[test]
+fn a_key_on_a_line_that_does_not_parse_is_not_printed() {
+    let world = sandbox();
+    std::fs::write(
+        world.work.join("omatik.toml"),
+        "api_key = \"fake-key-with-no-end\n",
+    )
+    .expect("the test's omatik.toml is written");
+    let base_url = an_empty_address();
+    let outcome = run_binary(
+        &[
+            "run",
+            "--model",
+            "test-model",
+            "--base-url",
+            &base_url,
+            "Say hello.",
+        ],
+        &[],
+        &world.work,
+        &world.home,
+        b"",
+    );
+    assert_eq!(
+        outcome.code, 2,
+        "a file that does not parse is a usage error"
+    );
+    assert!(
+        outcome.stdout.is_empty(),
+        "nothing on standard output: {:?}",
+        outcome.stdout
+    );
+    let stderr = String::from_utf8(outcome.stderr).expect("the reason is text");
+    assert!(
+        stderr.contains("TOML parse error at line 1, column"),
+        "the line and the column are named: {stderr}"
+    );
+    assert!(
+        !stderr.contains("api_key") && !stderr.contains("fake-key-with-no-end"),
+        "neither the key's name nor its value is shown: {stderr}"
+    );
+}
+
+/// A file whose wrong-typed value is a string a test made up
+/// (`max_turns` wants a whole number): exit 2, nothing on standard
+/// output, and a standard error that keeps the kind of the value and
+/// drops the value itself, so a token that rode on the line is not
+/// printed. The base URL is an address nothing answers at.
+#[test]
+fn a_wrong_typed_value_is_not_printed() {
+    let world = sandbox();
+    std::fs::write(
+        world.work.join("omatik.toml"),
+        "max_turns = \"FAKE-0123456789\"\n",
+    )
+    .expect("the test's omatik.toml is written");
+    let base_url = an_empty_address();
+    let outcome = run_binary(
+        &[
+            "run",
+            "--model",
+            "test-model",
+            "--base-url",
+            &base_url,
+            "Say hello.",
+        ],
+        &[],
+        &world.work,
+        &world.home,
+        b"",
+    );
+    assert_eq!(outcome.code, 2, "a wrong type is a usage error");
+    assert!(
+        outcome.stdout.is_empty(),
+        "nothing on standard output: {:?}",
+        outcome.stdout
+    );
+    let stderr = String::from_utf8(outcome.stderr).expect("the reason is text");
+    assert!(
+        stderr.contains("TOML parse error at line 1, column"),
+        "the line and the column are named: {stderr}"
+    );
+    assert!(
+        stderr.contains("invalid type"),
+        "the reason is named: {stderr}"
+    );
+    assert!(
+        !stderr.contains("FAKE-0123456789") && !stderr.contains("max_turns ="),
+        "neither the value nor the file's line is shown: {stderr}"
+    );
+}
+
 /// A `--resume` text that is not a run id, with `..` in it, is refused
 /// before the store opens anything: exit 2, one line on standard
-/// error, and it says the text is not a run id.
+/// error, and it says the text is not a run id, in the store's own
+/// words.
 #[test]
 fn a_resume_text_that_is_not_a_run_id_is_refused_before_the_store() {
     let world = sandbox();
@@ -437,10 +572,70 @@ fn a_resume_text_that_is_not_a_run_id_is_refused_before_the_store() {
         outcome.stdout
     );
     let stderr = String::from_utf8(outcome.stderr).expect("the reason is text");
-    assert_eq!(stderr.lines().count(), 1, "one line: {stderr:?}");
+    assert_eq!(
+        stderr, "omatik: this run cannot be resumed: not a run id: ../../../../etc/passwd\n",
+        "one line, and the store's own words for the text"
+    );
+}
+
+/// A `--resume` of a run whose file is there and holds no
+/// conversation: exit 2, nothing on standard output, and one line on
+/// standard error that names the run and says why, in the store's and
+/// the core's own words. The session file is written by hand, in the
+/// shape the store's own test of the same error uses: one line, a tool
+/// call with no message of the model before it. The base URL is an
+/// address nothing answers at, so the test can never reach a model
+/// server, whoever listens on the default address.
+#[test]
+fn a_resume_of_a_run_that_holds_no_conversation_is_one_line() {
+    let world = sandbox();
+    let run = "9".repeat(32);
+    let line = format!(
+        "{{\"v\":1,\"run\":\"{run}\",\"seq\":1,\"at\":10,\
+         \"kind\":\"tool.call\",\"call\":\"call_1\",\"tool\":\"shell\",\
+         \"arguments\":{{\"command\":\"ls\"}}}}\n"
+    );
+    std::fs::create_dir_all(world.home.join("sessions")).expect("the sessions directory is made");
+    std::fs::write(
+        world.home.join("sessions").join(format!("{run}.jsonl")),
+        line,
+    )
+    .expect("the session file is written");
+    let base_url = an_empty_address();
+    let outcome = run_binary(
+        &[
+            "run",
+            "--model",
+            "test-model",
+            "--base-url",
+            &base_url,
+            "--resume",
+            &run,
+            "Say hello.",
+        ],
+        &[],
+        &world.work,
+        &world.home,
+        b"",
+    );
+
+    assert_eq!(
+        outcome.code, 2,
+        "a run that cannot be read back is a usage error"
+    );
     assert!(
-        stderr.contains("not a run id"),
-        "says what is wrong: {stderr}"
+        outcome.stdout.is_empty(),
+        "nothing on standard output: {:?}",
+        outcome.stdout
+    );
+    let stderr = String::from_utf8(outcome.stderr).expect("the reason is text");
+    assert_eq!(
+        stderr,
+        format!(
+            "omatik: this run cannot be resumed: {run}: the events do not hold a conversation: \
+             a tool call came before any message of the model\n"
+        ),
+        "one line, the store's words for the run and the core's for why"
     );
 }
 
@@ -1083,8 +1278,6 @@ fn a_run_that_fails_still_asks_the_hook_at_its_end() {
         "[[hooks]]\nevent = \"run_finished\"\ncommand = \"echo finished >> seen.txt\"\n",
     )
     .expect("the file is written");
-    let server = start_server();
-    drop(server);
     let base_url = an_empty_address();
     let outcome = run_binary(
         &[
@@ -1145,8 +1338,6 @@ fn a_run_that_fails_still_asks_the_hook_at_its_end() {
 #[test]
 fn nothing_at_the_address_exits_one_and_the_last_event_says_failed() {
     let world = sandbox();
-    let server = start_server();
-    drop(server);
     let base_url = an_empty_address();
     let outcome = run_binary(
         &[
@@ -2156,6 +2347,39 @@ fn a_hooks_key_of_the_wrong_shape_exits_two_saying_list_of_tables() {
     );
 }
 
+/// A `rules` key that is not a list of tables is exit 2, and the
+/// standard error is the policy crate's own words: the binary's reader
+/// holds the key in any shape, the policy crate reads the text, and
+/// nothing is written to standard output.
+#[test]
+fn a_rules_key_of_the_wrong_shape_exits_two_with_the_policy_crate_s_words() {
+    let world = sandbox();
+    std::fs::write(world.work.join("omatik.toml"), "rules = 3\n").expect("the file is written");
+    let outcome = run_binary(
+        &["run", "--format", "json", "--model", "test-model", "Read."],
+        &[],
+        &world.work,
+        &world.home,
+        b"",
+    );
+    assert_eq!(outcome.code, 2, "a wrong-shaped key is a usage error");
+    assert!(
+        outcome.stdout.is_empty(),
+        "nothing is written to standard output: {:?}",
+        String::from_utf8_lossy(&outcome.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&outcome.stderr);
+    assert!(
+        stderr.contains("omatik.toml is not valid TOML"),
+        "the policy crate's words are what the user sees: {stderr}"
+    );
+    let messages = stderr
+        .lines()
+        .filter(|line| line.starts_with("omatik: "))
+        .count();
+    assert_eq!(messages, 1, "one message, and nothing else: {stderr}");
+}
+
 /// The MCP end-to-end cases. The fake MCP server is the `sh` script of
 /// `omatik-mcp`'s `testing` feature: the test writes it to a file of
 /// its own and names it in the `omatik.toml` of the sandbox, with the
@@ -2605,6 +2829,57 @@ mod mcp_end_to_end {
         assert!(
             !written.contains('='),
             "the script strips every value: {written:?}"
+        );
+    }
+
+    /// A `[[mcp.servers]]` table with neither `command` nor `url` is
+    /// exit 2, and nothing starts: no server, as there is no command to
+    /// start, and no model, as the run is refused when the agent is put
+    /// together, before the first request. The reason is one line on
+    /// standard error, with the mcp crate's own words for the server,
+    /// and nothing is written to standard output. The address the model
+    /// would be asked at is an address nothing answers at: the refusal
+    /// holds before anything starts, and this way the test can never
+    /// reach a model server, whoever listens on the default address.
+    #[test]
+    fn a_server_with_neither_command_nor_url_exits_two_before_anything_starts() {
+        let world = sandbox();
+        std::fs::write(
+            world.work.join("omatik.toml"),
+            "[[mcp.servers]]\nname = \"docs\"\n",
+        )
+        .expect("the sandbox's omatik.toml is written");
+        let base_url = an_empty_address();
+        let outcome = run_binary(
+            &[
+                "run",
+                "--format",
+                "json",
+                "--model",
+                "test-model",
+                "--base-url",
+                &base_url,
+                "Read.",
+            ],
+            &[],
+            &world.work,
+            &world.home,
+            b"",
+        );
+        assert_eq!(
+            outcome.code, 2,
+            "a server that can never start is a usage error"
+        );
+        assert!(
+            outcome.stdout.is_empty(),
+            "nothing is written to standard output: {:?}",
+            String::from_utf8_lossy(&outcome.stdout)
+        );
+        let stderr = String::from_utf8(outcome.stderr).expect("the reason is text");
+        assert_eq!(
+            stderr,
+            "omatik: server `docs`: a server needs a `command` or a `url`, and has neither\n",
+            "one line, and the mcp crate's own words for the server"
         );
     }
 }

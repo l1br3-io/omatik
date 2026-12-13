@@ -111,15 +111,17 @@ impl Mcp {
 impl Drop for Mcp {
     fn drop(&mut self) {
         // However the run ended, every server's whole process group is
-        // killed at once, with SIGKILL: first by the loop below, at
-        // the drop of the piece, whoever else holds a server. If the
-        // lock is poisoned the loop is skipped, and every server is
-        // still killed — each one carries its own group guard
-        // (`connect.rs`'s `GroupOnDrop`), which kills when its last
-        // holder goes. Nobody waits for a server to leave on its own,
-        // and rmcp's own cleanup of the running service is not waited
-        // for here (a drop cannot await): the kill is what stops the
-        // server, and the process it started.
+        // killed at once, with SIGKILL. The loop below does it when the
+        // piece is dropped, whether or not something else still holds a
+        // server: a call in progress holds its own handle to the
+        // server, and its group is killed all the same. If the lock is
+        // poisoned the loop is skipped, and every server is still
+        // killed — each one carries its own group guard (`connect.rs`'s
+        // `GroupOnDrop`), which kills when its last holder goes.
+        // Nobody waits for a server to leave on its own, and rmcp's own
+        // cleanup of the running service is not waited for here (a drop
+        // cannot await): the kill is what stops the server, and the
+        // process it started.
         let Ok(slots) = self.slots.lock() else {
             return;
         };

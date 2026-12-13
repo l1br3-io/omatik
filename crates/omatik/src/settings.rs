@@ -44,9 +44,14 @@ pub enum SettingsError {
         source: std::io::Error,
     },
     /// The policy file is not valid TOML, or a key at its top that this
-    /// build does not know is there. The message of the TOML reader
-    /// names the line and the key.
-    #[error("omatik.toml: {0}")]
+    /// build does not know is there. The message names the line, the
+    /// column and the reason, and shows no line of the file: a slip on
+    /// a line that holds a key must not print it. The render is the
+    /// policy crate's own, the first copy (`not_valid_toml_message`).
+    #[error(
+        "omatik.toml: {}",
+        omatik_policy::file::not_valid_toml_message(.0)
+    )]
     Toml(#[from] toml::de::Error),
     /// The file carries `api_key`. The key never comes from this file.
     #[error(
@@ -295,13 +300,14 @@ struct FileDocument {
     )]
     api_key: Option<toml::Value>,
     /// The `[[rules]]` tables, the policy crate's own. Named here only
-    /// so the key is known; the policy crate reads its part out of the
-    /// same text.
+    /// so the key is known, and held in any shape, so a key of the wrong
+    /// shape is not refused here but answered by the policy crate's own
+    /// words; the policy crate reads its part out of the same text.
     #[allow(
         dead_code,
         reason = "the key is named so it is not refused; the policy crate reads it from the text"
     )]
-    rules: Option<Vec<toml::Table>>,
+    rules: Option<toml::Value>,
     /// The `hooks` key, the hooks crate's own. Named here only so the
     /// key is known, and held in any shape, so a key of the wrong
     /// shape is not refused here but answered by the hooks crate's
@@ -1283,10 +1289,50 @@ decision = "allow"
         assert!(warnings.is_empty());
     }
 
+    /// A `rules` key in the wrong shape is not refused here: the key is
+    /// held in any shape, the way `hooks` and `api_key` are, so the
+    /// policy crate reads the text and its own words answer a file like
+    /// this.
+    #[test]
+    fn a_rules_key_in_any_shape_is_left_to_the_policy_crate() {
+        let (file, warnings) = parse_settings("rules = 3\n")
+            .expect("the shape of `rules` is the policy crate's to judge");
+        assert_eq!(file.model, None, "nothing is read out of the rest");
+        assert!(warnings.is_empty(), "no line is written: {warnings:?}");
+    }
+
     /// A line that is not valid TOML is an error.
     #[test]
     fn a_line_that_is_not_valid_toml_is_an_error() {
         let error = parse_settings("model = ").expect_err("a broken line is an error");
         assert!(matches!(error, SettingsError::Toml(_)));
+    }
+
+    /// A parse error says where and why, and shows no line of the file:
+    /// the wrong-typed value of `max_turns` is in the reason, and it is
+    /// on the file's line too, and neither is shown. A slip on a line
+    /// that holds a key must not print the line, to a terminal, a log
+    /// or a client.
+    #[test]
+    fn a_parse_error_says_where_and_why_and_no_line_of_the_file() {
+        let error = parse_settings("max_turns = \"FAKE-0123456789\"")
+            .expect_err("a wrong type is an error");
+        let shown = error.to_string();
+        assert!(
+            shown.contains("TOML parse error at line 1, column"),
+            "the line and the column are named: {shown}"
+        );
+        assert!(
+            shown.contains("invalid type"),
+            "the reason is named: {shown}"
+        );
+        assert!(
+            !shown.contains("FAKE-0123456789"),
+            "the value is not shown, from the line or the reason: {shown}"
+        );
+        assert!(
+            !shown.contains("max_turns ="),
+            "the file's own line is not shown: {shown}"
+        );
     }
 }

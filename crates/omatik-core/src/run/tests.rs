@@ -151,6 +151,30 @@ fn assert_lines_match(events: &[Event], golden: &str) {
     );
 }
 
+/// A random run id is 32 lower-case hex characters, and the way back
+/// through `from_text` gives the same id. Two of them differ.
+#[test]
+fn a_random_run_id_is_lower_case_hex_and_two_of_them_differ() {
+    let first = RunId::random();
+    let second = RunId::random();
+
+    assert_ne!(first, second, "two random ids differ");
+    for id in [&first, &second] {
+        let text = id.as_str();
+        assert_eq!(text.len(), 32, "an id is 32 characters long");
+        assert!(
+            text.bytes()
+                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()),
+            "an id is lower-case hex"
+        );
+        assert_eq!(
+            RunId::from_text(text).as_ref(),
+            Some(id),
+            "the way back through `from_text` gives the same id"
+        );
+    }
+}
+
 /// Case 1, a plain answer: the events equal the golden file, line for
 /// line.
 #[test]
@@ -350,7 +374,8 @@ fn case_6_two_calls_in_one_turn_in_order() {
 }
 
 /// Case 18, a tool source that would not start: an `error` event with
-/// `fatal: false`, and the run goes on.
+/// `fatal: false`, and the run goes on. The problem is no failure of the
+/// run: nothing is handed back as the failure.
 #[test]
 fn case_18_a_tool_problem_is_reported_and_the_run_goes_on() {
     let store = FakeStore::new();
@@ -379,6 +404,10 @@ fn case_18_a_tool_problem_is_reported_and_the_run_goes_on() {
 
     assert_events_match(&store, include_str!("golden/tool-problem.jsonl"));
     assert_eq!(output.status, RunStatus::Completed);
+    assert!(
+        output.failure.is_none(),
+        "an error of a tool the run goes on from is no failure of the run"
+    );
 }
 
 /// A read-only tool with no rule at all runs with `allowed_by: "default"`:

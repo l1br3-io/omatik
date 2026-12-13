@@ -18,12 +18,68 @@ pub const DEFAULT_TIMEOUT_SECS: u64 = 30;
 /// of the `shell` tool (SPEC-hooks.md, question 53).
 pub const MAX_TIMEOUT_SECS: u64 = 3_600;
 
+/// What a reader of `omatik.toml` says for text that is not valid
+/// TOML: the first line of the TOML reader's own display, which names
+/// the line and the column, and the reason, with the line of the file
+/// left out, and the value of a wrong type cut to its kind. The full
+/// words are in the doc comment of the first copy,
+/// `not_valid_toml_message` in `crates/omatik-policy/src/file.rs`;
+/// this crate may not depend on that one (the adapters stand alone),
+/// so the shape is repeated here.
+fn not_valid_toml_message(error: &toml::de::Error) -> String {
+    let whole = error.to_string();
+    // The first line of the display is the header, `TOML parse error
+    // at line L, column C`, for every error that carries a span and
+    // its input; the readers of this workspace read a whole text, so
+    // every error they hand back carries both. An error that carries
+    // neither shows the message alone: taking the first line then
+    // would give the message, and the message again. One such error
+    // can be made by hand (serde's `custom`), and none is known to
+    // come out of a reader here; the guard is there for one that does.
+    match whole.lines().next() {
+        Some(header) if header.starts_with("TOML parse error") => {
+            format!("{header}: {}", without_value(error.message()))
+        }
+        // A message made by hand can end in a line break; a message of
+        // a reader is one line, and ends in none.
+        _ => without_value(whole.trim_end()),
+    }
+}
+
+/// The reason of a TOML error, with the value of a wrong type or of a
+/// value that is not one cut: the kind and the expectation are kept,
+/// the value is not. The first copy is beside the one above.
+fn without_value(reason: &str) -> String {
+    let cut = |kind: &str, rest: &str| {
+        let Some(at) = rest.rfind(", expected") else {
+            return format!("{kind}: {rest}");
+        };
+        let kind_of_value = rest
+            .get(..at)
+            .unwrap_or(rest)
+            .split(['`', '"'])
+            .next()
+            .unwrap_or_default()
+            .trim_end();
+        let expected = rest.get(at..).unwrap_or(rest);
+        format!("{kind}: {kind_of_value}{expected}")
+    };
+    if let Some(rest) = reason.strip_prefix("invalid type: ") {
+        cut("invalid type", rest)
+    } else if let Some(rest) = reason.strip_prefix("invalid value: ") {
+        cut("invalid value", rest)
+    } else {
+        reason.to_owned()
+    }
+}
+
 /// What went wrong while reading the hooks.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum HooksError {
-    /// The text is not valid TOML.
-    #[error("omatik.toml is not valid TOML: {0}")]
+    /// The text is not valid TOML. The message names the line, the
+    /// column and the reason, and shows no line of the file.
+    #[error("omatik.toml is not valid TOML: {}", not_valid_toml_message(.0))]
     Toml(#[from] toml::de::Error),
     /// The `hooks` key is not a list of tables, as `[[hooks]]` writes
     /// it.
@@ -36,8 +92,14 @@ pub enum HooksError {
         /// The hook's number, counting from 1.
         index: u32,
     },
-    /// Hook `index`: `event` is none of the four words.
-    #[error("hook {index}: unknown event `{event}`")]
+    /// Hook `index`: `event` is none of the four words. The value the
+    /// file wrote is held on the variant, for a caller that reads it,
+    /// and is not in the message: a value a file wrote is not printed
+    /// back.
+    #[error(
+        "hook {index}: unknown event: the event is one of run_started, \
+         before_tool, after_tool and run_finished"
+    )]
     UnknownEvent {
         /// The hook's number, counting from 1.
         index: u32,
@@ -255,6 +317,106 @@ fn hook_from_table(mut table: toml::Table, number: u32) -> Result<Hook, HooksErr
 mod tests {
     use super::{DEFAULT_TIMEOUT_SECS, HookList, HooksError};
     use omatik_core::adapter::Moment;
+
+    /// A parse error says where and why, and shows no line of the file:
+    /// the broken line holds a command a test made up, and it is not
+    /// shown. A slip on a line that holds a key must not print the
+    /// line, to a terminal, a log or a client.
+    #[test]
+    fn a_parse_error_says_where_and_why_and_no_line_of_the_file() {
+        let error = HookList::parse(
+            "[[hooks]]\nevent = \"run_started\"\ncommand = \"helper FAKE-0123456789\n",
+        )
+        .expect_err("a line that does not parse is an error");
+        let shown = error.to_string();
+        assert!(
+            shown.contains("TOML parse error at line 3, column"),
+            "the line and the column are named: {shown}"
+        );
+        assert!(
+            !shown.contains("FAKE-0123456789"),
+            "the made-up text is not shown: {shown}"
+        );
+        assert!(
+            !shown.contains("command ="),
+            "the file's own line is not shown: {shown}"
+        );
+    }
+
+    /// The cut of the copy: `not_valid_toml_message` takes a TOML
+    /// error whose reason echoes a wrong-typed value, and the value is
+    /// not in what it gives. A wrong type cannot reach the TOML reader
+    /// through `parse` (the document holds its one key in any shape),
+    /// so the error is read here into a struct of the test's own.
+    #[test]
+    fn the_cut_takes_the_value_of_a_wrong_type_out() {
+        #[derive(Debug, serde::Deserialize)]
+        #[allow(dead_code, reason = "the field is named so the key is read")]
+        struct Typed {
+            timeout_s: Vec<String>,
+        }
+        let error = toml::from_str::<Typed>("timeout_s = \"FAKE-0123456789\"")
+            .expect_err("a string where a list belongs is a type error");
+        let shown = super::not_valid_toml_message(&error);
+        assert!(
+            shown.contains("TOML parse error at line 1, column"),
+            "the line and the column are named: {shown}"
+        );
+        assert!(
+            shown.contains("invalid type"),
+            "the reason is named: {shown}"
+        );
+        assert!(
+            !shown.contains("FAKE-0123456789"),
+            "the value is not shown: {shown}"
+        );
+    }
+
+    /// An unknown event is named by its hook's number and by the four
+    /// events a hook takes, and the value the file wrote is not
+    /// repeated: a value a file wrote is not printed back.
+    #[test]
+    fn an_unknown_event_names_the_accepted_events_and_not_the_value() {
+        let error =
+            HookList::parse("[[hooks]]\nevent = \"FAKE-0123456789\"\ncommand = \"echo x\"\n")
+                .expect_err("an event that is none of the four words is an error");
+        let shown = error.to_string();
+        assert!(
+            shown.contains("hook 1"),
+            "the hook is named by its number: {shown}"
+        );
+        for word in ["run_started", "before_tool", "after_tool", "run_finished"] {
+            assert!(
+                shown.contains(word),
+                "the accepted events are named: {shown}"
+            );
+        }
+        assert!(
+            !shown.contains("FAKE-0123456789"),
+            "the value the file wrote is not repeated: {shown}"
+        );
+    }
+
+    /// An `invalid value` reason is cut of its value too: the kind and
+    /// the expectation are named, the digits are not. A wrong type
+    /// cannot reach the TOML reader through `parse` (the document
+    /// holds its one key in any shape), so the error here is one made
+    /// by hand, the way serde's `custom` makes one.
+    #[test]
+    fn an_invalid_value_reason_is_cut_of_its_value_too() {
+        use serde::de::Error as _;
+        let error =
+            toml::de::Error::custom("invalid value: integer `99999999999999999`, expected u32");
+        let shown = super::not_valid_toml_message(&error);
+        assert!(
+            shown.contains("invalid value") && shown.contains("expected u32"),
+            "the kind and the expectation are named: {shown}"
+        );
+        assert!(
+            !shown.contains("99999999999999999"),
+            "the value is not shown: {shown}"
+        );
+    }
 
     /// Three hooks are read with their moment, their command and their
     /// limit; one without `timeout_s` is built with 30.

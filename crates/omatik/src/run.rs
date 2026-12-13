@@ -11,8 +11,8 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use omatik_core::adapter::{Cancel, Clock};
-use omatik_core::conversation::{Message, from_events};
-use omatik_core::event::{Kind, RunStatus};
+use omatik_core::conversation::Message;
+use omatik_core::event::RunStatus;
 use omatik_core::run::{RunId, RunInput, RunOutput};
 use omatik_store::{SessionStore, StoreError};
 
@@ -71,7 +71,10 @@ pub enum RunError {
     #[error(transparent)]
     Assemble(#[from] crate::assemble::AssembleError),
     /// The run to resume cannot be read: it is not a run id, it is not
-    /// in the store, or no run started in the directory.
+    /// in the store, a run of its line is there and still cannot be
+    /// read back into a conversation, or no run started in the
+    /// directory. The text is the store's own for the first three, and
+    /// this command's for the last.
     #[error("this run cannot be resumed: {0}")]
     Resume(String),
     /// The store could not open for the run to resume.
@@ -132,16 +135,26 @@ pub fn run(
     // The run to resume, before anything runs: a run that cannot be
     // found is a usage error. `--resume` names the run; `--continue`
     // takes the latest one started in the working directory, and with
-    // both, the named one wins.
+    // both, the named one wins. The line of runs is walked by the
+    // store's `resume_from`, the one copy of the walk, which the chat
+    // session and the `serve` library call too.
     let resumed = if let Some(id) = &request.resume {
         let store = SessionStore::open(&resolved.home)?;
-        Some(resume_from(&store, id)?)
+        Some(
+            store
+                .resume_from(id)
+                .map_err(|error| RunError::Resume(error.to_string()))?,
+        )
     } else if request.continue_latest {
         let store = SessionStore::open(&resolved.home)?;
         let summary = store
             .latest(&resolved.working_directory.display().to_string())?
             .ok_or_else(|| RunError::Resume("no run started in this directory".to_owned()))?;
-        Some(resume_from(&store, &summary.id)?)
+        Some(
+            store
+                .resume_from(&summary.id)
+                .map_err(|error| RunError::Resume(error.to_string()))?,
+        )
     } else {
         None
     };
@@ -225,74 +238,6 @@ pub(crate) fn write_warnings<W: std::io::Write>(
         writeln!(err, "{}", crate::output::for_stream(&line, err_is_terminal))?;
     }
     Ok(())
-}
-
-/// The run to start from: its id, and the conversation the line of
-/// runs it continues ended with. A resumed run names the run it began
-/// from in its `run.started`, that one names its own, and so on; the
-/// line is walked back run by run, oldest first. A run further back
-/// that the store no longer has ends the walk there, and so does a run
-/// met twice; nothing is said. The run the new one names in its own
-/// `resumed` is the one the flag named. The chat session walks the
-/// same line, so this one function is the only copy of the walk.
-///
-/// # Errors
-/// `RunError::Resume` when the run is not a run id, when the run the
-/// flag named cannot be read from the store, or when a run of the line
-/// is there and still cannot be read back into a conversation: a run
-/// of the line that is gone is a normal thing, and the walk ends there
-/// without a word, but a run that is there and still cannot be read
-/// back is a damaged store, and it is heard.
-pub(crate) fn resume_from(
-    store: &SessionStore,
-    id: &str,
-) -> Result<(RunId, Vec<Message>), RunError> {
-    // The run id is checked before the store reads: what keeps the run
-    // safe is plain in the order, and no text outside `sessions/` is
-    // opened for a text that was never a run id.
-    let id =
-        RunId::from_text(id).ok_or_else(|| RunError::Resume("it is not a run id".to_owned()))?;
-    // Each run's events are read through `from_events` on their own, so
-    // the message it gives a call with no result sits where that run
-    // ended, right after the call, and not after the later runs.
-    let mut pieces: Vec<Vec<Message>> = Vec::new();
-    let mut seen: std::collections::HashSet<RunId> = std::collections::HashSet::new();
-    let mut current = Some(id.clone());
-    let mut named = true;
-    while let Some(one) = current {
-        if !seen.insert(one.clone()) {
-            // A run met twice is a line someone edited into a loop: the
-            // walk stops before that run is read again.
-            break;
-        }
-        let events = match store.read(one.as_str()) {
-            Ok(events) => events,
-            Err(error) => {
-                // The run the flag named must be readable: a run that
-                // cannot be found is a usage error.
-                if named {
-                    return Err(RunError::Resume(error.to_string()));
-                }
-                break;
-            }
-        };
-        let resumed = events.iter().find_map(|event| match event.kind() {
-            Kind::RunStarted(started) => started.resumed.clone(),
-            _ => None,
-        });
-        let conversation =
-            from_events(&events).map_err(|error| RunError::Resume(error.to_string()))?;
-        pieces.push(conversation);
-        // Only a text that is a run id is followed; anything else ends
-        // the line.
-        current = resumed.as_deref().and_then(RunId::from_text);
-        named = false;
-    }
-    let mut conversation = Vec::new();
-    for piece in pieces.into_iter().rev() {
-        conversation.extend(piece);
-    }
-    Ok((id, conversation))
 }
 
 /// Runs a ready agent on a runtime of several worker threads, with all

@@ -20,6 +20,10 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
+// The log of the fake MCP server is read by the tests of the `mcp`
+// shape alone.
+#[cfg(feature = "mcp")]
+use std::path::Path;
 
 /// How long any one wait inside these tests may take. A wait past it
 /// fails the test instead of hanging.
@@ -97,7 +101,20 @@ impl TestLines {
         piece: &str,
         ended: &std::sync::mpsc::Receiver<Result<u8, ChatError>>,
     ) {
-        let deadline = Instant::now() + BOUND;
+        self.wait_after_within(mark, piece, BOUND, ended);
+    }
+
+    /// The same wait, within a bound of the test's own: for a piece the
+    /// session has to write soon, where one that comes late is what the
+    /// test rules out.
+    fn wait_after_within(
+        &self,
+        mark: usize,
+        piece: &str,
+        within: Duration,
+        ended: &std::sync::mpsc::Receiver<Result<u8, ChatError>>,
+    ) {
+        let deadline = Instant::now() + within;
         loop {
             let transcript = self.transcript();
             if transcript.len() >= mark && transcript[mark..].contains(piece) {
@@ -795,6 +812,74 @@ fn a_run_that_cannot_be_found_is_one_line_and_the_session_goes_on() {
     );
 }
 
+/// A `--resume` text that is not a run id is one line too, with the
+/// store's own words for the text, and the session goes on (nothing
+/// starts for it).
+#[test]
+fn a_resume_text_that_is_not_a_run_id_is_one_line_and_the_session_goes_on() {
+    let world = sandbox();
+    let server = start_server();
+    let lines = TestLines::new();
+    let mut request = a_request(lines.clone(), None, Some("test-model".to_owned()), None);
+    request.resume = Some("yesterday".to_owned());
+    let done = serve_soon(request, world.work.clone(), environment(&world, &server));
+    lines.feed("/quit");
+    assert_eq!(the_code(done), 0, "the session goes on");
+    let transcript = lines.transcript();
+    assert!(
+        transcript.contains("this run cannot be resumed: not a run id: yesterday\n"),
+        "one line, in the store's own words: {transcript:?}"
+    );
+    assert_eq!(
+        server.requests().len(),
+        0,
+        "nothing starts for a text that is not a run id"
+    );
+}
+
+/// A `--resume` of a run whose file is there and holds no conversation
+/// is one line too, with the store's words for the run and the core's
+/// for why, and the session goes on (nothing starts for it). The
+/// session file is written by hand, in the shape the store's own test
+/// of the same error uses: one line, a tool call with no message of
+/// the model before it.
+#[test]
+fn a_resume_of_a_run_that_holds_no_conversation_is_one_line_and_the_session_goes_on() {
+    let world = sandbox();
+    let server = start_server();
+    let run = "9".repeat(32);
+    let line = format!(
+        "{{\"v\":1,\"run\":\"{run}\",\"seq\":1,\"at\":10,\
+         \"kind\":\"tool.call\",\"call\":\"call_1\",\"tool\":\"shell\",\
+         \"arguments\":{{\"command\":\"ls\"}}}}\n"
+    );
+    std::fs::create_dir_all(world.home.join("sessions")).expect("the sessions directory is made");
+    std::fs::write(
+        world.home.join("sessions").join(format!("{run}.jsonl")),
+        line,
+    )
+    .expect("the session file is written");
+    let lines = TestLines::new();
+    let mut request = a_request(lines.clone(), None, Some("test-model".to_owned()), None);
+    request.resume = Some(run.clone());
+    let done = serve_soon(request, world.work.clone(), environment(&world, &server));
+    lines.feed("/quit");
+    assert_eq!(the_code(done), 0, "the session goes on");
+    let transcript = lines.transcript();
+    assert!(
+        transcript.contains(&format!(
+            "this run cannot be resumed: {run}: the events do not hold a conversation: \
+             a tool call came before any message of the model\n"
+        )),
+        "one line, the store's words for the run and the core's for why: {transcript:?}"
+    );
+    assert_eq!(
+        server.requests().len(),
+        0,
+        "nothing starts for a run that cannot be read back"
+    );
+}
+
 /// The arguments of the one shell call the ask tests use.
 fn echo_call(arguments: &str) -> harness::ScriptedResponse {
     harness::tool_call_stream("call_1", "shell", arguments)
@@ -1180,36 +1265,16 @@ fn a_stop_while_the_model_holds_its_answer_ends_the_run_stopped() {
     );
 }
 
-/// A stop while a server is still starting ends the run `stopped`
-/// within a bound of its own (question 78), not after the handshake's
-/// whole limit. The fake server is in its `hang` mode; the prompt is
-/// the first one, whose run uses the agent put together before the
-/// banner, so the flag the stop has to reach is that agent's own.
-///
-/// A build that knows the servers: the light build ignores the table,
-/// no server starts, and the stop would have nothing to end.
+/// Writes the fake MCP server into the sandbox, in its `hang` mode, and
+/// names it in the `omatik.toml` of the sandbox's working directory.
+/// The table is appended to the text the file holds, and it has to be
+/// there before the session starts: the agent put together before the
+/// banner puts the servers together. The table is written with the toml
+/// crate, the way the run tests write theirs, because a path spelled
+/// with Rust's `{:?}` escapes what TOML does not read. The log the
+/// script appends to is handed back.
 #[cfg(feature = "mcp")]
-#[test]
-fn a_stop_while_a_server_is_starting_ends_the_run_stopped() {
-    let world = sandbox();
-    let server = start_server();
-    // The model holds its answer long past the test's end: the only
-    // wait a stop has to end is the server's start.
-    server.script(ScriptedResponse {
-        before: Duration::from_secs(600),
-        abort: false,
-        status: 200,
-        headers: vec![("content-type".to_owned(), "text/event-stream".to_owned())],
-        body: vec![Piece {
-            delay: Duration::ZERO,
-            bytes: b"data: {\"choices\":[{\"delta\":{\"content\":\"late\"}}]}\n\n".to_vec(),
-        }],
-    });
-    // The fake server, in the sandbox's omatik.toml before the session
-    // starts: the pre-banner agent puts the servers together. The
-    // table is written with the toml crate, the way the run tests
-    // write theirs, because a path spelled with Rust's `{:?}` escapes
-    // what TOML does not read.
+fn write_a_hanging_server(world: &Sandbox) -> PathBuf {
     let script = world.work.join("fake-mcp.sh");
     std::fs::write(&script, omatik_mcp::testing::script_text()).expect("the MCP script is written");
     let log = world.work.join("mcp-requests.log");
@@ -1236,6 +1301,66 @@ fn a_stop_while_a_server_is_starting_ends_the_run_stopped() {
     file_text.push_str(&toml::to_string(&root).expect("the server table serializes"));
     std::fs::write(world.work.join("omatik.toml"), file_text)
         .expect("the sandbox's omatik.toml is written");
+    log
+}
+
+/// The process ids in the log of the fake server's `hang` mode: the
+/// script's own and its sleeper's, two for each time the script is
+/// started. The requests it logs beside them are no process ids, and
+/// are passed over.
+#[cfg(feature = "mcp")]
+fn pids_in(log: &Path) -> Vec<i32> {
+    std::fs::read_to_string(log)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| line.trim().parse().ok())
+        .collect()
+}
+
+/// Waits, with a bound, until the log of the `hang` mode holds `count`
+/// process ids, and hands back every one it holds then.
+#[cfg(feature = "mcp")]
+fn wait_for_pids(log: &Path, count: usize) -> Vec<i32> {
+    let started = Instant::now();
+    loop {
+        let pids = pids_in(log);
+        if pids.len() >= count {
+            return pids;
+        }
+        assert!(
+            Instant::now() < started + Duration::from_secs(15),
+            "{count} process ids were never written"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// A stop while a server is still starting ends the run `stopped`
+/// within a bound of its own (question 78), not after the handshake's
+/// whole limit. The fake server is in its `hang` mode; the prompt is
+/// the first one, whose run uses the agent put together before the
+/// banner, so the flag the stop has to reach is that agent's own.
+///
+/// A build that knows the servers: the light build ignores the table,
+/// no server starts, and the stop would have nothing to end.
+#[cfg(feature = "mcp")]
+#[test]
+fn a_stop_while_a_server_is_starting_ends_the_run_stopped() {
+    let world = sandbox();
+    let server = start_server();
+    // The model holds its answer long past the test's end: the only
+    // wait a stop has to end is the server's start.
+    server.script(ScriptedResponse {
+        before: Duration::from_secs(600),
+        abort: false,
+        status: 200,
+        headers: vec![("content-type".to_owned(), "text/event-stream".to_owned())],
+        body: vec![Piece {
+            delay: Duration::ZERO,
+            bytes: b"data: {\"choices\":[{\"delta\":{\"content\":\"late\"}}]}\n\n".to_vec(),
+        }],
+    });
+    let log = write_a_hanging_server(&world);
 
     let lines = TestLines::new();
     let (stop, stop_in) = tokio::sync::mpsc::unbounded_channel::<()>();
@@ -1251,22 +1376,11 @@ fn a_stop_while_a_server_is_starting_ends_the_run_stopped() {
     // The script's own id and the sleeper's, as `hang` writes them:
     // the stop goes once they are there, and the two are what the
     // gone check below looks at.
-    let started_log = Instant::now();
-    let pids = loop {
-        if let Ok(written) = std::fs::read_to_string(&log) {
-            let log_lines: Vec<&str> = written.lines().collect();
-            if log_lines.len() >= 2 {
-                let script_pid: i32 = log_lines[0].trim().parse().expect("the script's id");
-                let sleeper: i32 = log_lines[1].trim().parse().expect("the sleeper's id");
-                break (script_pid, sleeper);
-            }
-        }
-        assert!(
-            Instant::now() < started_log + Duration::from_secs(15),
-            "the two process ids were never written"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    };
+    let pids = wait_for_pids(&log, 2);
+    let pids = (
+        pids.first().copied().expect("the script's id"),
+        pids.get(1).copied().expect("the sleeper's id"),
+    );
     // Guards on both, so a red run leaves nothing behind.
     let _cleanup = harness::KillOnDrop(vec![pids.0, pids.1]);
 
@@ -1322,6 +1436,121 @@ fn a_stop_while_a_server_is_starting_ends_the_run_stopped() {
         stopped.contains(r#""status":"stopped""#),
         "the run ended stopped: {stopped}"
     );
+}
+
+/// A stop of a run of a later prompt ends that run too: the later
+/// prompt puts an agent together again, with a cancel flag of its own,
+/// and the stop has to reach that one and not the first run's. The
+/// first run is stopped as in the test above, and the session is back
+/// at its prompt. A second line starts a second run, whose server is
+/// starting again; a second stop ends that run too, and no process of
+/// the fake server is left: neither of the first pair nor of the
+/// second.
+///
+/// Nothing is waited for by a fixed time:
+///
+/// - Before the second line is fed, the transcript is waited for to
+///   hold "the run was stopped." and then the prompt `> ` after it,
+///   both written after the first stop: the session has said that the
+///   first run ended, and is reading its next line.
+/// - Before the second stop, the log is waited for to hold four
+///   process ids: the second run has started its server, so the run is
+///   going, and its own flag is the one a stop reaches.
+/// - After the second stop, the transcript is waited for again for the
+///   same two pieces, within five seconds.
+///
+/// A build that knows the servers: the light build ignores the table,
+/// no server starts, and the stops would have nothing to end.
+#[cfg(feature = "mcp")]
+#[test]
+fn a_stop_of_a_run_of_a_later_prompt_ends_that_run_too() {
+    let world = sandbox();
+    let server = start_server();
+    // The model holds its answer long past the test's end, for either
+    // run: the only wait a stop has to end is its server's start.
+    for _ in 0..2 {
+        server.script(ScriptedResponse {
+            before: Duration::from_secs(600),
+            abort: false,
+            status: 200,
+            headers: vec![("content-type".to_owned(), "text/event-stream".to_owned())],
+            body: vec![Piece {
+                delay: Duration::ZERO,
+                bytes: b"data: {\"choices\":[{\"delta\":{\"content\":\"late\"}}]}\n\n".to_vec(),
+            }],
+        });
+    }
+    let log = write_a_hanging_server(&world);
+
+    let lines = TestLines::new();
+    let (stop, stop_in) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let request = a_request(
+        lines.clone(),
+        Some(stop_in),
+        Some("test-model".to_owned()),
+        None,
+    );
+    let done = serve_soon(request, world.work.clone(), environment(&world, &server));
+
+    // The first run, stopped as in the test above.
+    lines.feed("say something");
+    let pids = wait_for_pids(&log, 2);
+    let first = (
+        pids.first().copied().expect("the script's id"),
+        pids.get(1).copied().expect("the sleeper's id"),
+    );
+    // A guard on every process, made as its id is read and before any
+    // assert that can fail: whatever fails, they end.
+    let mut ends_them = harness::KillOnDrop(vec![first.0, first.1]);
+    let mark = lines.written();
+    stop.send(()).expect("the stop feed is open");
+    // The session says the first run ended, and is back at its prompt.
+    let back_at_the_prompt = "the run was stopped.\n> ";
+    lines.wait_after_within(mark, back_at_the_prompt, Duration::from_secs(5), &done);
+
+    // The second run: a new agent with a flag of its own, and its
+    // server starting again.
+    lines.feed("say something else");
+    let pids = wait_for_pids(&log, 4);
+    let second = (
+        pids.get(2).copied().expect("the second script's id"),
+        pids.get(3).copied().expect("the second sleeper's id"),
+    );
+    ends_them.0.extend([second.0, second.1]);
+    let mark = lines.written();
+    stop.send(()).expect("the stop feed is open");
+    lines.wait_after_within(mark, back_at_the_prompt, Duration::from_secs(5), &done);
+
+    // No process of the fake server is left: the two ends killed the
+    // two groups. The session's own runtime lives while the session is
+    // at its prompt, so the children the piece spawned are reaped there.
+    let started = Instant::now();
+    loop {
+        let left: Vec<i32> = [first.0, first.1, second.0, second.1]
+            .into_iter()
+            .filter(|pid| harness::a_process_is_alive(*pid))
+            .collect();
+        if left.is_empty() {
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "a process is still there: {left:?}, after {:?}",
+            started.elapsed()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    lines.feed("/quit");
+    assert_eq!(the_code(done), 0, "the session ends");
+    let files = session_files(&world);
+    assert_eq!(files.len(), 2, "a session file for each of the two runs");
+    for file in &files {
+        let stopped = std::fs::read_to_string(file).expect("the session is readable");
+        assert!(
+            stopped.contains(r#""status":"stopped""#),
+            "the run ended stopped: {stopped}"
+        );
+    }
 }
 
 /// A stop with no run going ends the session with 130.

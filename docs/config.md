@@ -133,12 +133,14 @@ yet — a call about to write it — the deepest folder of the path that is
 there is judged the same way, with the rest of the path joined on: a
 folder made behind a link is judged where the link leads, not where the
 text stands. A link whose target is not there yet is judged by where it
-points, so a write that would create the file there is denied there.
-A path text longer than 4,096 bytes cannot be opened at all — Linux
-stops at 4,096 bytes and macOS at 1,024 — so it is judged once, on the
-text as given. The judgment and the open are two steps: omatik judges a
-path, and the tool opens the file after, so a link changed in between
-is not seen.
+points, so a write that would create the file there is denied there. A
+link whose target is not valid UTF-8 cannot be followed. It is judged by
+its own name in its folder, and where it leads is not looked at. A path
+text longer than 4,096 bytes cannot be opened at all — Linux stops at
+4,096 bytes and macOS at 1,024 — so it is judged once, on the text as
+given. The judgment and the open are two steps: omatik judges a path,
+and the tool opens the file after, so a link changed in between is not
+seen.
 
 Names with accented letters have more than one spelling: `é` can be
 written as one character, or as `e` with the mark after it. On macOS
@@ -220,6 +222,14 @@ middle can never be meant, and an empty `tool` names nothing: each of
 the three is a mistake too, and is refused with the rule's number. A
 line that is not valid TOML, and a key the `[secrets]` table does not
 know, are named by their line and column, not by a rule's number.
+
+A message for a file that does not read shows no line of the file, and
+repeats no value the file wrote. It names the mistake by the number of
+the rule or the hook, or by a server's name, and names a key or a tool
+where the mistake is one of those; where a name is what is wrong, the
+name stands. A decision that is none of the three words, and a hook
+event that is none of the four, are named by the words that are
+accepted.
 
 ## The secrets list
 

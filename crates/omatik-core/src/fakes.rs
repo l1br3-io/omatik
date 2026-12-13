@@ -107,6 +107,14 @@ pub enum ScriptedTurn {
     /// No thread and no timing: the run loop checks the flag before each
     /// turn, so the flag is clear at that check and set when the error
     /// comes back.
+    ///
+    /// A test takes this one rather than `UntilCancelled` when the flag
+    /// need not be set from outside the run: there a thread of the test
+    /// sets it while the run waits, and here no thread is needed. It
+    /// takes it rather than `CancelsAndRefuses` when the cancel lands
+    /// inside the stream, after the turn was handed out, and
+    /// `CancelsAndRefuses` when it lands at the call of the provider
+    /// itself.
     CancelsThen(Vec<TurnItem>, AdapterError),
     /// The provider sets the cancel flag itself with the handle it was
     /// given when it is asked, and then refuses the turn: the error
@@ -293,6 +301,9 @@ impl Tools for FakeTools {
 /// built-in default, which this fake does not second-guess.
 pub struct FakePolicy {
     table: HashMap<String, Decision>,
+    /// The flag the fake sets when it is asked to decide. The run hands
+    /// no flag to a policy, so a test hands one over itself.
+    cancel_on_decide: Option<Cancel>,
     asked: Mutex<Vec<CallRequest>>,
 }
 
@@ -301,6 +312,7 @@ impl FakePolicy {
     pub fn new() -> Self {
         Self {
             table: HashMap::new(),
+            cancel_on_decide: None,
             asked: Mutex::new(Vec::new()),
         }
     }
@@ -308,6 +320,13 @@ impl FakePolicy {
     /// One rule: this tool gets this decision.
     pub fn with_rule(mut self, tool: &str, decision: Decision) -> Self {
         self.table.insert(tool.to_owned(), decision);
+        self
+    }
+
+    /// Asked to decide, the fake sets this flag, then answers from its
+    /// table as before.
+    pub fn with_cancel_on_decide(mut self, cancel: Cancel) -> Self {
+        self.cancel_on_decide = Some(cancel);
         self
     }
 
@@ -329,6 +348,9 @@ impl Policy for FakePolicy {
             .lock()
             .expect("no test holds the policy")
             .push(request.clone());
+        if let Some(cancel) = &self.cancel_on_decide {
+            cancel.cancel();
+        }
         Box::pin(std::future::ready(self.table.get(&request.tool).cloned()))
     }
 }

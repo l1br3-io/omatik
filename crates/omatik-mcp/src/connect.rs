@@ -199,15 +199,28 @@ impl ConnectedServer {
         // the bound is the guard for a cleanup that hangs. The result
         // is not ours to keep: the kill before it is what stops the
         // server.
-        let closed = tokio::time::timeout(STOP_WAIT, self.service.close()).await;
+        let closed = close_ended(self.service.close(), STOP_WAIT).await;
         // The close ended: the child is reaped. The guard is armed off,
         // so its drop never signals a group whose number another
-        // process may hold by then. A close that hung leaves the guard
-        // armed, and its drop signals once more.
-        if let Ok(Ok(_)) = closed {
+        // process may hold by then. A close that hung, and one that
+        // answered with an error, leave the guard armed, and its drop
+        // signals once more.
+        if closed {
             self.group.pid = None;
         }
     }
+}
+
+/// Waits for rmcp's own close of a server, within `bound`, and says
+/// whether the close ended. The group is killed before the close is
+/// waited for, so the close returns at once as a rule: the bound is
+/// there so a cleanup that hangs cannot hold the end of a run. Only a
+/// close that ended well counts as ended: one that answers with an
+/// error does not, and neither does one that hangs, which is left to
+/// the bound. An error counts as not ended so the pid stays on the
+/// group's guard, and its drop signals the group once more.
+async fn close_ended<T, E>(close: impl IntoFuture<Output = Result<T, E>>, bound: Duration) -> bool {
+    matches!(tokio::time::timeout(bound, close).await, Ok(Ok(_)))
 }
 
 /// Starts a server and does the handshake with it, within the limit.
@@ -414,6 +427,47 @@ mod tests {
             std::thread::sleep(Duration::from_millis(100));
         }
         assert!(gone, "the server's process is gone");
+    }
+
+    /// The wait for rmcp's own close, with a close that never answers:
+    /// the answer is no, and the wait ends at the bound it was given,
+    /// not later. `stop` keeps the guard armed on that answer.
+    #[test]
+    fn a_close_that_never_answers_is_answered_no_at_its_bound() {
+        let bound = Duration::from_millis(200);
+        let started = std::time::Instant::now();
+        let ended = crate::testdir::block_on(super::close_ended(
+            std::future::pending::<Result<(), std::convert::Infallible>>(),
+            bound,
+        ));
+        let waited = started.elapsed();
+        assert!(!ended, "a close that hangs did not end");
+        assert!(
+            waited >= bound && waited < Duration::from_secs(10),
+            "the wait ended at the bound: {waited:?}"
+        );
+    }
+
+    /// The same wait, with a close that answers: the answer is yes.
+    #[test]
+    fn a_close_that_answers_is_answered_yes() {
+        let ended = crate::testdir::block_on(super::close_ended(
+            std::future::ready(Ok::<(), std::convert::Infallible>(())),
+            Duration::from_secs(2),
+        ));
+        assert!(ended, "the close ended");
+    }
+
+    /// The same wait, with a close that answers with an error: the
+    /// answer is no, so the pid stays on the group's guard and its drop
+    /// signals the group once more.
+    #[test]
+    fn a_close_that_answers_with_an_error_is_answered_no() {
+        let ended = crate::testdir::block_on(super::close_ended(
+            std::future::ready(Err::<(), _>("the close failed")),
+            Duration::from_secs(2),
+        ));
+        assert!(!ended, "a close that failed did not end well");
     }
 
     /// With `child`, the sleeper the server started is gone too when

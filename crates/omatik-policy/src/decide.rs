@@ -136,8 +136,7 @@ fn judged_path_texts(request: &CallRequest, working_directory: &str) -> Vec<Opti
 /// text longer than 4,096 bytes cannot be opened — Linux stops at
 /// 4,096 bytes and macOS at 1,024 — so the answer is `None` for one
 /// at once, before any start. The longest start of the joined text
-/// that
-/// the disk can read is found — `canonicalize` of the whole text,
+/// that the disk can read is found — `canonicalize` of the whole text,
 /// then of the text without its last part, and so on, one lookup per
 /// part, with no cap that gives up — and the real path is that start's
 /// real path with the parts cut off joined on. When the disk cannot
@@ -149,9 +148,11 @@ fn judged_path_texts(request: &CallRequest, working_directory: &str) -> Vec<Opti
 /// same lookup runs on the new text, so a link behind a link is read
 /// too. At most 40 links are followed — the kernel's own limit is
 /// lower: 32 on macOS, 40 on Linux — and past that the answer is
-/// `None`, as it is when a link's target is not UTF-8. The answer is
-/// `None` also when no start can be read at all, or when the text is
-/// not valid as a path. The lookup is a few calls of the system on a
+/// `None`. The answer is `None` also when no start can be read at all,
+/// or when the text is not valid as a path. A link whose target is not
+/// UTF-8 is not followed: it is cut away like a name that is not
+/// there, and the answer keeps the real path of the folder with the
+/// link's own name. The lookup is a few calls of the system on a
 /// local file system, and `decide` is synchronous: the cost, once per
 /// call with a path, is accepted.
 fn real_path_text(path: &str, working_directory: &str) -> Option<String> {
@@ -975,6 +976,40 @@ mod tests {
         );
     }
 
+    /// A link whose target is not valid UTF-8 cannot be followed: it is
+    /// judged by its own name in its folder, and where it leads is not
+    /// looked at.
+    #[test]
+    #[cfg(unix)]
+    fn a_link_whose_target_is_not_utf8_is_judged_by_its_own_name() {
+        // The link's target is bytes that are not UTF-8, and it leads
+        // into the folder the rules deny. Such a name cannot be a file
+        // or a folder on this disk, so the link's target is not there.
+        // `followed_link` reads a target as UTF-8 or not at all, so this
+        // one is cut away like a name that is not there: the real path
+        // is the working directory's, with the link's own name on it.
+        let dir = TestDir::new();
+        let policy = dangling_round(&dir);
+        use std::os::unix::ffi::OsStrExt as _;
+        let target = std::path::PathBuf::from(std::ffi::OsStr::from_bytes(b"../out7/vi\xffctim"));
+        let odd = dir.file("wd7").join("odd");
+        std::os::unix::fs::symlink(&target, &odd).expect("the link is made");
+        let real_wd =
+            std::fs::canonicalize(dir.file("wd7")).expect("the working directory is real");
+        assert_eq!(
+            real_path_text(odd.to_str().expect("a text path"), "/"),
+            Some(format!("{}/odd", real_wd.to_str().expect("a text path"))),
+            "the real path of the working directory, with the link's own name on it"
+        );
+        assert_eq!(
+            policy.decide(&call("write_file", &[("path", "odd")]), false),
+            Decision::Allow {
+                allowed_by: AllowedBy::Rule
+            },
+            "judged by the rule of the working directory, as a link whose target is not there"
+        );
+    }
+
     /// The round of a link: a working directory, a folder outside it
     /// holding a deeper folder, and the working directory's link
     /// pointing at that deeper folder — so a `..` from behind the link
@@ -1136,6 +1171,79 @@ mod tests {
         std::os::unix::fs::symlink("loop", dir.file("wd7").join("loop")).expect("the link is made");
         assert_eq!(
             policy.decide(&call("write_file", &[("path", "loop")]), false),
+            Decision::Allow {
+                allowed_by: AllowedBy::Rule
+            }
+        );
+    }
+
+    /// The round of a chain of links: the working directory `wd7` of
+    /// `dangling_round` with `count` links in it, `link1` to `linkN`,
+    /// each pointing at the next by a relative target and the last at a
+    /// file in the folder the rules deny, `out7`. The file is not there
+    /// yet, so no link of the chain can be read by the disk, and the
+    /// lookup has to follow the chain link by link to learn where it
+    /// ends. The links are made from the last one back, each pointing
+    /// at the link made before it.
+    #[cfg(unix)]
+    fn link_chain(dir: &TestDir, count: usize) -> Policy {
+        let policy = dangling_round(dir);
+        let wd = dir.file("wd7");
+        let mut target = String::from("../out7/victim");
+        for number in (1..=count).rev() {
+            let name = format!("link{number}");
+            std::os::unix::fs::symlink(&target, wd.join(&name)).expect("the link is made");
+            target = name;
+        }
+        policy
+    }
+
+    /// The real path the lookup reads behind the first link of the
+    /// chain that `link_chain` made in `dir`.
+    #[cfg(unix)]
+    fn real_path_of_the_chain(dir: &TestDir) -> Option<String> {
+        let head = dir.file("wd7").join("link1");
+        real_path_text(head.to_str().expect("a text path"), "/")
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_chain_of_40_links_is_followed_to_its_end_and_the_call_is_denied_there() {
+        // Forty links are inside the cap: the lookup follows the chain to
+        // the last link, reads the denied folder behind it, and judges the
+        // call there.
+        let dir = TestDir::new();
+        let policy = link_chain(&dir, 40);
+        let denied = std::fs::canonicalize(dir.file("out7")).expect("the folder outside is real");
+        assert_eq!(
+            real_path_of_the_chain(&dir),
+            Some(format!("{}/victim", denied.to_str().expect("a text path"))),
+            "the real path is the file behind the last link"
+        );
+        assert_eq!(
+            policy.decide(&call("write_file", &[("path", "link1")]), false),
+            Decision::Deny {
+                reason: String::from("denied by rule 2")
+            }
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_chain_of_41_links_stops_at_the_cap_and_the_call_is_judged_once_on_the_text_as_given() {
+        // One link more than the cap: the lookup follows the last link
+        // and stops there, so the real path is none, and the call is
+        // judged once, on the text as given — the first link's own name
+        // in the working directory, which the rules allow.
+        let dir = TestDir::new();
+        let policy = link_chain(&dir, 41);
+        assert_eq!(
+            real_path_of_the_chain(&dir),
+            None,
+            "the real path is not read past the cap"
+        );
+        assert_eq!(
+            policy.decide(&call("write_file", &[("path", "link1")]), false),
             Decision::Allow {
                 allowed_by: AllowedBy::Rule
             }

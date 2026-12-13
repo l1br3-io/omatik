@@ -216,7 +216,9 @@ pub fn run_binary(
 /// Kills the process ids it holds, when it drops: a red run's
 /// clean-up, so no test leaves a server or its sleeper behind. The
 /// kill is `/bin/kill -s KILL`, by the pid the test took from a spawn
-/// or from a log, never from `ps`.
+/// or from a log, never from `ps`. Its output goes nowhere: in a green
+/// run the run's end has killed the group already, and `kill` would
+/// say so for every pid, in the output of the test run.
 ///
 /// Both helpers of this pair serve the tests of the `mcp` shape only,
 /// so they are compiled only there: the light build has no servers,
@@ -230,21 +232,51 @@ impl Drop for KillOnDrop {
         for pid in &self.0 {
             let _ = std::process::Command::new("/bin/kill")
                 .args(["-s", "KILL", &pid.to_string()])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
                 .status();
         }
     }
 }
 
 /// Whether the process is there: asked by signal 0, which changes
-/// nothing. A child the test's own process spawned still answers as a
-/// zombie until its runtime reaps it, so a gone check that looks at
-/// such a child waits on the runtime that owns it.
+/// nothing. Its output goes nowhere, the way the kill guard's does: a
+/// pid that is gone makes `kill` say so, and the answer the test reads
+/// is the exit status, not the words. A child the test's own process
+/// spawned still answers as a zombie until its runtime reaps it, so a
+/// gone check that looks at such a child waits on the runtime that
+/// owns it.
 #[cfg(feature = "mcp")]
 pub fn a_process_is_alive(pid: i32) -> bool {
     std::process::Command::new("/bin/kill")
         .args(["-0", &pid.to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .status()
         .is_ok_and(|status| status.success())
+}
+
+/// The command that starts `program`, any program, with an environment
+/// of its own: the working directory `work`, a literal `PATH`, and the
+/// pairs the test passes, in their order. No variable of the machine
+/// reaches the child, and none is read. The standard streams are left
+/// to the caller, which pipes them or takes the output.
+pub fn cleared_command(
+    program: impl AsRef<std::ffi::OsStr>,
+    args: &[&str],
+    work: &Path,
+    environment: &[(String, String)],
+) -> Command {
+    let mut command = Command::new(program);
+    command.args(args).current_dir(work);
+    command.env_clear();
+    // A literal, not a variable of the machine: a shell command a later
+    // task runs through the `shell` tool finds /bin/sh by it.
+    command.env("PATH", "/bin:/usr/bin");
+    for (name, value) in environment {
+        command.env(name, value);
+    }
+    command
 }
 
 /// Starts the binary and hands it back running, with the environment
@@ -258,14 +290,9 @@ pub fn spawn_binary(
     home: &Path,
     stdin: &[u8],
 ) -> std::process::Child {
-    let mut command = Command::new(omatik_bin());
-    command.args(args).current_dir(work);
-    command.env_clear();
-    command.env("OMATIK_HOME", home);
-    command.env("PATH", "/bin:/usr/bin");
-    for (name, value) in env {
-        command.env(name, value);
-    }
+    let mut environment = vec![("OMATIK_HOME".to_owned(), home.display().to_string())];
+    environment.extend(env.iter().cloned());
+    let mut command = cleared_command(omatik_bin(), args, work, &environment);
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -292,15 +319,7 @@ pub fn run_binary_with_environment(
     work: &Path,
     stdin: &[u8],
 ) -> RunOutcome {
-    let mut command = Command::new(omatik_bin());
-    command.args(args).current_dir(work);
-    command.env_clear();
-    // A literal, not a variable of the machine: a shell command a later
-    // task runs through the `shell` tool finds /bin/sh by it.
-    command.env("PATH", "/bin:/usr/bin");
-    for (name, value) in environment {
-        command.env(name, value);
-    }
+    let mut command = cleared_command(omatik_bin(), args, work, environment);
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

@@ -26,9 +26,15 @@ omatik serve listening on 127.0.0.1:8931
 
 With port `0` the system picks the port and the line says which. After
 that line the command prints nothing about a run: a client reads the
-stream. This includes the warnings a broken `omatik.toml` would earn
-from `omatik run` — they are not written here, so nothing competes
-with the stream on standard error.
+stream, which goes over its connection and not over the command's
+standard error. The one line `omatik run` writes for a table of a part
+this build lacks (in the light build, `[mcp]`: `omatik: mcp servers
+are a part this build does not have: the mcp table is ignored`) is not
+written here: each run's `omatik.toml` is read inside the server when
+the run's agent is put together, the line is dropped there, and no
+event carries it. A file that does not parse is not a warning but an
+error: the request that would start the run is answered 400, with the
+reason in `error`, and no run starts.
 
 A refusal to start is one line on standard error and exit code 2,
 before anything listens:
