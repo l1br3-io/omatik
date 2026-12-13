@@ -414,7 +414,8 @@ fn a_missing_policy_file_is_one_line_with_the_reason_once() {
 
 /// An `omatik.toml` that does not parse prints the parser's message
 /// once: exit 2, nothing on standard output, and `TOML parse error` on
-/// standard error once, in the few lines the parser writes.
+/// standard error once, in one line — the header, which names the line
+/// and the column, and the reason.
 #[test]
 fn a_file_that_does_not_parse_prints_the_parsers_message_once() {
     let world = sandbox();
