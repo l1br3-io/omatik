@@ -85,8 +85,14 @@ pub enum HooksError {
         /// The hook's number, counting from 1.
         index: u32,
     },
-    /// Hook `index`: `event` is none of the four words.
-    #[error("hook {index}: unknown event `{event}`")]
+    /// Hook `index`: `event` is none of the four words. The value the
+    /// file wrote is held on the variant, for a caller that reads it,
+    /// and is not in the message: a value a file wrote is not printed
+    /// back.
+    #[error(
+        "hook {index}: unknown event: the event is one of run_started, \
+         before_tool, after_tool and run_finished"
+    )]
     UnknownEvent {
         /// The hook's number, counting from 1.
         index: u32,
@@ -356,6 +362,31 @@ mod tests {
         assert!(
             !shown.contains("FAKE-0123456789"),
             "the value is not shown: {shown}"
+        );
+    }
+
+    /// An unknown event is named by its hook's number and by the four
+    /// events a hook takes, and the value the file wrote is not
+    /// repeated: a value a file wrote is not printed back.
+    #[test]
+    fn an_unknown_event_names_the_accepted_events_and_not_the_value() {
+        let error =
+            HookList::parse("[[hooks]]\nevent = \"FAKE-0123456789\"\ncommand = \"echo x\"\n")
+                .expect_err("an event that is none of the four words is an error");
+        let shown = error.to_string();
+        assert!(
+            shown.contains("hook 1"),
+            "the hook is named by its number: {shown}"
+        );
+        for word in ["run_started", "before_tool", "after_tool", "run_finished"] {
+            assert!(
+                shown.contains(word),
+                "the accepted events are named: {shown}"
+            );
+        }
+        assert!(
+            !shown.contains("FAKE-0123456789"),
+            "the value the file wrote is not repeated: {shown}"
         );
     }
 

@@ -99,8 +99,11 @@ pub enum PolicyError {
         /// The rule's number, counting from 1.
         index: u32,
     },
-    /// Rule `index`: the decision is none of the three words.
-    #[error("rule {index}: unknown decision `{decision}`")]
+    /// Rule `index`: the decision is none of the three words. The value
+    /// the file wrote is held on the variant, for a caller that reads
+    /// it, and is not in the message: a value a file wrote is not
+    /// printed back.
+    #[error("rule {index}: unknown decision: the decision is one of allow, ask and deny")]
     UnknownDecision {
         /// The rule's number, counting from 1.
         index: u32,
@@ -434,6 +437,30 @@ mod tests {
         );
     }
 
+    /// An unknown decision is named by its rule's number and by the
+    /// words a decision takes, and the value the file wrote is not
+    /// repeated: a value a file wrote is not printed back.
+    #[test]
+    fn an_unknown_decision_names_the_accepted_words_and_not_the_value() {
+        let error = Policy::parse(&format!(
+            "{THREE_RULES}[[rules]]\ntool = \"shell\"\ndecision = \"FAKE-0123456789\""
+        ))
+        .expect_err("a decision that is none of the three words is an error");
+        let shown = error.to_string();
+        assert!(
+            shown.contains("rule 4"),
+            "the rule is named by its number: {shown}"
+        );
+        assert!(
+            shown.contains("allow") && shown.contains("ask") && shown.contains("deny"),
+            "the accepted words are named: {shown}"
+        );
+        assert!(
+            !shown.contains("FAKE-0123456789"),
+            "the value the file wrote is not repeated: {shown}"
+        );
+    }
+
     /// An error that carries no span and no input shows the message
     /// alone, with no header: such an error is given once, and the
     /// value of a wrong type is cut in it all the same. The reader of
@@ -594,8 +621,7 @@ decision = \"ask\"
         assert!(matches!(
             parse_fourth("decision = \"allow\""),
             PolicyError::MissingTool { index: 4 }
-        ));
-        // A `command` pattern on a tool that runs no commands.
+        )); // A `command` pattern on a tool that runs no commands.
         assert!(matches!(
             parse_fourth("tool = \"read_file\"\ncommand = \"x\"\ndecision = \"allow\""),
             PolicyError::CommandOnFileTool { index: 4, ref tool } if tool == "read_file"
