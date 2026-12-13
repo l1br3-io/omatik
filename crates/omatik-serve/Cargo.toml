@@ -16,10 +16,12 @@ axum = { version = "0.8.9", default-features = false, features = [
     "json",
 ] }
 # The runtime, and the channels between a run and its stream
-# (SPEC-serve.md, "Tech stack"). `macros` and `io-util` are for the
-# tests, and belong to the dev-dependency, where the workspace's
-# feature unification cannot hide the lack of them in a build that has
-# no tests: the library reads and writes no tokio stream.
+# (SPEC-serve.md, "Tech stack"). `macros` is for the tests, and belongs
+# to the dev-dependency, where the workspace's feature unification
+# cannot hide the lack of it in a build that has no tests. Nothing else
+# of tokio is wanted here: the TCP client of `tcp.rs` talks over a
+# `std::net::TcpStream` with `std::io::Read` and `Write`, and needs no
+# tokio IO.
 tokio = { version = "1.54.1", default-features = false, features = [
     "rt-multi-thread",
     "net",
