@@ -42,24 +42,31 @@ fn not_valid_toml_message(error: &toml::de::Error) -> String {
     }
 }
 
-/// The reason of a TOML error, with the value of a wrong type cut. The
-/// first copy is beside the one above.
+/// The reason of a TOML error, with the value of a wrong type or of a
+/// value that is not one cut: the kind and the expectation are kept,
+/// the value is not. The first copy is beside the one above.
 fn without_value(reason: &str) -> String {
-    let Some(rest) = reason.strip_prefix("invalid type: ") else {
-        return reason.to_owned();
+    let cut = |kind: &str, rest: &str| {
+        let Some(at) = rest.rfind(", expected") else {
+            return format!("{kind}: {rest}");
+        };
+        let kind_of_value = rest
+            .get(..at)
+            .unwrap_or(rest)
+            .split(['`', '"'])
+            .next()
+            .unwrap_or_default()
+            .trim_end();
+        let expected = rest.get(at..).unwrap_or(rest);
+        format!("{kind}: {kind_of_value}{expected}")
     };
-    let Some(at) = rest.rfind(", expected") else {
-        return reason.to_owned();
-    };
-    let kind = rest
-        .get(..at)
-        .unwrap_or(rest)
-        .split(['`', '"'])
-        .next()
-        .unwrap_or_default()
-        .trim_end();
-    let expected = rest.get(at..).unwrap_or(rest);
-    format!("invalid type: {kind}{expected}")
+    if let Some(rest) = reason.strip_prefix("invalid type: ") {
+        cut("invalid type", rest)
+    } else if let Some(rest) = reason.strip_prefix("invalid value: ") {
+        cut("invalid value", rest)
+    } else {
+        reason.to_owned()
+    }
 }
 
 /// What went wrong while reading the servers.
@@ -468,6 +475,27 @@ mod tests {
         assert!(
             !shown.contains("FAKE-0123456789"),
             "the token is not shown: {shown}"
+        );
+    }
+
+    /// An `invalid value` reason is cut of its value too: the kind and
+    /// the expectation are named, the digits are not. A wrong type
+    /// cannot reach the TOML reader through `parse` (the document
+    /// holds its one key in any shape), so the error here is one made
+    /// by hand, the way serde's `custom` makes one.
+    #[test]
+    fn an_invalid_value_reason_is_cut_of_its_value_too() {
+        use serde::de::Error as _;
+        let error =
+            toml::de::Error::custom("invalid value: integer `99999999999999999`, expected u32");
+        let shown = super::not_valid_toml_message(&error);
+        assert!(
+            shown.contains("invalid value") && shown.contains("expected u32"),
+            "the kind and the expectation are named: {shown}"
+        );
+        assert!(
+            !shown.contains("99999999999999999"),
+            "the value is not shown: {shown}"
         );
     }
 
