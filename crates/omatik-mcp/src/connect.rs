@@ -212,14 +212,13 @@ impl ConnectedServer {
 }
 
 /// Waits for rmcp's own close of a server, within `bound`, and says
-/// whether the close ended. Only a close that ended well counts as
-/// ended: one that answers with an error does not, and neither does
-/// one that hangs, which is left to the bound. An error counts as not
-/// ended so the pid stays on the group's guard, and its drop signals
-/// the group once more. The group is killed
-/// before the close is waited for, so the close returns at once as a
-/// rule: the bound is there so a cleanup that hangs cannot hold the
-/// end of a run.
+/// whether the close ended. The group is killed before the close is
+/// waited for, so the close returns at once as a rule: the bound is
+/// there so a cleanup that hangs cannot hold the end of a run. Only a
+/// close that ended well counts as ended: one that answers with an
+/// error does not, and neither does one that hangs, which is left to
+/// the bound. An error counts as not ended so the pid stays on the
+/// group's guard, and its drop signals the group once more.
 async fn close_ended<T, E>(close: impl IntoFuture<Output = Result<T, E>>, bound: Duration) -> bool {
     matches!(tokio::time::timeout(bound, close).await, Ok(Ok(_)))
 }
