@@ -223,6 +223,14 @@ the three is a mistake too, and is refused with the rule's number. A
 line that is not valid TOML, and a key the `[secrets]` table does not
 know, are named by their line and column, not by a rule's number.
 
+A message for a file that does not read shows no line of the file, and
+repeats no value the file wrote. It names the mistake by the number of
+the rule or the hook, or by a server's name, and names a key or a tool
+where the mistake is one of those; where a name is what is wrong, the
+name stands. A decision that is none of the three words, and a hook
+event that is none of the four, are named by the words that are
+accepted.
+
 ## The secrets list
 
 `[secrets] env` names the environment variables a command must not see.
