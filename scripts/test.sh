@@ -105,9 +105,9 @@ plan() {
 
 run() {
     local st=0
-    if [ "$#" -eq 0 ] || [ -z "${1:-}" ]; then
-        CMD=(cargo test --workspace)
-        "${CMD[@]}" || { st=$?; return "$st"; }
+        if [ "$#" -eq 0 ] || [ -z "${1:-}" ]; then
+            CMD=(cargo test --workspace)
+            "${CMD[@]}" || { st=$?; return "$st"; }
         CMD=(cargo test --workspace --all-features)
         "${CMD[@]}" || st=$?
         # The light build is in neither command above.
@@ -210,6 +210,24 @@ EOF
     st=0
     out=$(COUNT_FILE="$tmp/count" PATH="$tmp/bin-fail:$PATH" run 2>&1) || st=$?
     check third-command-fails '' "$out" "$st" 101
+
+    # The first command's early return fails the run too, and the real
+    # cargo never runs: this stand-in fails the first call, and `run`
+    # ends with its status, without reaching the second command.
+    mkdir -p "$tmp/bin-fail-first"
+    cat > "$tmp/bin-fail-first/cargo" <<'EOF'
+#!/bin/sh
+count=$(cat "$COUNT_FILE" 2>/dev/null || echo 0)
+count=$((count + 1))
+echo "$count" > "$COUNT_FILE"
+[ "$count" -ge 1 ] && exit 101
+exit 0
+EOF
+    chmod +x "$tmp/bin-fail-first/cargo"
+    : > "$tmp/count"
+    st=0
+    out=$(COUNT_FILE="$tmp/count" PATH="$tmp/bin-fail-first:$PATH" run 2>&1) || st=$?
+    check first-command-fails '' "$out" "$st" 101
 
     out=$("$self" --dry-run "$tmp/crates/nope.rs" 2>&1) && st=0 || st=$?
     check missing "test: no such path: $tmp/crates/nope.rs" "$out" "$st" 1
