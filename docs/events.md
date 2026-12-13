@@ -65,7 +65,11 @@ example to keep it short.)
   escapes it.
 - A reader splits a stream on `\n` only. The characters U+2028, U+2029 and
   U+0085 are written as they are, and a reader that splits on them breaks
-  one event in two.
+  one event in two. In a text field every other character is written as it
+  came too, except characters under U+0020, the quote and the backslash,
+  which JSON escapes: a format character (U+202E among them) stands in the
+  line as it came, measured on a written line. A program that prints a
+  text field to a terminal takes its own care.
 - Text fields hold the whole text, with secrets already replaced by `***`.
   A field is cut only where a tool caps it, and then `truncated` is true.
 - `run.completed.status` is one of `completed`, `stopped`, `limit`, `failed`.
@@ -75,9 +79,10 @@ example to keep it short.)
   events can share a millisecond.
 - When a line cannot be read, the error names the field or the problem, and
   where the value itself is the problem it repeats that value. Control
-  characters in the text are written as their escape, and the whole is cut
-  at 240 characters. A program that prints that text should still drop
-  control characters and cut its length.
+  characters and format characters (U+202E among them) in the text are
+  written as their escape, and the whole is cut at 240 characters. A
+  program that prints that text should still drop control characters and
+  format characters, and cut its length.
 
 ## What changes how
 
